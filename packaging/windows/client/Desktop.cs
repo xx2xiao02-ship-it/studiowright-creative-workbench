@@ -82,7 +82,8 @@ namespace StudioWrightDesktop
                             var signaled = WaitHandle.WaitAny(handles);
                             if (window.IsDisposed) return;
                             try {
-                                window.BeginInvoke((Action)(signaled == 1 ? window.RequestExit : window.RestoreWindow));
+                                Action action = signaled == 1 ? new Action(window.RequestExit) : new Action(window.RestoreWindow);
+                                window.BeginInvoke(action);
                             } catch (InvalidOperationException) { return; }
                             if (signaled == 1) return;
                         }
