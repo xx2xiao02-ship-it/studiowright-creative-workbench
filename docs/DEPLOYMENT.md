@@ -44,7 +44,7 @@ Windows 的 Chrome 管理助手也使用本机 `18890`。桌面客户端负责�
 
 ```bash
 # 把下面的文件名换成本次下载或构建的实际包名
-installer=./StudioWright-Ubuntu-24.04-Setup-1.0.3.run
+installer=./StudioWright-Ubuntu-24.04-Setup-1.0.4.run
 sha256sum "$installer"
 bash "$installer" --mode inspect
 ```
@@ -88,7 +88,7 @@ bash "$installer" --mode new
 
 1. 准备 Windows x64 和 [Microsoft Edge WebView2 Runtime](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution)。使用安装包时，嵌入式 Python 随包提供。
 2. 运行 `StudioWright-Windows-Desktop-Setup.exe`，选择「安装到当前用户」。程序默认放在 `%LOCALAPPDATA%\StudioWrightDesktop\app`，账号助手的本机桥接由安装器登记。
-3. 打开「连接 Ubuntu 工作台」。通过局域网发现选择服务器，或手动填写 Ubuntu 地址、SSH 端口及用户名。首次连接先向管理员核对服务器指纹。密码仅供当前会话使用，已有受信任的 SSH 密钥时可留空。
+3. 打开「连接 Ubuntu 工作台」。通过局域网发现选择服务器，或手动填写 Ubuntu 地址、SSH 端口及用户名。首次连接先向管理员核对服务器指纹。勾选“记住密码”后，密码会使用当前 Windows 用户加密保存，仅对匹配的 Ubuntu 地址自动回填。已有受信任的 SSH 密钥时可留空，也可以在连接窗口清除已保存密码。
 4. 连接后打开工作台总览。页面和本机 API 分别使用 `http://127.0.0.1:18920/` 与 `http://127.0.0.1:18922`。窗口关闭或最小化后，可从托盘找回。升级客户端后，从托盘退出并重新启动一次。
 
 ### 安装和检查账号助手

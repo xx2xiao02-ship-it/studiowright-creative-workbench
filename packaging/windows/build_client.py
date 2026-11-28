@@ -42,7 +42,7 @@ def main():
     prepare(PAYLOAD)
     desktop = PAYLOAD / 'StudioWright.exe'
     compile_desktop = [str(CSC), '/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/codepage:65001',
-                       '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Web.Extensions.dll',
+                       '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Security.dll', '/r:System.Web.Extensions.dll',
                        *['/r:' + str(PAYLOAD / name) for name in sdk[:2]],
                        '/r:' + str(PAYLOAD / 'Renci.SshNet.dll'),
                        '/resource:' + str(BASE / 'studiowright.ico') + ',StudioWright.AppIcon.ico',

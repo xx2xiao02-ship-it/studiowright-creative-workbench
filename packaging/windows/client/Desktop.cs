@@ -8,6 +8,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -278,40 +279,151 @@ namespace StudioWrightDesktop
         }
     }
 
+    sealed class SavedConnection
+    {
+        public string Host;
+        public string User;
+        public int Port;
+        public string ProtectedPassword;
+    }
+
+    static class CredentialStore
+    {
+        static readonly byte[] Entropy = Encoding.UTF8.GetBytes("StudioWright Ubuntu credential v1");
+        static readonly string FilePath = Path.Combine(Program.DataDir, "ubuntu-credentials.json");
+
+        public static SavedConnection Load()
+        {
+            try
+            {
+                if (!File.Exists(FilePath)) return null;
+                var value = new JavaScriptSerializer().Deserialize<SavedConnection>(File.ReadAllText(FilePath));
+                if (value == null || String.IsNullOrWhiteSpace(value.Host) || String.IsNullOrWhiteSpace(value.User) ||
+                    value.Port < 1 || value.Port > 65535 || String.IsNullOrEmpty(value.ProtectedPassword)) return null;
+                return value;
+            }
+            catch { return null; }
+        }
+
+        public static string ReadPassword(SavedConnection value)
+        {
+            try
+            {
+                byte[] protectedBytes = Convert.FromBase64String(value.ProtectedPassword);
+                byte[] plain = ProtectedData.Unprotect(protectedBytes, Entropy, DataProtectionScope.CurrentUser);
+                try { return Encoding.UTF8.GetString(plain); }
+                finally { Array.Clear(plain, 0, plain.Length); }
+            }
+            catch { return null; }
+        }
+
+        public static void Save(string host, string user, int port, string password)
+        {
+            if (String.IsNullOrEmpty(password)) return;
+            byte[] plain = Encoding.UTF8.GetBytes(password);
+            byte[] protectedBytes = ProtectedData.Protect(plain, Entropy, DataProtectionScope.CurrentUser);
+            Array.Clear(plain, 0, plain.Length);
+            Directory.CreateDirectory(Program.DataDir);
+            var value = new SavedConnection { Host = host, User = user, Port = port,
+                ProtectedPassword = Convert.ToBase64String(protectedBytes) };
+            string temporary = FilePath + ".tmp-" + Guid.NewGuid().ToString("N");
+            File.WriteAllText(temporary, new JavaScriptSerializer().Serialize(value), new UTF8Encoding(false));
+            if (File.Exists(FilePath)) File.Delete(FilePath);
+            File.Move(temporary, FilePath);
+        }
+
+        public static void Clear()
+        {
+            try { if (File.Exists(FilePath)) File.Delete(FilePath); } catch { }
+        }
+
+        public static bool Matches(SavedConnection value, string host, string user, int port)
+        {
+            return value != null && String.Equals(value.Host, host, StringComparison.OrdinalIgnoreCase) &&
+                String.Equals(value.User, user, StringComparison.Ordinal) && value.Port == port;
+        }
+    }
+
     sealed class ConnectDialog : Form
     {
-        readonly ComboBox servers = new ComboBox { Left=150, Top=66, Width=275, DropDownStyle=ComboBoxStyle.DropDownList };
-        readonly Button scan = new Button { Left=435, Top=65, Width=85, Height=29, Text="重新查找" };
-        readonly TextBox host = new TextBox { Left=150, Top=108, Width=275 };
-        readonly TextBox user = new TextBox { Left=150, Top=146, Width=155 };
-        readonly TextBox port = new TextBox { Left=375, Top=146, Width=50, Text="22" };
-        readonly TextBox password = new TextBox { Left=150, Top=184, Width=275, UseSystemPasswordChar=true };
-        readonly Label state = new Label { Left=25, Top=309, Width=500, Height=65, Text="正在查找同一局域网内的 Ubuntu 算力中心……" };
-        readonly Button connect = new Button { Left=25, Top=257, Width=142, Height=35, Text="连接算力中心" };
-        readonly Button cancel = new Button { Left=180, Top=257, Width=100, Height=35, Text="取消" };
+        readonly ComboBox servers = new ComboBox { Left=145, Top=27, Width=320, DropDownStyle=ComboBoxStyle.DropDownList };
+        readonly Button scan = new Button { Left=475, Top=26, Width=90, Height=29, Text="重新查找" };
+        readonly TextBox host = new TextBox { Left=145, Top=65, Width=420 };
+        readonly TextBox user = new TextBox { Left=145, Top=28, Width=250 };
+        readonly TextBox port = new TextBox { Left=470, Top=28, Width=95, Text="22" };
+        readonly TextBox password = new TextBox { Left=145, Top=66, Width=250, UseSystemPasswordChar=true };
+        readonly CheckBox remember = new CheckBox { Left=410, Top=65, Width=155, Text="记住密码" };
+        readonly Button clearSaved = new Button { Left=410, Top=91, Width=155, Height=26, Text="清除已保存密码" };
+        readonly Label state = new Label { Left=25, Top=412, Width=590, Height=42, Text="正在查找同一局域网内的 Ubuntu 算力中心……" };
+        readonly Button connect = new Button { Left=385, Top=465, Width=140, Height=35, Text="连接工作台" };
+        readonly Button cancel = new Button { Left=535, Top=465, Width=80, Height=35, Text="取消" };
+        SavedConnection saved;
+        bool applyingSaved;
+        bool passwordLoadedForEndpoint;
         bool connecting;
         public IConnectionTunnel NewTunnel;
 
         public ConnectDialog()
         {
-            Text="连接 Ubuntu 算力中心"; Width=570; Height=420; StartPosition=FormStartPosition.CenterParent;
+            Text="连接 Ubuntu 工作台"; Width=640; Height=550; StartPosition=FormStartPosition.CenterParent;
+            ClientSize = new Size(640, 520); FormBorderStyle=FormBorderStyle.FixedDialog;
+            MaximizeBox=false; MinimizeBox=false; ShowInTaskbar=false; BackColor=Color.FromArgb(247,249,252);
+            Font=new Font("Segoe UI",9F); AutoScaleMode=AutoScaleMode.Dpi;
             AcceptButton=connect; CancelButton=cancel;
-            Controls.Add(new Label { Left=25, Top=20, Width=500, Height=33, Text="自动发现只提供地址；首次连接需确认服务器身份。" });
-            Controls.Add(new Label { Left=25, Top=69, Width=115, Text="发现的服务" });
-            Controls.Add(new Label { Left=25, Top=111, Width=115, Text="Ubuntu 地址" });
-            Controls.Add(new Label { Left=25, Top=149, Width=115, Text="Ubuntu 用户名" });
-            Controls.Add(new Label { Left=320, Top=149, Width=50, Text="端口" });
-            Controls.Add(new Label { Left=25, Top=187, Width=115, Text="Ubuntu 密码" });
-            Controls.Add(new Label { Left=150, Top=217, Width=375, Text="密码仅用于本次连接；已配置 SSH 密钥可留空。" });
-            Controls.Add(servers);Controls.Add(scan);Controls.Add(host);Controls.Add(user);Controls.Add(port);
-            Controls.Add(password);
+            var header=new Panel { Left=0, Top=0, Width=640, Height=76, BackColor=Color.FromArgb(31,54,92) };
+            header.Controls.Add(new Label { Left=24, Top=14, Width=580, Height=28, ForeColor=Color.White,
+                Font=new Font("Segoe UI Semibold",14F), Text="连接 Ubuntu 工作台" });
+            header.Controls.Add(new Label { Left=25, Top=44, Width=580, Height=22, ForeColor=Color.FromArgb(220,230,243),
+                Text="自动发现服务器，确认指纹后建立安全 SSH 转发" });
+            Controls.Add(header);
+            var serverBox=new GroupBox { Left=24, Top=92, Width=592, Height=147, Text="服务器" };
+            serverBox.Controls.Add(new Label { Left=18, Top=31, Width=115, Text="发现的服务" });
+            serverBox.Controls.Add(new Label { Left=18, Top=69, Width=115, Text="Ubuntu 地址" });
+            serverBox.Controls.Add(servers); serverBox.Controls.Add(scan); serverBox.Controls.Add(host);
+            Controls.Add(serverBox);
+            var authBox=new GroupBox { Left=24, Top=254, Width=592, Height=138, Text="登录信息" };
+            authBox.Controls.Add(new Label { Left=18, Top=32, Width=115, Text="Ubuntu 用户名" });
+            authBox.Controls.Add(new Label { Left=410, Top=32, Width=50, Text="端口" });
+            authBox.Controls.Add(new Label { Left=18, Top=70, Width=115, Text="Ubuntu 密码" });
+            authBox.Controls.Add(user); authBox.Controls.Add(port); authBox.Controls.Add(password);
+            authBox.Controls.Add(remember); authBox.Controls.Add(clearSaved);
+            Controls.Add(authBox);
+            Controls.Add(new Label { Left=25, Top=400, Width=590, Height=20, ForeColor=Color.FromArgb(92,105,123),
+                Text="密码使用 Windows 当前用户加密保存，仅用于匹配的 Ubuntu 地址。已配置 SSH 密钥时可留空。" });
             Controls.Add(connect);Controls.Add(cancel);Controls.Add(state);
+            saved=CredentialStore.Load();
+            if (saved!=null) { host.Text=saved.Host; user.Text=saved.User; port.Text=saved.Port.ToString(); ApplySavedPassword(); }
             servers.SelectedIndexChanged += delegate { var offer=servers.SelectedItem as Offer; if (offer!=null) {
-                host.Text=offer.Address; user.Text=offer.User; port.Text=offer.SshPort.ToString(); } };
+                applyingSaved=true; host.Text=offer.Address; user.Text=offer.User; port.Text=offer.SshPort.ToString(); applyingSaved=false;
+                ApplySavedPassword(); } };
+            host.TextChanged += EndpointChanged; user.TextChanged += EndpointChanged; port.TextChanged += EndpointChanged;
             scan.Click += delegate { Find(); }; connect.Click += delegate { Connect(); };
+            clearSaved.Click += delegate { CredentialStore.Clear(); saved=null; password.Clear(); remember.Checked=false;
+                passwordLoadedForEndpoint=false; state.Text="已清除本机保存的 Ubuntu 密码。"; };
             cancel.Click += delegate { DialogResult=DialogResult.Cancel; Close(); };
             FormClosed += delegate { password.Clear(); if (DialogResult!=DialogResult.OK) StopTunnel(); };
             Shown += delegate { Find(); };
+        }
+
+        void EndpointChanged(object sender, EventArgs args)
+        {
+            if (applyingSaved || !passwordLoadedForEndpoint) return;
+            password.Clear(); remember.Checked=false; passwordLoadedForEndpoint=false;
+        }
+
+        void ApplySavedPassword()
+        {
+            if (!CredentialStore.Matches(saved, host.Text.Trim(), user.Text.Trim(), ParsePort()))
+            { password.Clear(); remember.Checked=false; passwordLoadedForEndpoint=false; return; }
+            string secret=CredentialStore.ReadPassword(saved);
+            if (String.IsNullOrEmpty(secret)) { password.Clear(); remember.Checked=false; passwordLoadedForEndpoint=false; return; }
+            applyingSaved=true; password.Text=secret; remember.Checked=true; applyingSaved=false;
+            passwordLoadedForEndpoint=true; state.Text="已载入本机保存的登录信息，可直接连接。";
+        }
+
+        int ParsePort()
+        {
+            int value; return Int32.TryParse(port.Text.Trim(), out value) ? value : 0;
         }
 
         void StopTunnel()
@@ -397,7 +509,11 @@ namespace StudioWrightDesktop
                     } finally { secret=null; if(candidate!=null) candidate.Dispose(); }
                 });
                 if (IsDisposed) { if(ready!=null) ready.Dispose(); return; }
-                if (ready!=null) { NewTunnel=ready; Connection.StartManager(); DialogResult=DialogResult.OK; Close(); }
+                if (ready!=null) {
+                    if (remember.Checked && secret.Length!=0) CredentialStore.Save(h,u,sshPort,secret);
+                    else if (!remember.Checked) CredentialStore.Clear();
+                    NewTunnel=ready; Connection.StartManager(); DialogResult=DialogResult.OK; Close();
+                }
             } catch (Renci.SshNet.Common.SshAuthenticationException) {
                 if (!IsDisposed) state.Text="Ubuntu 拒绝了密码登录，请核对用户名、密码及服务器登录设置。";
             } catch (InvalidDataException error) {

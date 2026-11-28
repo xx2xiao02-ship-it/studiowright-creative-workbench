@@ -22,3 +22,19 @@ test('installer shuts down the exact old client and protects replacement', () =>
   assert.match(setup, /Directory\.Move\(AppDir, backup\)/);
   assert.match(setup, /Directory\.Move\(backup, AppDir\)/);
 });
+
+test('Ubuntu credentials are encrypted per Windows user and can be cleared', () => {
+  assert.match(desktop, /ProtectedData\.Protect/);
+  assert.match(desktop, /DataProtectionScope\.CurrentUser/);
+  assert.match(desktop, /ubuntu-credentials\.json/);
+  assert.match(desktop, /记住密码/);
+  assert.match(desktop, /清除已保存密码/);
+  assert.match(desktop, /CredentialStore\.Save/);
+  assert.match(desktop, /CredentialStore\.Clear/);
+});
+
+test('connection dialog only reuses a saved password for its matching endpoint', () => {
+  assert.match(desktop, /CredentialStore\.Matches/);
+  assert.match(desktop, /仅用于匹配的 Ubuntu 地址/);
+  assert.match(desktop, /passwordLoadedForEndpoint/);
+});
