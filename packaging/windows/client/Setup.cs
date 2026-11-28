@@ -23,6 +23,8 @@ namespace StudioWrightClient
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "StudioWrightDesktop");
         public static readonly string AppDir = Path.Combine(BaseDir, "app");
         public static readonly string InstalledExe = Path.Combine(AppDir, "StudioWright.exe");
+        const string InstanceMutexName = @"Local\StudioWrightDesktop.Instance";
+        const string ExitEventName = @"Local\StudioWrightDesktop.Exit";
         public static readonly string NativeDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "StudioWrightClient", "native");
         static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
@@ -134,19 +136,79 @@ namespace StudioWrightClient
         public static bool Install(bool desktopShortcut)
         {
             if (!SelfTest()["ok"]) throw new InvalidOperationException("安装包内容不完整。");
-            if (Directory.Exists(AppDir) || File.Exists(AppDir))
-                throw new InvalidOperationException("已存在操作端目录，未覆盖。请打开已有操作端。");
+            bool upgrade = Directory.Exists(AppDir) || File.Exists(AppDir);
+            if (upgrade && !StopRunningClient())
+                throw new InvalidOperationException("旧版算力中心仍在运行，未覆盖现有文件。请关闭旧客户端后重试。");
             bool existingNative = false;
             using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Google\Chrome\NativeMessagingHosts\com.studiowright.bridge"))
                 existingNative = key != null;
             bool installNative = !existingNative &&
                 !File.Exists(Path.Combine(NativeDir, "manifest.json")) &&
                 !File.Exists(Path.Combine(NativeDir, "host.cmd"));
-            ExtractPayload(AppDir);
-            if (installNative) RegisterNative();
-            TryShortcut();
-            return ApplyDesktopOption(desktopShortcut,
-                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), InstalledExe);
+            string backup = upgrade ? Path.Combine(BaseDir, "app-upgrade-backup-" + Guid.NewGuid().ToString("N")) : null;
+            if (backup != null) Directory.Move(AppDir, backup);
+            try
+            {
+                ExtractPayload(AppDir);
+                if (installNative) RegisterNative();
+                TryShortcut();
+                bool shortcutReady = ApplyDesktopOption(desktopShortcut,
+                    Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), InstalledExe);
+                if (backup != null && Directory.Exists(backup)) Directory.Delete(backup, true);
+                return shortcutReady;
+            }
+            catch
+            {
+                if (Directory.Exists(AppDir)) Directory.Delete(AppDir, true);
+                if (backup != null && Directory.Exists(backup)) Directory.Move(backup, AppDir);
+                throw;
+            }
+        }
+
+        static bool StopRunningClient()
+        {
+            try
+            {
+                using (var exit = EventWaitHandle.OpenExisting(ExitEventName)) exit.Set();
+            }
+            catch (WaitHandleCannotBeOpenedException) { }
+            catch (UnauthorizedAccessException) { }
+
+            DateTime deadline = DateTime.UtcNow.AddSeconds(8);
+            while (DateTime.UtcNow < deadline && ClientMutexExists()) Thread.Sleep(150);
+            if (!ClientMutexExists()) return true;
+
+            // Older clients do not know the exit event. Only terminate a process
+            // whose executable is exactly this installation, and include its SSH children.
+            foreach (var process in Process.GetProcessesByName("StudioWright"))
+            {
+                try
+                {
+                    string path = process.MainModule == null ? null : process.MainModule.FileName;
+                    if (!String.Equals(Path.GetFullPath(path ?? ""), Path.GetFullPath(InstalledExe),
+                                       StringComparison.OrdinalIgnoreCase)) continue;
+                    using (var taskkill = Process.Start(new ProcessStartInfo("taskkill",
+                        "/PID " + process.Id + " /T /F") {
+                            UseShellExecute = false, CreateNoWindow = true,
+                            RedirectStandardOutput = true, RedirectStandardError = true }))
+                    {
+                        taskkill.WaitForExit(5000);
+                    }
+                }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+                finally { process.Dispose(); }
+            }
+            deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline && ClientMutexExists()) Thread.Sleep(150);
+            return !ClientMutexExists();
+        }
+
+        static bool ClientMutexExists()
+        {
+            try { using (Mutex.OpenExisting(InstanceMutexName)) return true; }
+            catch (WaitHandleCannotBeOpenedException) { return false; }
+            catch (UnauthorizedAccessException) { return true; }
         }
 
         static void ExtractPayload(string appDir)
@@ -278,13 +340,13 @@ namespace StudioWrightClient
     {
         public SetupForm()
         {
-            Text = "算力中心 · 操作端安装"; Width = 540; Height = 310;
+            Text = "算力中心 · 操作端安装或升级"; Width = 540; Height = 310;
             Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             StartPosition = FormStartPosition.CenterScreen;
             var info = new Label { Left = 24, Top = 20, Width = 470, Height = 115,
                 Text = "安装独立桌面算力中心，自动发现并连接 Ubuntu。窗口最小化后收纳到系统托盘。\r\n\r\n安装包不包含账号、密钥、素材或对话记录，现有服务和浏览器资料不会被覆盖。" };
             var desktopShortcut = new CheckBox { Left = 24, Top = 139, Width = 280, Height = 26, Text = "在桌面创建快捷方式", Checked = true };
-            var install = new Button { Left = 24, Top = 182, Width = 155, Height = 36, Text = "安装到当前用户" };
+            var install = new Button { Left = 24, Top = 182, Width = 155, Height = 36, Text = "安装或升级" };
             var cancel = new Button { Left = 190, Top = 182, Width = 100, Height = 36, Text = "取消" };
             Controls.Add(info); Controls.Add(desktopShortcut); Controls.Add(install); Controls.Add(cancel);
             install.Click += delegate {

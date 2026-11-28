@@ -26,6 +26,9 @@ namespace StudioWrightDesktop
         public static readonly string ProfileDir = Path.Combine(DataDir, "WebView2");
         public const int DiscoveryPort = 18925;
         public const string Workbench = "http://127.0.0.1:18920/";
+        public const string InstanceMutexName = @"Local\StudioWrightDesktop.Instance";
+        public const string ShowEventName = @"Local\StudioWrightDesktop.Show";
+        public const string ExitEventName = @"Local\StudioWrightDesktop.Exit";
 
         public static string VersionLabel()
         {
@@ -58,24 +61,30 @@ namespace StudioWrightDesktop
                 return;
             }
             bool created;
-            using (var mutex = new Mutex(true, @"Local\StudioWrightDesktop.Instance", out created))
+            using (var mutex = new Mutex(true, InstanceMutexName, out created))
             {
                 if (!created)
                 {
-                    try { using (var existing = EventWaitHandle.OpenExisting(@"Local\StudioWrightDesktop.Show")) existing.Set(); }
+                    try { using (var existing = EventWaitHandle.OpenExisting(ShowEventName)) existing.Set(); }
                     catch (WaitHandleCannotBeOpenedException) { }
                     return;
                 }
-                using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\StudioWrightDesktop.Show"))
+                using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName))
+                using (var exit = new EventWaitHandle(false, EventResetMode.AutoReset, ExitEventName))
                 {
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
                     var window = new DesktopWindow();
                     var listener = new Thread(delegate() {
-                        while (show.WaitOne())
+                        var handles = new WaitHandle[] { show, exit };
+                        while (true)
                         {
+                            var signaled = WaitHandle.WaitAny(handles);
                             if (window.IsDisposed) return;
-                            try { window.BeginInvoke((Action)window.RestoreWindow); } catch (InvalidOperationException) { }
+                            try {
+                                window.BeginInvoke((Action)(signaled == 1 ? window.RequestExit : window.RestoreWindow));
+                            } catch (InvalidOperationException) { return; }
+                            if (signaled == 1) return;
                         }
                     });
                     listener.IsBackground = true; listener.Start();
@@ -447,6 +456,13 @@ namespace StudioWrightDesktop
         }
 
         public void RestoreWindow() { if (IsDisposed) return; Show(); WindowState=FormWindowState.Normal; Activate(); }
+
+        public void RequestExit()
+        {
+            if (IsDisposed) return;
+            exiting = true;
+            Close();
+        }
 
         void OpenConnection()
         {
