@@ -2146,13 +2146,23 @@ function updateAccountCooldowns() {
 
 setInterval(updateAccountCooldowns, 1000);
 
-function geminiCardStatus(canCall, callBlocked, quota, now, recovery) {
-  if (quota?.status === 'verification_required') return {label:'待 Google 核验', attention:false};
+function geminiCardStatus(canCall, callBlocked, quota, now, recovery, blockReason) {
+  if (blockReason === 'verification_required' || quota?.status === 'verification_required')
+    return {label:'Google 验证限制 · 非额度耗尽', attention:true};
+  if (blockReason === 'authorization_required' || quota?.status === 'authorization_required')
+    return {label:'需要重新授权 · 非额度耗尽', attention:true};
+  if (quota?.status === 'eligibility_failed')
+    return {label:'Google 资格检查失败 · 未确认封禁', attention:true};
+  if (quota?.status === 'network_error') return {label:'额度读取网络失败 · 无法判断额度或封禁', attention:true};
+  if (quota?.status === 'unavailable') return {label:'额度读取失败 · 无法判断额度或封禁', attention:true};
+  const fresh = quota?.status === 'ok' && Number.isFinite(quota.checked_at) && now - quota.checked_at >= 0 && now - quota.checked_at <= 600;
+  const zeroWindows = ['five_hour','weekly'].filter(window => quota?.[window]?.remaining_percent === 0);
   if (callBlocked && recovery && quota?.status !== 'authorization_required') {
-    const age = now - quota?.checked_at;
-    const depleted = quota?.status === 'ok' && age >= 0 && age <= 600 &&
-      ['five_hour','weekly'].some(w => quota?.[w]?.remaining_percent === 0);
-    const label = recovery === 'checking' ? '自动复查中' : depleted ? '等待额度恢复' : '等待自动复查';
+    const missingWindows = ['five_hour','weekly'].filter(window => !Number.isFinite(quota?.[window]?.remaining_percent));
+    const depleted = fresh && zeroWindows.length > 0;
+    const label = recovery === 'checking' ? '正在核对额度' : depleted
+      ? missingWindows.length ? '已确认一个额度窗口为 0 · 另一个待读取' : '额度已确认用尽 · 等待恢复'
+      : '额度或频率受限 · 等待读取确认';
     return {label, attention:true, automaticQuotaRecovery:true};
   }
   if (callBlocked) return {label:'暂不可用', attention:true};
@@ -2203,6 +2213,9 @@ function accountOfficialQuotaMarkup(key) {
   const quotaReason = {
     verification_required:row?.reason==='provider_validation_no_entry' ? '额度查询受限，Google 未提供验证入口' : 'Google 验证尚未通过，额度暂不可读',
     authorization_required:'Google 要求重新授权后读取额度',
+    eligibility_failed:'Google 资格检查失败，未确认账号封禁',
+    network_error:'额度读取网络失败，无法判断额度或封禁',
+    unavailable:'额度未返回，无法判断额度或封禁',
   }[row?.status];
   let message = quotaReason || '';
   if (!officialQuotaReadFailed && officialQuotaData?.refreshing && (!fresh || !available))
@@ -2677,7 +2690,8 @@ function renderAccounts() {
     const quotaRecovery = callState.data?.restriction === 'official_call_blocked' &&
       callState.data?.block_reason === 'quota_or_rate_limit' && (geminiRow?.checking ? 'checking' : 'waiting');
     const geminiCard = geminiCardStatus(geminiReady, callBlocked,
-      officialQuotaReadFailed ? null : officialQuotaData?.accounts?.[quotaKey], Date.now()/1000, quotaRecovery);
+      officialQuotaReadFailed ? null : officialQuotaData?.accounts?.[quotaKey], Date.now()/1000, quotaRecovery,
+      callState.data?.block_reason);
     const flowIssues = flowRow?.issues || [];
     const geminiIssues = issues.filter(issue => !issue.key.startsWith('flow_') && issue.key !== 'quota_stale' && issue.key !== 'gemini_confirmed_verification');
     const windowIssue = flowWindowIssue(item.profile, state.snapshot);
@@ -5321,9 +5335,12 @@ function renderOfficialQuota() {
         <thead><tr><th>账号</th><th>5 小时剩余</th><th>每周剩余</th><th>状态</th></tr></thead>
         <tbody>${advancedRows.map(([key,row])=>{
           const account = state.channelStatus?.accounts?.find(item=>item.account_key===key);
-          const status = row.status==='verification_required' || account?.block_reason==='verification_required' ? '等待 Google 验证'
-            : account?.advanced_quota_restriction==='quota_exhausted' ? '等待额度恢复'
-            : account?.advanced_quota_restriction==='authorization_required' ? '等待重新授权'
+          const status = row.status==='verification_required' || account?.block_reason==='verification_required' ? 'Google 验证限制 · 非额度耗尽'
+            : row.status==='authorization_required' || account?.block_reason==='authorization_required' ? '需要重新授权 · 非额度耗尽'
+            : row.status==='eligibility_failed' ? '资格检查失败 · 未确认封禁'
+            : row.status==='network_error' || row.status==='unavailable' ? '额度读取失败 · 无法判断'
+            : account?.advanced_quota_restriction==='quota_exhausted' && ['five_hour','weekly'].every(window => Number.isFinite(row[window]?.remaining_percent)) ? '额度已确认用尽 · 等待恢复'
+            : account?.advanced_quota_restriction==='quota_exhausted' ? '一个额度窗口为 0 · 另一窗口待读取'
             : !row.models?.length ? '等待实测开通'
             : account?.dispatch_eligible===false ? '暂不可派发' : '已开通';
           return `<tr><th scope="row">${esc(names.get(key) || '已登记账号')}</th><td>${number(savedQuotaValue(row,'five_hour'))}</td><td>${number(savedQuotaValue(row,'weekly'))}</td><td>${status}</td></tr>`;

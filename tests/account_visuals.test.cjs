@@ -336,13 +336,16 @@ test('Gemini quota blocks show automatic recovery while Google verification stay
   const context = vm.createContext({});
   load('geminiCardStatus', context);
   const render = (quota, recovery, blocked = true) => context.geminiCardStatus(!blocked, blocked, quota, now, recovery);
-  const empty = {status:'ok', checked_at:now-10, five_hour:{remaining_percent:0}};
-  assert.equal(render(empty, 'waiting').label, '等待额度恢复');
+  const empty = {status:'ok', checked_at:now-10, five_hour:{remaining_percent:0}, weekly:{remaining_percent:0}};
+  assert.equal(render(empty, 'waiting').label, '额度已确认用尽 · 等待恢复');
   assert.equal(render(empty, 'waiting').automaticQuotaRecovery, true);
-  assert.equal(render(null, 'waiting').label, '等待自动复查');
-  assert.equal(render(null, 'checking').label, '自动复查中');
-  assert.equal(render({status:'verification_required'}, 'waiting').label, '待 Google 核验');
+  assert.equal(render(null, 'waiting').label, '额度或频率受限 · 等待读取确认');
+  assert.equal(render(null, 'checking').label, '正在核对额度');
+  assert.equal(render({status:'verification_required'}, 'waiting').label, 'Google 验证限制 · 非额度耗尽');
   assert.equal(render({status:'authorization_required'}, 'waiting').automaticQuotaRecovery, undefined);
+  assert.equal(render({status:'eligibility_failed'}, 'waiting').label, 'Google 资格检查失败 · 未确认封禁');
+  assert.equal(render({status:'ok',checked_at:now-10,five_hour:{remaining_percent:0}}, 'waiting').label, '已确认一个额度窗口为 0 · 另一个待读取');
+  assert.equal(context.geminiCardStatus(false, true, {status:'network_error'}, now, 'waiting').label, '额度读取网络失败 · 无法判断额度或封禁');
   assert.equal(render(null, null, false).label, '可调用');
 });
 
@@ -442,11 +445,14 @@ test('a missing Gemini quota is neutral, and a confirmed zero stays visible', ()
     context.officialQuotaData.accounts.account = row;
     return vm.runInContext("accountOfficialQuotaMarkup('account')", context);
   };
-  for (const status of ['not_read', 'unavailable', 'network_error', 'eligibility_failed']) {
+  for (const status of ['not_read']) {
     const {message, html} = show({status});
     assert.equal(message, '额度暂未获取');
     assert.doesNotMatch(html, /<progress/);
   }
+  assert.equal(show({status:'unavailable'}).message, '额度未返回，无法判断额度或封禁');
+  assert.equal(show({status:'network_error'}).message, '额度读取网络失败，无法判断额度或封禁');
+  assert.equal(show({status:'eligibility_failed'}).message, 'Google 资格检查失败，未确认账号封禁');
   const partial = show({status: 'ok', checked_at: now, five_hour: {remaining_percent: 0}});
   assert.equal(partial.message, '部分额度待读取');
   assert.match(partial.html, /<progress[^>]*max="100" value="0"/);
