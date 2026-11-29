@@ -13,6 +13,7 @@
 - `GET /health`：统一 API 存活检查，不需要密钥；它只说明 18922 端口可访问。
 - `GET /api/health`：带密钥读取 API v1、部署信息和请求策略。
 - `GET /api/snapshot`：读取当前 `flow_models`、`tasks`、`real_accounts` 以及可用状态。模型列表和账号状态会变化，提交前应重新读取。
+- `GET /api/gemini/models`：按完整文字型号读取已登记、可派发和受限的账号数量。
 
 健康检查和快照都不提交生成任务。
 
@@ -30,7 +31,7 @@
 | `409` | 请求状态不允许继续操作 | 先查询原任务或请求记录 |
 | `502` / `503` | 上游或连接暂时不可用 | 保留原编号，稍后查询 |
 
-错误响应统一为 `{"error":"原因"}`。收到连接超时、`502`、`503` 或 `unknown` 时，不能根据结果不明重发生成。
+错误响应都含 `error`。Gemini 无法按指定型号派发时，回执还包含可供程序读取的 `code` 和 `availability`。收到连接超时、`502`、`503` 或 `unknown` 时，不能根据结果不明重发生成。
 
 提交前读取账号池如果遇到临时连接故障、超时或后端暂时不可用，StudioWright 会自动重新读取一次。两次都失败时会返回「现有账号池暂不可读取」，这次提交不会入队。这个读取与模型重试独立，`retry_policy: never` 仍会禁止模型重试。
 
@@ -95,6 +96,21 @@ Gemini CLI 账号池默认总并发 50，可在操作台 Gemini 卡下设置 1�
 
 **`POST /api/real-pool/chat`** · 传 conversation_id、account: "auto"、prompt，返回 request_id 和 status。
 
+### 查询型号的派单条件
+
+`GET /api/gemini/models` 使用统一 API 的密钥，按账号和完整型号统计。返回 `checked_at`（Unix 秒）、`default_model`、`dispatch_paused`、`accounts`（参与统计的账号总数）和 `models`。每个型号包含以下字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `model` | 完整型号，如 `gemini-4-hydrogen-high` |
+| `registered_accounts` | 当前池里登记该档位的账号数。Flash 按已接入账号池统计 |
+| `available_accounts` | 当前满足该型号自动派发条件的账号数 |
+| `blocked_accounts` | 按原因统计已登记但暂不可派发的账号数，每个账号只计入一个原因 |
+
+`dispatch_paused: true` 表示工作台正在维护，暂缓提交。统计用于新文字请求的选型，提交时仍会重新检查。额度尚未读到的账号按现有派发规则核对，实际额度以上游读数为准。高级档位以每个账号实际跑通后的完整型号登记为准。Hydrogen 高档可用数可以和中档不同。
+
+提交前无符合条件的账号时，HTTP `409` 可返回 `code: "gemini_model_unavailable"`。其 `availability` 沿用上表的字段，启用了保底才附上 `fallback_availability`。已登记数为 0 表示该完整型号尚未登记。`blocked_accounts` 的常见原因包括 `quota_exhausted`（官方额度已用尽）、`quota_or_rate_limit`（调用受限，原因待复查）、`verification_required`（需 Google 核验）、`authorization_required`（需重新授权）、`authorization_not_ready`（授权未就绪）和 `dispatch_paused`（账号暂停）。
+
 ### 模型与 Flash 保底
 
 | 模型 | 可选 `effort` | 用途 |
@@ -111,13 +127,20 @@ Gemini CLI 账号池默认总并发 50，可在操作台 Gemini 卡下设置 1�
 - 查询回执里的 `requested_model` 查看主模型，`model` 查看实际模型，`fallback.used` 和 `fallback.reason` 查看是否保底及原因。续聊使用原对话编号，新消息采用新请求编号。
 
 ```python
-chat = call("/api/conversations", {"title": "只用 HY"})
+target = "gemini-4-hydrogen-high"
+catalog = call("/api/gemini/models")
+entry = next(row for row in catalog["models"] if row["model"] == target)
+if catalog["dispatch_paused"] or entry["available_accounts"] == 0:
+    raise RuntimeError(f"{target} 暂不可派发，账号状态 {entry}")
+
+chat = call("/api/conversations", {"title": "Hydrogen 高档终审"})
 rid = str(uuid4())
 print("请求编号:", rid, flush=True)
 submission = call("/api/real-pool/chat", {
     "conversation_id": chat["id"], "account": "auto",
-    "prompt": "请列出这个方案的三个关键风险。",
-    "fallback_model": False
+    "model": target, "effort": "high",
+    "prompt": "请根据给定证据列出三条关键风险。",
+    "fallback_model": False, "retry_policy": "never"
 }, rid)
 print(submission["model"])
 # 后续用 call(f"/api/real-pool/requests/{rid}") 查询最终型号和回复。

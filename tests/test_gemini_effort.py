@@ -1,18 +1,101 @@
 import json,os,sys,tempfile,time,unittest,uuid
 from contextlib import closing
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from types import SimpleNamespace as S
 from unittest.mock import Mock,patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'packaging/ubuntu/snapshot/workbench'))
 from gemini_effort import resolve,DEFAULT,DEFAULT_TEXT_MODEL,NEON_FAMILY,HYDROGEN_FAMILY,CARBON_FAMILY,THOUGHT_LEVELS,text_model_options
 from official_runtime import OfficialRuntime
 from official_pool import OfficialPool
+from server import make_handler
+from unified_api import allowed_route, handler_for
 from live_pool import RealPool
 from dispatch_limit import DispatchBusy
 import test_gemini_stability as fixtures
 from test_flow_regressions import fixture_directory
 
 class Effort(unittest.TestCase):
+    @patch('official_pool.reader_for')
+    def test_exact_model_catalog_and_rejected_submission_use_the_same_account_scope(self, reader_for):
+        self.assertEqual(allowed_route('GET', '/api/gemini/models'), 'workbench')
+        self.assertIsNone(allowed_route('POST', '/api/gemini/models'))
+        self.assertIsNone(allowed_route('GET', '/api/gemini/models?account=a'))
+        medium, quota_limit, verification, paused, authorization, outsider = (char * 64 for char in 'abcdef')
+        high = HYDROGEN_FAMILY + '-high'
+        middle = HYDROGEN_FAMILY + '-medium'
+        quota = {
+            quota_limit: {'status': 'ok', 'checked_at': time.time(), 'weekly': {'remaining_percent': 0}},
+            verification: {'status': 'verification_required'},
+        }
+        reader_for.return_value.cached_accounts.side_effect = lambda keys: {key: quota.get(key, {}) for key in keys}
+        with fixture_directory() as directory, closing(RealPool(directory, directory)) as pool:
+            official = pool.official
+            official.runtime = S(
+                inventory=lambda: {key: key != authorization for key in (medium, quota_limit, verification, paused, authorization, outsider)},
+                text_models=lambda: {medium: {middle}, **{key: {high} for key in (quota_limit, verification, paused, authorization, outsider)}},
+            )
+            items = [{'key': 'flow-account-' + key} for key in (medium, quota_limit, verification, paused, authorization)]
+            with pool.connection() as db:
+                db.execute('INSERT INTO account_preferences(account_key,gemini_enabled) VALUES(?,0)', (paused,))
+                db.execute('INSERT INTO official_account_blocks VALUES(?,?,?)', (quota_limit, 'quota_or_rate_limit', time.time()))
+            catalog = official.model_catalog(items)
+            entries = {row['model']: row for row in catalog['models']}
+            self.assertEqual(catalog['accounts'], 5)
+            self.assertEqual(entries[middle]['available_accounts'], 1)
+            self.assertEqual(entries[high], {
+                'model': high, 'registered_accounts': 4, 'available_accounts': 0,
+                'blocked_accounts': {'quota_exhausted': 1, 'verification_required': 1,
+                                     'dispatch_paused': 1, 'authorization_not_ready': 1},
+            })
+            source = S(snapshot=lambda *, submission: {'real_accounts': {'available': submission, 'items': items}})
+            backend = make_handler(source, real_pool=pool, coordinator=object())
+            test_keys = S(allows=lambda token: token == 'fixture')
+            request = str(uuid.uuid4())
+            with ThreadingHTTPServer(('127.0.0.1', 0), backend) as workbench:
+                gateway = handler_for(test_keys, upstream_port=workbench.server_port)
+                with ThreadingHTTPServer(('127.0.0.1', 0), gateway) as api:
+                    threads = [Thread(target=server.serve_forever, daemon=True) for server in (workbench, api)]
+                    for thread in threads:
+                        thread.start()
+                    try:
+                        with closing(HTTPConnection('127.0.0.1', api.server_port, timeout=5)) as http:
+                            auth = {'Authorization': 'Bearer fixture'}
+
+                            def call(method, path, body=None, headers=None):
+                                http.request(method, path, body, headers or {})
+                                response = http.getresponse()
+                                return response.status, json.loads(response.read())
+
+                            self.assertEqual(call('GET', '/api/gemini/models')[0], 401)
+                            status, body = call('GET', '/api/gemini/models', headers=auth)
+                            self.assertEqual(status, 200)
+                            self.assertEqual(body['models'], catalog['models'])
+                            conversation = pool.create_conversation('fixture')
+                            message = {'account': 'auto', 'prompt': 'test', 'model': high,
+                                       'fallback_model': False, 'conversation_id': conversation['id']}
+                            status, body = call('POST', '/api/real-pool/chat', json.dumps(message),
+                                                auth | {'Content-Type': 'application/json', 'Idempotency-Key': request})
+                            self.assertEqual(status, 409)
+                            self.assertEqual(body['code'], 'gemini_model_unavailable')
+                            self.assertEqual(body['availability'], entries[high])
+                            missing = message | {'model': CARBON_FAMILY + '-high'}
+                            status, body = call('POST', '/api/real-pool/chat', json.dumps(missing),
+                                                auth | {'Content-Type': 'application/json', 'Idempotency-Key': request})
+                            self.assertEqual(status, 409)
+                            self.assertEqual(body['availability']['registered_accounts'], 0)
+                            self.assertEqual(body['availability']['blocked_accounts'], {})
+                            self.assertIn('没有账号登记', body['error'])
+                    finally:
+                        api.shutdown()
+                        workbench.shutdown()
+                        for thread in threads:
+                            thread.join()
+            with pool.connection() as db:
+                self.assertIsNone(db.execute('SELECT 1 FROM requests WHERE request_id=?', (request,)).fetchone())
+
     def test_supported_and_fallback(self):
         for level in ('low','medium','high'):
             self.assertEqual(resolve(effort=level),'gemini-3.8-flash-'+level)

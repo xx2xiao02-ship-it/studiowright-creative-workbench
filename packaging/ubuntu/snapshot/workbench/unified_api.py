@@ -29,7 +29,7 @@ def allowed_route(method, target):
     if method == 'GET':
         if re.fullmatch(r'/api/music/jobs/[0-9a-f-]{36}', path):
             return 'workbench'
-        if path in ('/api/health', '/api/snapshot', '/api/conversations'):
+        if path in ('/api/health', '/api/snapshot', '/api/conversations', '/api/gemini/models'):
             return 'workbench'
         if re.fullmatch(r'/api/(?:conversations|real-pool/requests|real-pool/flow-requests)/[0-9a-f-]{36}', path):
             return 'workbench'

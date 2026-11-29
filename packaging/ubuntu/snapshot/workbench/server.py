@@ -1713,6 +1713,16 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
             if self.path == '/api/official-quota':
                 from official_quota import reader_for
                 return self.json_response(200, reader_for(real_pool.official.runtime).snapshot(refresh=False) if real_pool else {'schema_version':1,'accounts':{},'total_accounts':0,'known_accounts':0,'windows':{}})
+            if self.path == '/api/gemini/models':
+                if not real_pool:
+                    return self.json_response(503, {'error': 'Gemini 模型账号池暂不可用。'})
+                try:
+                    accounts = sources.snapshot(submission=True)['real_accounts']
+                    if accounts['available']:
+                        return self.json_response(200, real_pool.official.model_catalog(accounts['items']))
+                except (OSError, ValueError, sqlite3.Error):
+                    pass
+                return self.json_response(503, {'error': 'Gemini 模型账号池暂不可读取。'})
             if self.path == '/api/channel-status':
                 from channel_status import read_status
                 data = read_status(real_pool.path, real_pool.official.public_status()) if real_pool else {'schema_version': 1, 'available': False}
@@ -2631,7 +2641,7 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
                         record, created = real_pool.generate(data['account'], data['prompt'], self.headers.get('Idempotency-Key', ''), account_data['items'], **retry_kwargs)
                     return self.json_response(201 if created else 200, record)
                 except DispatchBusy as exc:
-                    return self.json_response(409, {'error': str(exc)})
+                    return self.json_response(409, {'error': str(exc), **getattr(exc, 'details', {})})
                 except (ValueError, UnicodeError) as exc:
                     return self.json_response(400, {"error": str(exc) or "请求内容格式不正确。"})
                 except Exception:

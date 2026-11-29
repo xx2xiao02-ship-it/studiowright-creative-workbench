@@ -61,6 +61,55 @@ def model_candidates(eligible,model,models,quota,now):
             if (model not in ADVANCED_MODELS or model in models.get(key,()))
             and not account_quota_restriction(model,quota.get(key,{}),now)]
 
+def model_availability(model, restrictions, models, quota, blocks, now):
+    registered = [key for key in restrictions
+                  if model not in ADVANCED_MODELS or model in models.get(key,())]
+    eligible = [key for key in registered if restrictions[key] is None]
+    available = set(model_candidates(eligible, model, models, quota, now))
+    blocked = {}
+    for key in registered:
+        if key in available:
+            continue
+        limit = account_quota_restriction(model, quota.get(key, {}), now)
+        reason = restrictions[key] or limit
+        if reason == 'official_call_blocked':
+            recorded = blocks.get(key)
+            if recorded in (QUOTA_LIMIT_BLOCK, 'official_quota_exhausted', 'activation_quota_exhausted'):
+                reason = limit or QUOTA_LIMIT_BLOCK
+            elif recorded == 'verification_required':
+                reason = recorded
+            elif recorded in (AUTH_UNSENT, 'authorization_still_required'):
+                reason = 'authorization_required'
+        blocked[reason] = blocked.get(reason, 0) + 1
+    return {'model': model, 'registered_accounts': len(registered),
+            'available_accounts': len(available), 'blocked_accounts': blocked}
+
+
+class GeminiModelUnavailable(DispatchBusy):
+    def __init__(self, availability, fallback=None):
+        reasons = {
+            'authorization_not_ready': '授权未就绪', 'authorization_required': '需重新授权',
+            'authorization_in_progress': '正在授权', 'verification_required': '需 Google 核验',
+            'quota_exhausted': '额度已用尽', QUOTA_LIMIT_BLOCK: '额度或频率受限待核对',
+            'dispatch_paused': '已暂停', 'official_call_blocked': '其他调用限制',
+        }
+        model = availability['model']
+        if not availability['registered_accounts']:
+            explanation = '没有账号登记该完整型号'
+        else:
+            explanation = '、'.join(f'{count} 个账号{reasons.get(reason, "状态待核对")}'
+                                    for reason, count in sorted(availability['blocked_accounts'].items()))
+        super().__init__(f'{model} 暂不可派发，{explanation}。消息未发送。')
+        self.details = {'code': 'gemini_model_unavailable', 'availability': availability}
+        if fallback is not None:
+            self.details['fallback_availability'] = fallback
+
+
+def permitted_account_keys(items):
+    return list(dict.fromkeys(item.get('key', '').removeprefix('flow-account-')
+                              for item in items if isinstance(item, dict)))
+
+
 def text_default_for(models):
     return DEFAULT_TEXT_MODEL if any(DEFAULT_TEXT_MODEL in levels for levels in models.values()) else MODEL
 
@@ -447,6 +496,22 @@ class OfficialPool:
         self.wake.set()
         return result
 
+    def model_catalog(self, items):
+        inventory = self.runtime.inventory()
+        models = self.runtime.text_models()
+        permitted = [key for key in permitted_account_keys(items) if key in inventory]
+        quota = self.account_quotas(permitted)
+        now = time.time()
+        with self.pool.connection() as db:
+            db.execute('BEGIN')
+            restrictions = {key: self.reason(db, key, inventory) for key in permitted}
+            blocks = dict(db.execute('SELECT account_key,reason FROM official_account_blocks'))
+            paused = self.pool.maintenance()
+        return {'schema_version': 1, 'checked_at': now, 'dispatch_paused': paused,
+                'default_model': text_default_for(models), 'accounts': len(permitted),
+                'models': [model_availability(model, restrictions, models, quota, blocks, now)
+                           for model in sorted(ADVANCED_MODELS | set(MODELS.values()))]}
+
     def public_status(self):
         available=self.runtime.inventory()
         text_models=self.runtime.text_models()
@@ -599,7 +664,7 @@ class OfficialPool:
         now=time.time();available=self.runtime.inventory()
         quota=self.account_quotas(available) if not readiness_probe or quota_recheck is not None else {}
         selection='auto' if account=='auto' else 'manual'
-        permitted=list(dict.fromkeys(i.get('key','').removeprefix('flow-account-') for i in items if isinstance(i,dict)))
+        permitted=permitted_account_keys(items)
         with self.pool.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             try:
@@ -658,9 +723,10 @@ class OfficialPool:
                 advanced=model in ADVANCED_MODELS
                 if fallback_model and not advanced:
                     raise ValueError('当前主模型无法使用 Flash 保底。')
-                eligible=[k for k in permitted if self.reason(
+                restrictions={k:self.reason(
                     db,k,available,(quota_recheck or self.readiness_block(db,k)) if readiness_probe and k==account else None,
-                    readiness_probe=readiness_probe and k==account) is None]
+                    readiness_probe=readiness_probe and k==account) for k in permitted if k in available}
+                eligible=[k for k in restrictions if restrictions[k] is None]
                 requested_model=model
                 fallback_reason=None
                 if advanced and account!='auto' and model not in models.get(account,()):
@@ -672,12 +738,16 @@ class OfficialPool:
                         if candidates:
                             model,fallback_reason=fallback_model,'advanced_pool_unavailable'
                     if not candidates:
-                        raise DispatchBusy('没有额度可用且授权就绪的账号，消息未发送。')
+                        blocks=dict(db.execute('SELECT account_key,reason FROM official_account_blocks'))
+                        primary=model_availability(model,restrictions,models,quota,blocks,now)
+                        fallback=(model_availability(fallback_model,restrictions,models,quota,blocks,now)
+                                  if fallback_model else None)
+                        raise GeminiModelUnavailable(primary,fallback)
                     account=self.priority_order(candidates)[0]
                 else:
                     if account not in eligible:raise Conflict('该账号授权未就绪、已暂停或存在未确认结果，消息未发送。')
                     if account_quota_restriction(model,quota.get(account,{}),now):
-                        raise DispatchBusy('原账号需要验证或额度恢复，本次未发送。')
+                        raise GeminiModelUnavailable(model_availability(model,{account: None},models,quota,{},now))
                 if not conv:
                     conversation_id=str(uuid.uuid4())
                     title='Gemini 云端验活' if readiness_probe else ('识图 · ' if image_analysis else '')+prompt.strip()[:36]
