@@ -4,14 +4,14 @@ StudioWright 把 **Flow 图片与视频生成、Gemini 对话与识图、音乐�
 
 **Windows 负责操作，Ubuntu 负责执行和保存数据。** Windows 桌面端通过 SSH 连接 Ubuntu，支持局域网发现和系统托盘。任务、账号状态、项目和素材由 Ubuntu 上的服务管理。
 
-[下载 v1.0.4](https://github.com/xx2xiao02-ship-it/studiowright-creative-workbench/releases/tag/v1.0.4) · [安装说明](docs/安装说明.md) · [API 文档](docs/API.md) · [版本记录](CHANGELOG.md)
+[下载 v1.0.5](https://github.com/xx2xiao02-ship-it/studiowright-creative-workbench/releases/tag/v1.0.5) · [安装说明](docs/安装说明.md) · [API 文档](docs/API.md) · [版本记录](CHANGELOG.md)
 
 ## 可以做什么
 
 | 功能 | 用法 |
 | --- | --- |
 | **Flow 图片与视频** | 用提示词生成图片或视频，可带参考素材。自动派发会选择可用账号，并复用或创建该账号的工作项目。可以回查原任务、失败原因和生成文件。 |
-| **Gemini 对话与识图** | 通过 Ubuntu 上的 Google Antigravity CLI 调用。支持文字对话、推理和图片分析。可用型号与思考等级取决于账号授权和额度，同一对话沿用实际分配的账号与模型。 |
+| **Gemini 对话与识图** | 通过 Ubuntu 上的 Google Antigravity CLI 调用。支持文字对话、推理和图片分析。可用型号与思考等级取决于账号授权和额度，文字对话遇到明确额度拒绝且未产生回复时可携带历史上下文切换到其他账号。 |
 | **音乐生成** | 通过单独部署的音乐后台，按提示词生成音频，查看进度并取回结果。成功入库后可按风格、情绪、乐器等标签筛选。 |
 | **素材库** | 管理图片、视频和音频，保留来源及任务编号，支持预览、检索、标签和原文件下载。图片和视频可交给 Gemini 补充内容标签或镜头说明。 |
 | **账号池与任务记录** | 分开管理 Flow 和 Gemini 账号，查看登录、就绪状态和额度。Flow 账号移除后仍可查询历史任务。刷新、断线或结果待确认时，可沿用原编号继续查询。 |
@@ -21,9 +21,9 @@ StudioWright 把 **Flow 图片与视频生成、Gemini 对话与识图、音乐�
 
 | 安装包 | 下载与要求 |
 | --- | --- |
-| **Ubuntu 全量服务端** | [下载 Ubuntu 24.04 安装包](https://github.com/xx2xiao02-ship-it/studiowright-creative-workbench/releases/download/v1.0.4/StudioWright-Ubuntu-24.04-Setup-1.0.4.run)。使用 Ubuntu 24.04 桌面版（x86-64、GNOME 46），提前安装 Chrome。 |
-| **Windows 全量操作端** | [下载 Windows 安装包](https://github.com/xx2xiao02-ship-it/studiowright-creative-workbench/releases/download/v1.0.4/StudioWright-Windows-Desktop-Setup-v1.0.4.exe)。使用 Windows x64，需要 WebView2 Runtime，嵌入式 Python 已随包提供。 |
-| **SHA-256 校验** | [下载校验文件](https://github.com/xx2xiao02-ship-it/studiowright-creative-workbench/releases/download/v1.0.4/SHA256SUMS.txt)。校验值用于检查安装包下载是否完整。 |
+| **Ubuntu 全量服务端** | [下载 Ubuntu 24.04 安装包](https://github.com/xx2xiao02-ship-it/studiowright-creative-workbench/releases/download/v1.0.5/StudioWright-Ubuntu-24.04-Setup-1.0.5.run)。使用 Ubuntu 24.04 桌面版（x86-64、GNOME 46），提前安装 Chrome。 |
+| **Windows 全量操作端** | [下载 Windows 安装包](https://github.com/xx2xiao02-ship-it/studiowright-creative-workbench/releases/download/v1.0.5/StudioWright-Windows-Desktop-Setup-v1.0.5.exe)。使用 Windows x64，需要 WebView2 Runtime，嵌入式 Python 已随包提供。 |
+| **SHA-256 校验** | [下载校验文件](https://github.com/xx2xiao02-ship-it/studiowright-creative-workbench/releases/download/v1.0.5/SHA256SUMS.txt)。校验值用于检查安装包下载是否完整。 |
 
 1. **先准备 Ubuntu。** 新机器以普通桌面用户运行 Ubuntu 安装包，先用 `--mode system-deps` 准备系统依赖，再用 `--mode new` 安装服务。已有工作台可用 `--mode reuse` 继续使用原服务和数据。要把已有服务升级到 1.0，请按手册分组更新并准备回退。[Ubuntu 安装与升级](docs/DEPLOYMENT.md)
 2. **再连接 Windows。** 安装桌面端后打开「连接 Ubuntu 工作台」，选择局域网发现的主机或手动输入地址。首次连接时向管理员核对 SSH 主机指纹。勾选“记住密码”后，密码会使用当前 Windows 用户加密保存，仅对匹配的 Ubuntu 地址自动回填。[Windows 连接与账号助手](docs/DEPLOYMENT.md#3-windows-操作端)

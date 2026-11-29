@@ -74,6 +74,64 @@ class OfficialSuccessStatistics(unittest.TestCase):
         self.assertEqual(stats['official_outcomes'], {'completed':2,'failed':1})
 
 
+class AccountContextBridge(unittest.TestCase):
+    def test_migrated_conversation_builds_bounded_history(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript("""
+                CREATE TABLE conversations(id TEXT PRIMARY KEY,native_json TEXT);
+                CREATE TABLE conversation_turns(request_id TEXT PRIMARY KEY,conversation_id TEXT,prompt TEXT,attachments TEXT);
+                CREATE TABLE requests(request_id TEXT PRIMARY KEY,response TEXT,status TEXT,created REAL);
+                INSERT INTO conversations VALUES('c','{"context_bridge":true}');
+                INSERT INTO requests VALUES('old','answer','completed',1);
+                INSERT INTO conversation_turns VALUES('old','c','previous question','[]');
+            """)
+            prompt = OfficialPool.context_bridge_prompt(db, 'c', 'new')
+        self.assertIn('previous question', prompt)
+        self.assertIn('answer', prompt)
+        self.assertIn('当前用户消息', prompt)
+
+    def test_quota_refusal_requeues_on_another_account(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript("""
+                CREATE TABLE requests(request_id TEXT PRIMARY KEY,account_key TEXT,status TEXT,finished REAL,response TEXT,note TEXT);
+                CREATE TABLE official_jobs(request_id TEXT PRIMARY KEY,conversation_id TEXT,model TEXT,native_before TEXT,
+                                            reason TEXT,no_retry INTEGER,started REAL,queue_wait_ms REAL,readiness_probe INTEGER);
+                CREATE TABLE conversations(id TEXT PRIMARY KEY,account_key TEXT,native_json TEXT,updated REAL,blocked TEXT);
+                CREATE TABLE official_attempts(request_id TEXT,ordinal INTEGER,status TEXT,reason TEXT,submitted INTEGER,
+                                               finished REAL,total_ms REAL,response TEXT,PRIMARY KEY(request_id,ordinal));
+                CREATE TABLE official_auto_accounts(request_id TEXT PRIMARY KEY,permitted_accounts TEXT);
+                CREATE TABLE account_preferences(account_key TEXT PRIMARY KEY,gemini_enabled INTEGER);
+                CREATE TABLE official_reauth(request_id TEXT,account_key TEXT,state TEXT);
+                CREATE TABLE official_account_blocks(account_key TEXT PRIMARY KEY,reason TEXT,created REAL);
+                INSERT INTO requests VALUES('r','a','dispatching',NULL,NULL,NULL);
+                INSERT INTO official_jobs VALUES('r','c','gemini-3.8-flash-medium','native-a',NULL,0,1,NULL,0);
+                INSERT INTO conversations VALUES('c','a','{"channel":"official_antigravity_cli","model":"gemini-3.8-flash-medium","official_conversation_id":"native-a"}',1,NULL);
+                INSERT INTO official_attempts VALUES('r',1,'running',NULL,NULL,NULL,NULL,NULL);
+                INSERT INTO official_auto_accounts VALUES('r','["a","b"]');
+            """)
+            pool = OfficialPool.__new__(OfficialPool)
+            pool.pool = S(connection=lambda: nullcontext(db), maintenance=lambda: False)
+            pool.runtime = S(inventory=lambda: {'a': True, 'b': True}, text_models=lambda: {})
+            pool.account_quotas = lambda _: {
+                'a': {'status':'ok','checked_at':100,'five_hour':{'remaining_percent':0},'weekly':{'remaining_percent':0}},
+                'b': {'status':'ok','checked_at':100,'five_hour':{'remaining_percent':100},'weekly':{'remaining_percent':100}},
+            }
+            pool.priority_order = lambda items: list(items)
+            pool.wake = threading.Event()
+            job = {'request_id':'r','account_key':'a','model':'gemini-3.8-flash-medium',
+                   'conversation_id':'c','native_before':'native-a','attachments':'[]',
+                   'no_retry':0,'readiness_probe':0}
+            self.assertTrue(pool.switch_unsent_quota_failure(job, {
+                'status':'failed','reason':'quota_or_rate_limit','response':None,'first_text_ms':None,
+                'submitted':True,'total_ms':10,
+            }))
+            self.assertEqual(db.execute('SELECT account_key,status FROM requests').fetchone()[:], ('b','queued'))
+            self.assertEqual(db.execute('SELECT reason FROM official_account_blocks').fetchone()[0], 'quota_or_rate_limit')
+            self.assertIn('context_bridge', json.loads(db.execute('SELECT native_json FROM conversations').fetchone()[0]))
+
+
 class ProbeSlots(unittest.TestCase):
     def test_single_probe_reserves_business_capacity_and_releases(self):
         with tempfile.TemporaryDirectory() as d:
