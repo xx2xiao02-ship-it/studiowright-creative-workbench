@@ -492,11 +492,12 @@ function accountIssues(account, snapshot = state.snapshot, geminiRow = null,
   return issues;
 }
 
-function geminiAccountAvailability(account) {
+function geminiAccountAvailability(account, partner = false) {
   if (account.gemini_removed) return {manual:false, auto:false, reason:'已从 Gemini 号池删除'};
   if (account.gemini_channel === 'official_antigravity_cli') {
     const item = officialAccount(account).data;
-    const permitted = !channelReadFailed && state.channelStatus?.production_send_available === true && item?.dispatch_eligible === true;
+    const permitted = !channelReadFailed && state.channelStatus?.production_send_available === true &&
+      (partner ? item?.partner_dispatch_eligible : item?.dispatch_eligible) === true;
     const reasons = {dispatch_paused:'已手动暂停', unresolved_request:'官方通道有结果待核对', official_call_blocked:'官方授权或调用受限', authorization_not_ready:'官方授权未就绪'};
     return {manual:permitted, auto:permitted, reason:permitted ? (account.gemini_busy ? '可排队 · 官方调用' : '官方授权就绪') : reasons[item?.restriction] || '官方调用暂不可用'};
   }
@@ -516,21 +517,29 @@ function geminiAccountAvailability(account) {
   return {manual: true, auto: automatic, reason};
 }
 
-function geminiSelectionReady(value) {
+function geminiSelectionReady(value, model) {
   const data = state.snapshot?.real_accounts;
   if (!data?.available || !Array.isArray(data.items)) return false;
-  if (value === 'auto') return data.items.some((item) => geminiAccountAvailability(item).auto);
+  const partner = /^(claude-|gpt-oss-)/.test(model || '');
+  const allowed = item => (!partner || item.gemini_model_options?.some(option=>option.id===model))
+    && geminiAccountAvailability(item, partner).manual;
+  if (value === 'auto') return partner ? data.items.some(allowed) : data.items.some(item=>geminiAccountAvailability(item).auto);
   const account = data.items.find((item) => item.key === 'flow-account-' + value);
-  return !!account && geminiAccountAvailability(account).manual;
+  return !!account && allowed(account);
 }
 
-function renderGeminiAccountOptions(select, accounts) {
+function renderGeminiAccountOptions(select, accounts, includePartner = false) {
   const selected = select.value;
   const poolAccounts = accounts.filter(item=>!item.gemini_removed);
-  const autoCount = poolAccounts.filter((item) => geminiAccountAvailability(item).auto).length;
+  function availabilityFor(item){
+    const gemini = geminiAccountAvailability(item);
+    if (!includePartner || gemini.manual || !geminiAccountAvailability(item,true).manual) return gemini;
+    return {manual:true,auto:true,reason:'Claude / GPT 可派发'};
+  }
+  const autoCount = poolAccounts.filter(item=>availabilityFor(item).auto).length;
   const markup = `<option value="auto"${autoCount ? '' : ' disabled'}>按号池优先顺序分配（${autoCount ? autoCount + ' 个可参与' : '暂无符合条件账号'}）</option>`
     + poolAccounts.map((item) => {
-      const availability = geminiAccountAvailability(item);
+      const availability = availabilityFor(item);
       return `<option value="${esc(item.key.slice('flow-account-'.length))}"${availability.manual ? '' : ' disabled'}>${esc(item.email || item.label || item.profile)} · ${esc(availability.reason)}</option>`;
     }).join('');
   if (select.dataset.options === markup) return;
@@ -3586,10 +3595,13 @@ const flashChatChoices=['low','medium','high'].map(effort=>({
 }));
 
 function geminiChatModelChoices(accountKey, accounts) {
+  const mode = accountKey === 'auto' ? 'auto' : 'manual';
   function accountChoices(item) {
     const restricted = officialAccount(item).data?.advanced_quota_restriction;
     return (item.gemini_model_options || []).filter(option =>
-      option.id && option.family && (!restricted || option.quota_group === 'partner'));
+      option.id && option.family && (option.quota_group === 'partner'
+        ? geminiAccountAvailability(item,true)[mode]
+        : !restricted && geminiAccountAvailability(item)[mode]));
   }
   if (accountKey !== 'auto') {
     const item = accounts.find(row => row.key === 'flow-account-' + accountKey);
@@ -3598,7 +3610,6 @@ function geminiChatModelChoices(accountKey, accounts) {
   }
   const choices = new Map(flashChatChoices.map(option => [option.id, option]));
   for (const item of accounts) {
-    if (!geminiAccountAvailability(item).auto) continue;
     for (const option of accountChoices(item)) choices.set(option.id, option);
   }
   return [...choices.values()];
@@ -3610,7 +3621,7 @@ function syncConversationControls(announce = false) {
   const removedBinding=!!item?.account_key && accounts.some(row=>row.key==='flow-account-'+item.account_key && row.gemini_removed);
   $('chatNew').disabled=!ready;
   const prior=select.value;
-  renderGeminiAccountOptions(select,accounts);
+  renderGeminiAccountOptions(select,accounts,true);
   if(item?.account_key && item.auto_switch) {
     select.value='auto';
   } else if(item?.account_key) {
@@ -3655,7 +3666,7 @@ function syncConversationControls(announce = false) {
   effortSelect.disabled=locked || levels.length<2;
   const blockedByHydrogen = hydrogenUnavailable && modelSelect.value === hydrogenModel;
   $('chatModelNote').textContent=imageAnalysis ? 'API 识图记录 · 每次识图独立提问。' : archived ? '历史归档只读；原问答与草稿保留，请新建官方对话。' : blockedByHydrogen && select.value !== 'auto' ? '所选账号的 HY 中档当前不可用，请选择自动分配或核对授权和额度。' : item?.auto_switch ? '优先沿用当前账号。确认本轮尚无回复时，可换号接续，保留所选模型和档位。' : newHydrogenChat && modelSelect.value === hydrogenModel && select.value === 'auto' ? '首轮优先用 HY，无可用账号时在发送前用 Flash 保底。' : '续聊沿用所选账号，可调整思考等级。';
-  $('chatSend').disabled=!ready || !item || archived || pending || chatSending || !!item.hidden || (blockedByHydrogen && select.value !== 'auto') || !geminiSelectionReady(select.value);
+  $('chatSend').disabled=!ready || !item || archived || pending || chatSending || !!item.hidden || (blockedByHydrogen && select.value !== 'auto') || !geminiSelectionReady(select.value,effortSelect.value);
   if(announce && !chatSending) $('chatMessage').textContent=!item ? '请选择或新建对话。' : imageAnalysis ? (pending ? '正在处理识图请求，请等待结果。' : '继续传图请使用 API 文档里的 Gemini 识图接口。') : archived ? '历史记录保留；请新建对话使用官方通道。' : pending ? '任务正在排队或处理；可在原消息下查看处理和重试进度。' : !ready ? '官方调用暂不可用，草稿保留。' : '';
 }
 
@@ -3905,8 +3916,8 @@ $('chatRenameForm').addEventListener('submit', async (event) => {
 $('chatSend').addEventListener('click', async () => {
   if (!activeConversation || chatSending || currentConversation?.simulated) return;
   const account = $('chatAccount').value || 'auto';
-  if (!geminiSelectionReady(account)) { $('chatMessage').textContent = '所选账号当前不能发送，请先到账号页核对状态。'; return; }
   const model = $('chatEffort').value || null;
+  if (!geminiSelectionReady(account,model)) { $('chatMessage').textContent = '所选账号当前不能派发该型号，请核对额度和授权。'; return; }
   const prompt = $('chatPrompt').value;
   if (!prompt.trim()) { $('chatMessage').textContent = '请输入消息。'; return; }
   const files = Array.from($('chatFiles').files || []);

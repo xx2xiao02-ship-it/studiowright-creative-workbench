@@ -19,6 +19,40 @@ from test_flow_regressions import fixture_directory
 
 class Effort(unittest.TestCase):
     @patch('official_pool.reader_for')
+    def test_confirmed_gemini_quota_limit_does_not_block_opus_with_fresh_quota(self,reader_for):
+        key='a'*64
+        opus='claude-opus-5-5-medium'
+        now=time.time()
+        current={'status':'ok','identity_matched':True,'checked_at':now,
+                 'weekly':{'remaining_percent':0,'reset_at':now+3600},
+                 'partner_quota':{'five_hour':{'remaining_percent':95},'weekly':{'remaining_percent':97}}}
+        reader_for.return_value.cached_accounts.return_value={key:current}
+        items=[{'key':'flow-account-'+key}]
+        with fixture_directory() as directory, closing(RealPool(directory,directory)) as pool:
+            official=pool.official
+            official.runtime=S(inventory=lambda:{key:True},text_models=lambda:{key:{opus,DEFAULT_TEXT_MODEL}})
+            with pool.connection() as db:
+                db.execute('INSERT INTO official_account_blocks VALUES(?,?,?)',(key,'quota_or_rate_limit',now-20))
+            def entries():
+                return {row['model']:row for row in official.model_catalog(items)['models']}
+            catalogue=entries()
+            self.assertEqual(catalogue[opus]['available_accounts'],1)
+            self.assertEqual(catalogue[DEFAULT_TEXT_MODEL]['available_accounts'],0)
+            job,_=official.generate(key,'test',str(uuid.uuid4()),items,model=opus,fallback_model=False)
+            claimed=official.claim()
+            self.assertEqual((claimed['request_id'],claimed['model'],claimed['account_key']),
+                             (job['request_id'],opus,key))
+            current['partner_quota']['weekly']['remaining_percent']=0
+            self.assertEqual(entries()[opus]['available_accounts'],0)
+            current['partner_quota']['weekly']['remaining_percent']=97
+            current['checked_at']=now-30
+            self.assertEqual(entries()[opus]['available_accounts'],0)
+            current['checked_at']=now
+            with pool.connection() as db:
+                db.execute("UPDATE official_account_blocks SET reason='verification_required' WHERE account_key=?",(key,))
+            self.assertEqual(entries()[opus]['blocked_accounts'],{'verification_required':1})
+
+    @patch('official_pool.reader_for')
     def test_automatic_followup_stays_pinned_until_safe_to_move(self,reader_for):
         first, second, wrong_tier = (letter*64 for letter in 'abc')
         model = HYDROGEN_FAMILY+'-high'

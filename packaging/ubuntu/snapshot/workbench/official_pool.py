@@ -57,9 +57,22 @@ def quota_restored(row, checked_after, now):
             return False
     return True
 
+def partner_quota_row(row):
+    return {**row.get('partner_quota',{}),'status':row.get('status'),
+            'checked_at':row.get('checked_at'), 'identity_matched':row.get('identity_matched')}
+
+
+def partner_can_use_separate_quota(row, block, now):
+    return (block is not None and block[0]==QUOTA_LIMIT_BLOCK
+            and quota_restored(partner_quota_row(row),block[1],now)
+            and quota_restriction(row,now)=='quota_exhausted')
+
+
 def account_quota_restriction(model,row,now):
     if model_family(model) in PARTNER_FAMILIES:
-        return None
+        if row.get('status') != 'ok':
+            return None
+        return quota_restriction(partner_quota_row(row),now)
     restriction=quota_restriction(row,now)
     # A quota query can need additional authorization even when ordinary Flash calls work.
     return restriction if model in ADVANCED_MODELS or restriction=='quota_exhausted' else None
@@ -247,8 +260,10 @@ class OfficialPool:
         if not auto:
             return []
         permitted=json.loads(auto['permitted_accounts'])
-        eligible=[key for key in permitted if key!=job['account_key'] and self.reason(db,key,available) is None]
-        candidates=model_candidates(eligible,job['model'],models,quota,time.time())
+        now=time.time()
+        eligible=[key for key in permitted if key!=job['account_key'] and
+                  self.model_reason(db,key,available,job['model'],quota,now) is None]
+        candidates=model_candidates(eligible,job['model'],models,quota,now)
         return self.priority_order(candidates)
 
     def switch_unsent_quota_failure(self, job, result):
@@ -434,6 +449,16 @@ class OfficialPool:
             if not conversation_only:return 'official_call_blocked'
         return None
 
+    def model_reason(self,db,key,available,model,quota,now,allowed_block=None,*,readiness_probe=False):
+        reason=self.reason(db,key,available,allowed_block,readiness_probe=readiness_probe)
+        if (reason!='official_call_blocked' or model_family(model) not in PARTNER_FAMILIES
+                or allowed_block is not None or readiness_probe):
+            return reason
+        block=db.execute('SELECT reason,created FROM official_account_blocks WHERE account_key=?',(key,)).fetchone()
+        if partner_can_use_separate_quota(quota.get(key,{}),block,now):
+            return None
+        return reason
+
     @staticmethod
     def readiness_block(db,key):
         row=db.execute('SELECT reason,created FROM official_account_blocks WHERE account_key=?',(key,)).fetchone()
@@ -544,11 +569,14 @@ class OfficialPool:
         with self.pool.connection() as db:
             db.execute('BEGIN')
             restrictions = {key: self.reason(db, key, inventory) for key in permitted}
+            partner_restrictions = {key: self.model_reason(db,key,inventory,'claude-opus-5-5-medium',quota,now)
+                                    if reason=='official_call_blocked' else reason for key,reason in restrictions.items()}
             blocks = dict(db.execute('SELECT account_key,reason FROM official_account_blocks'))
             paused = self.pool.maintenance()
         return {'schema_version': 1, 'checked_at': now, 'dispatch_paused': paused,
                 'default_model': text_default_for(models), 'accounts': len(permitted),
-                'models': [model_availability(model, restrictions, models, quota, blocks, now)
+                'models': [model_availability(model, partner_restrictions if model_family(model) in PARTNER_FAMILIES
+                                              else restrictions, models, quota, blocks, now)
                            for model in sorted(ADVANCED_MODELS | set(MODELS.values()))]}
 
     def public_status(self):
@@ -563,6 +591,9 @@ class OfficialPool:
                          'dispatch_eligible':self.reason(db,key,available) is None,
                          'restriction':self.reason(db,key,available),'block_reason':blocks.get(key),
                          'busy':busy_official(db,key),'advanced_text_models':sorted(text_models.get(key,())) if ready else [],
+                         'partner_dispatch_eligible':any(model_family(model) in PARTNER_FAMILIES for model in text_models.get(key,()))
+                            and self.model_reason(db,key,available,'claude-opus-5-5-medium',quota,now) is None
+                            and not account_quota_restriction('claude-opus-5-5-medium',quota.get(key,{}),now),
                          'advanced_quota_restriction':quota_restriction(quota.get(key,{}),now) if key in text_models else None}
                     for key,ready in available.items()}
             account_dispatch = self._concurrency_status(db)
@@ -761,8 +792,8 @@ class OfficialPool:
                 advanced=model in ADVANCED_MODELS
                 if fallback_model and not advanced:
                     raise ValueError('当前主模型无法使用 Flash 保底。')
-                restrictions={k:self.reason(
-                    db,k,available,(quota_recheck or self.readiness_block(db,k)) if readiness_probe and k==account else None,
+                restrictions={k:self.model_reason(
+                    db,k,available,model,quota,now,(quota_recheck or self.readiness_block(db,k)) if readiness_probe and k==account else None,
                     readiness_probe=readiness_probe and k==account) for k in permitted if k in available}
                 eligible=[k for k in restrictions if restrictions[k] is None]
                 requested_model=model
@@ -773,13 +804,15 @@ class OfficialPool:
                 if account=='auto' or can_switch:
                     candidates=model_candidates(eligible,model,models,quota,now)
                     if not candidates and fallback_model:
-                        candidates=model_candidates(eligible,fallback_model,models,quota,now)
+                        fallback_restrictions={k:self.reason(db,k,available) for k in restrictions}
+                        candidates=model_candidates([k for k,r in fallback_restrictions.items() if r is None],
+                                                    fallback_model,models,quota,now)
                         if candidates:
                             model,fallback_reason=fallback_model,'advanced_pool_unavailable'
                     if not candidates:
                         blocks=dict(db.execute('SELECT account_key,reason FROM official_account_blocks'))
                         primary=model_availability(model,restrictions,models,quota,blocks,now)
-                        fallback=(model_availability(fallback_model,restrictions,models,quota,blocks,now)
+                        fallback=(model_availability(fallback_model,fallback_restrictions,models,quota,blocks,now)
                                   if fallback_model else None)
                         raise GeminiModelUnavailable(primary,fallback)
                     if account not in candidates:
@@ -824,14 +857,15 @@ class OfficialPool:
         scope=auto or policy  # Older queued requests can still carry their original explicit fallback policy.
         if not scope:
             return None
-        eligible=[key for key in json.loads(scope['permitted_accounts'])
-                  if key!=row['account_key'] and self.reason(db,key,available) is None]
         now=time.time()
         model=row['model']
+        permitted=[key for key in json.loads(scope['permitted_accounts']) if key!=row['account_key']]
+        eligible=[key for key in permitted if self.model_reason(db,key,available,model,quota,now) is None]
         candidates=model_candidates(eligible,model,models,quota,now)
         if not candidates and policy and not policy['reason'] and model==policy['requested_model']:
             model=policy['fallback_model']
-            candidates=model_candidates(eligible,model,models,quota,now)
+            candidates=model_candidates([key for key in permitted if self.reason(db,key,available) is None],
+                                        model,models,quota,now)
             if candidates:
                 db.execute('UPDATE official_model_fallbacks SET reason=? WHERE request_id=?',(reason,request_id))
         if not candidates:
@@ -894,7 +928,7 @@ class OfficialPool:
                             db.execute('UPDATE official_jobs SET reason=? WHERE request_id=?',('switch_limit',row['request_id']))
                             continue
                         ordinal=previous+1
-                    reason=self.reason(db,row['account_key'],available,
+                    reason=self.model_reason(db,row['account_key'],available,row['model'],quota,time.time(),
                                        (row['block_reason'],row['block_created']) if resumed else timeout_block or recovery,
                                        readiness_probe=bool(row['readiness_probe']))
                     if not reason and quota_probe:
@@ -972,13 +1006,16 @@ class OfficialPool:
             return False
         available=self.runtime.inventory()
         request_id=job['request_id']
+        model=job.get('model',MODEL)
+        quotas=self.account_quotas([job['account_key']]) if model_family(model) in PARTNER_FAMILIES else {}
         with self.pool.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             first=db.execute("""SELECT 1 FROM requests r JOIN official_attempts a USING(request_id)
                                 WHERE r.request_id=? AND r.account_key=? AND r.status='dispatching'
                                 AND a.ordinal=1 AND a.status='running'""",(request_id,job['account_key'])).fetchone()
             if (not first or self.stop.is_set() or self.pool.maintenance()
-                    or self.reason(db,job['account_key'],available)):
+                    or self.model_reason(db,job['account_key'],available,model,quotas,time.time())
+                    or account_quota_restriction(model,quotas.get(job['account_key'],{}),time.time())):
                 db.execute('ROLLBACK')
                 return False
             now=time.time()
@@ -1003,13 +1040,16 @@ class OfficialPool:
             while time.monotonic()<until:
                 if self.stop.wait(min(.5,max(0,until-time.monotonic()))) or self.pool.maintenance():return result
             available=self.runtime.inventory()
+            model=job.get('model',MODEL)
+            quotas=self.account_quotas([job['account_key']]) if model_family(model) in PARTNER_FAMILIES else {}
             with self.pool.connection() as db:
                 db.execute('BEGIN IMMEDIATE')
                 row=db.execute("SELECT r.status,r.account_key,j.no_retry FROM requests r JOIN official_jobs j USING(request_id) WHERE r.request_id=?",(job['request_id'],)).fetchone()
                 attempt=db.execute("SELECT ordinal,status FROM official_attempts WHERE request_id=? ORDER BY ordinal DESC LIMIT 1",(job['request_id'],)).fetchone()
                 if (not row or tuple(row)!=('dispatching',job['account_key'],0) or not attempt
                         or tuple(attempt)!=(ordinal,'running') or self.stop.is_set() or self.pool.maintenance()
-                        or self.reason(db,job['account_key'],available)):
+                        or self.model_reason(db,job['account_key'],available,model,quotas,time.time())
+                        or account_quota_restriction(model,quotas.get(job['account_key'],{}),time.time())):
                     db.execute('ROLLBACK');return result
                 self.finish_attempt(db,job['request_id'],result,time.time())
                 ordinal+=1

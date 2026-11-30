@@ -123,6 +123,7 @@ def read_status(database, runtime=None):
                     'block_reason': runtime_accounts.get(key, {}).get('block_reason'),
                     'authorization': runtime_accounts.get(key, {}).get('authorization', 'not_connected'),
                     'dispatch_eligible': runtime_accounts.get(key, {}).get('dispatch_eligible', False),
+                    'partner_dispatch_eligible': runtime_accounts.get(key, {}).get('partner_dispatch_eligible', False),
                     'advanced_text_models': runtime_accounts.get(key, {}).get('advanced_text_models', []),
                     'advanced_quota_restriction': runtime_accounts.get(key, {}).get('advanced_quota_restriction'),
                     'busy': runtime_accounts.get(key, {}).get('busy', False),

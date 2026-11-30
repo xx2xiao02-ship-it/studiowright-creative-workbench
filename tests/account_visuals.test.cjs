@@ -29,20 +29,24 @@ test('automatic Gemini chats only offer models with an eligible account', () => 
   const flash = {id:'gemini-3.8-flash-medium', family:'gemini-3.8-flash', effort:'medium'};
   const hydrogen = {id:'gemini-4-hydrogen-medium', family:'gemini-4-hydrogen', effort:'medium'};
   const neon = {id:'gemini-4-neon-high', family:'gemini-4-neon', effort:'high'};
+  const opus = {id:'claude-opus-5-5-medium', family:'claude-opus-5-5', effort:'medium',quota_group:'partner'};
   const accounts = [
     {key:'flow-account-ready', auto:true, gemini_model_options:[flash, hydrogen]},
     {key:'flow-account-duplicate', auto:true, gemini_model_options:[hydrogen]},
     {key:'flow-account-paused', auto:false, gemini_model_options:[neon]},
-    {key:'flow-account-limited', auto:true, restriction:'quota_exhausted', gemini_model_options:[neon]}
+    {key:'flow-account-limited', auto:false, partner:true, restriction:'quota_exhausted', gemini_model_options:[neon,opus]},
+    {key:'flow-account-unverified', auto:false, partner:false, gemini_model_options:[
+      {...opus,id:'claude-opus-5-5-high',effort:'high'}
+    ]}
   ];
   const context = vm.createContext({accounts, flashChatChoices:[flash],
-    geminiAccountAvailability: item => ({auto:item.auto}),
+    geminiAccountAvailability: (item,partner) => ({auto:partner?item.partner:item.auto,manual:partner?item.partner:item.auto}),
     officialAccount: item => ({data:{advanced_quota_restriction:item.restriction}})});
   load('geminiChatModelChoices', context);
   const options = key => JSON.stringify(vm.runInContext(`geminiChatModelChoices('${key}', accounts).map(option => option.id)`, context));
-  assert.equal(options('auto'), JSON.stringify([flash.id, hydrogen.id]));
+  assert.equal(options('auto'), JSON.stringify([flash.id, hydrogen.id,opus.id]));
   assert.equal(options('ready'), JSON.stringify([flash.id, hydrogen.id]));
-  assert.equal(options('limited'), JSON.stringify([flash.id]));
+  assert.equal(options('limited'), JSON.stringify([opus.id]));
 });
 
 test('overview distribution applies segment widths through the browser style API', () => {
