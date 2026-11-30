@@ -2209,7 +2209,8 @@ function accountOfficialQuotaMarkup(key) {
     const value = savedQuotaValue(row,window);
     const reset = row?.[window]?.reset_at;
     const text = value === null ? '待读取' : value.toFixed(2).replace(/\.00$/, '')+'%';
-    const hasFutureReset = row?.status === 'ok' && typeof reset === 'number' && Number.isFinite(reset) && reset > now;
+    const hasReset = row?.status === 'ok' && Number.isFinite(reset) && reset > 0;
+    const hasFutureReset = hasReset && reset > now;
     const recovery = value === null ? '' : hasFutureReset
       ? '恢复 ' + dateTime(reset) + (fresh ? '' : '（上次读取）')
       : value < 100 ? '恢复时间待官方更新' : '';
@@ -2218,10 +2219,10 @@ function accountOfficialQuotaMarkup(key) {
     const meter = value === null
       ? `<div class="account-quota-track is-unknown" role="img" aria-label="Gemini ${title}尚未读取"></div>`
       : `<progress class="account-quota-track" aria-label="Gemini ${title}剩余" max="100" value="${value}"></progress>`;
-    const resetText = value !== 0 ? '' : Number.isFinite(reset)
+    const resetText = hasReset
       ? `${reset > now ? '重置' : '已到重置时间'} ${dateTime(reset)}`
       : '重置时间待官方更新';
-    return `<div class="account-quota-window" title="${esc(tip)}"><div class="account-quota-label"><span>${label}</span><strong>${text}</strong></div>${meter}${resetText ? `<small class="account-quota-reset">${esc(resetText)}</small>` : ''}</div>`;
+    return `<div class="account-quota-window" title="${esc(tip)}"><div class="account-quota-label"><span>${label}</span><strong>${text}</strong></div>${meter}<small class="account-quota-reset">${esc(resetText)}</small></div>`;
   };
   const quotaReason = {
     verification_required:row?.reason==='provider_validation_no_entry' ? '额度查询受限，Google 未提供验证入口' : 'Google 验证尚未通过，额度暂不可读',

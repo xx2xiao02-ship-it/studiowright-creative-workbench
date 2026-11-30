@@ -431,7 +431,7 @@ test('Flow card waits through local recovery, reports exhaustion, and clears a s
   assert.equal(reason(),null);
 });
 
-test('compact Gemini quota keeps recovery dates in hover details', () => {
+test('Gemini accounts show both reset dates even when quota remains', () => {
   const now = 1800000000;
   const context = vm.createContext({
     Date: {now: () => now * 1000}, dateTime: value => '日期' + value,
@@ -444,8 +444,8 @@ test('compact Gemini quota keeps recovery dates in hover details', () => {
   const markup = () => vm.runInContext("accountOfficialQuotaMarkup('sample').html", context);
   assert.match(markup(), /title="5 小时额度 · 恢复 日期1800000300"/);
   assert.match(markup(), /title="每周额度 · 恢复时间待官方更新"/);
-  assert.doesNotMatch(markup(), /account-quota-reset/);
-  assert.doesNotMatch(markup(), /日期1799999940/);
+  assert.match(markup(), /class="account-quota-reset">重置 日期1800000300<\/small>/);
+  assert.match(markup(), /class="account-quota-reset">已到重置时间 日期1799999940<\/small>/);
   context.officialQuotaData.accounts.sample.checked_at = now - 601;
   assert.match(markup(), /title="5 小时额度 · 恢复 日期1800000300（上次读取）"/);
 });
@@ -473,7 +473,7 @@ test('a missing Gemini quota is neutral, and a confirmed zero stays visible', ()
   assert.equal(partial.message, '部分额度待读取');
   assert.match(partial.html, /<progress[^>]*max="100" value="0"/);
   assert.match(partial.html, /每周<\/span><strong>待读取/);
-  assert.match(partial.html, /class="account-quota-reset">重置时间待官方更新<\/small>/);
+  assert.equal(partial.html.match(/class="account-quota-reset">重置时间待官方更新<\/small>/g)?.length, 2);
   const depleted = {status:'ok', checked_at:now, weekly:{remaining_percent:0, reset_at:now+300}};
   assert.match(show(depleted).html, /class="account-quota-reset">重置 日期1800000300<\/small>/);
   depleted.weekly.reset_at = now-1;
