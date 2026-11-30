@@ -152,6 +152,8 @@ Google Antigravity 公告将于 2026 年 11 月 30 日移除 Gemini 3.8 Flash。
 
 **账号与额度监控**可在工作台「操作台」查看。Neon 卡统计开通 Neon 的账号的 Gemini 共享额度。Opus 5.5 卡统计开通 Opus 5.5 的账号的 Claude / GPT 共享额度。5 小时和每周分别取最近 10 分钟的有效读数计算平均剩余比例，并显示各自的已读账号数。面板端口 `18920` 的 `GET /api/channel-status` 返回默认文字模型 `dispatch.model` 与 `dispatch.advanced_pool`。`GET /api/official-quota` 返回各账号的窗口剩余和恢复时间。Claude / GPT 的读数在账号条目的 `partner_quota` 中。现有顶层窗口和 `advanced_pool.windows` 继续表示 Gemini 共享额度。对话提交及结果查询使用 `18922`。可读的高级账号每 5 分钟刷新。
 
+面板端口 `18920` 的额度接口以账号标识索引 `accounts`。每个账号的 `five_hour`（5 小时）和 `weekly`（每周）窗口各有 `remaining_percent`（剩余百分比）和 `reset_at`（官方重置时间，Unix 秒）。在「账号 → Gemini 账号池」中，两个窗口均显示重置日期和时间。字段为 `null` 或窗口缺失时显示「重置时间待官方更新」。已确认额度耗尽时显示「额度冷却中」，到点后以新的额度读数确认是否恢复。
+
 接着问时沿用 `conversation_id`，为新消息生成新的请求编号。需要允许同档换号时传 `account: "auto"`。查回复用下方「结果与下载」中的 Gemini 查询接口。
 
 确认未发送时，临时启动故障可在原账号和原请求编号下重试一次。识图或视频抽帧在建立 Gemini 会话时超时（`protocol_timeout_2`），且图片尚未发送，也适用这条规则。`retry_policy: "never"` 会关闭这次重试。收到部分回复或结果不明时，按原请求编号查询。`attempts` 记录每次尝试的状态、原因和耗时。

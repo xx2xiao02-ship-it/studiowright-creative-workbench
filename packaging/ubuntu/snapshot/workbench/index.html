@@ -370,6 +370,7 @@
               <button type="button" data-api-target="api-reasoning">对话与推理</button>
               <button type="button" data-api-target="api-model-catalog">实时模型与思考档位</button>
               <button type="button" data-api-target="api-same-model-handoff">多轮同档换号</button>
+              <button type="button" data-api-target="api-quota-reset">账号额度与重置</button>
               <button type="button" data-api-target="api-model-guide">模型使用推荐</button>
               <button type="button" data-api-target="api-gemini-vision">上传图片并识别</button>
               <button type="button" data-api-target="api-aigc">生成图片或视频</button>
@@ -480,6 +481,12 @@ queued = call("/api/real-pool/chat", {
 # 用同一个 rid 查询，直到取得最终状态。
 record = call(f"/api/real-pool/requests/{rid}")
 print(record["status"], record["model"])</code></pre>
+            </section>
+            <section class="api-panel" aria-labelledby="api-quota-reset">
+              <div class="api-heading"><h2 id="api-quota-reset" tabindex="-1">账号额度与重置</h2></div>
+              <div class="api-endpoint"><b class="api-method-get">GET</b><code>/api/official-quota</code><span>工作台端口 18920 读取已保存的各账号官方额度。</span></div>
+              <p><code>accounts</code> 按账号标识索引。每个账号的 <code>five_hour</code> 和 <code>weekly</code> 分别表示 Gemini 的 5 小时和每周共享额度。窗口的 <code>remaining_percent</code> 为剩余百分比，<code>reset_at</code> 为官方重置时间（Unix 秒）。Claude / GPT 共享额度（含 Opus 5.5）在账号的 <code>partner_quota</code> 中。</p>
+              <p>「账号 → Gemini 账号池」的卡片会显示两个窗口的重置日期和时间。<code>reset_at</code> 为 <code>null</code> 或窗口缺失时，卡片显示「重置时间待官方更新」。已确认额度耗尽时显示「额度冷却中」，到点后以新的额度读数确认是否恢复。</p>
             </section>
             <section class="api-panel" aria-labelledby="api-model-guide">
               <div class="api-heading"><h2 id="api-model-guide" tabindex="-1">Gemini · 模型使用推荐</h2><p>固定格式的活先用低档，需要理解多份材料用 Gemini 4 Hydrogen 中档，遇到导演取舍或高返工成本的判断用 Gemini 4 Neon，疑难事项交给 Gemini 4 Carbon 深入复核。</p></div>
