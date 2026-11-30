@@ -368,6 +368,8 @@
               <h2 id="apiDirectoryHeading">目录</h2>
               <button type="button" data-api-target="api-start" aria-current="location">请求准备</button>
               <button type="button" data-api-target="api-reasoning">对话与推理</button>
+              <button type="button" data-api-target="api-model-catalog">实时模型与思考档位</button>
+              <button type="button" data-api-target="api-same-model-handoff">多轮同档换号</button>
               <button type="button" data-api-target="api-model-guide">模型使用推荐</button>
               <button type="button" data-api-target="api-gemini-vision">上传图片并识别</button>
               <button type="button" data-api-target="api-aigc">生成图片或视频</button>
@@ -408,14 +410,11 @@ def call(path, payload=None, request_id=None, *, file=None):
             </section>
             <section class="api-panel" aria-labelledby="api-reasoning">
               <div class="api-heading"><h2 id="api-reasoning" tabindex="-1">Gemini · 对话与推理</h2></div>
-              <div class="api-endpoint"><b class="api-method-get">GET</b><code>/api/gemini/models</code><span>按完整文字型号查询已登记、可派发及暂受限的账号数。</span></div>
               <div class="api-endpoint"><b class="api-method-post">POST</b><code>/api/conversations</code><span>传 title，返回对话 id。</span></div>
               <div class="api-endpoint"><b class="api-method-post">POST</b><code>/api/real-pool/chat</code><span>传 conversation_id、account: "auto"、prompt，返回 request_id 和 status。</span></div>
-              <p>新文字对话默认使用 <code>gemini-4-hydrogen-medium</code>。可以传 <code>effort</code> 调整思考等级，也可通过 <code>model</code> 显式选择 <code>gemini-4-neon</code> 或 <code>gemini-4-carbon</code>。Carbon 支持 <code>low</code>、<code>medium</code>、<code>high</code>，省略档位时用中档。旧调用传 <code>gemini-3.8-flash</code> 开新对话时，按 HY 优先处理。</p>
+              <p>新文字对话默认使用 <code>gemini-4-hydrogen-medium</code>。通过 <code>model</code> 可指定完整型号。提交前查实时模型目录，查询结果里的 <code>model</code> 是实际执行型号。</p>
               <p>自动选账号的 HY 首轮在发送前找不到可用主模型账号时，才用 3.8 Flash 保底。可传 <code>fallback_model: false</code> 关闭。结果里的 <code>requested_model</code>、<code>model</code> 和 <code>fallback.used</code> 分别显示主模型、实际模型和是否保底。</p>
-              <p>需要指定高档时，先查完整型号的 <code>registered_accounts</code>、<code>available_accounts</code>、<code>blocked_accounts</code> 和全局 <code>dispatch_paused</code>。提交仍会重新检查。<code>409</code> 的 <code>gemini_model_unavailable</code> 会返回 <code>availability</code>，说明该型号未登记，或按额度耗尽、Google 核验、重新授权等原因列出受限账号数。</p>
-              <p>续聊沿用实际绑定的账号和模型系列。已开始调用后的错误按原模型规则处理，结果未知时查原请求编号。两个模型池都不可用时，提交前返回 HTTP 409。</p>
-              <p>Google 公告将于 2026 年 11 月 30 日移除 3.8 Flash。保底在官方仍提供该模型时可用。</p>
+              <p>首轮若要指定 3.8 Flash 原型号，请同时传 <code>fallback_model: false</code>。Flash 的可用性受官方退役安排和当前账号额度影响。</p>
               <div class="api-code-head"><span>复制文字请求 · 实际发送</span><button type="button" data-copy-code="api-official-python">复制代码</button></div><pre class="api-code" tabindex="0"><code id="api-official-python">chat = call("/api/conversations", {"title": "我的对话"})
 rid = str(uuid4())
 print("请求编号:", rid, flush=True)
@@ -424,6 +423,32 @@ queued = call("/api/real-pool/chat", {
 }, rid)
 print(queued["request_id"], queued["model"], queued.get("fallback"))
 # 轮询 call(f"/api/real-pool/requests/{rid}") 查询最终型号和回复。</code></pre>
+            </section>
+            <section class="api-panel" aria-labelledby="api-model-catalog">
+              <div class="api-heading"><h2 id="api-model-catalog" tabindex="-1">Gemini · 实时模型与思考档位</h2></div>
+              <div class="api-endpoint"><b class="api-method-get">GET</b><code>/api/gemini/models</code><span>用统一 API 密钥查询当前文字模型和各完整型号的可派发账号数。</span></div>
+              <p>返回 <code>checked_at</code>（Unix 秒）、<code>default_model</code>、<code>dispatch_paused</code>、<code>accounts</code>（参与统计的账号总数）和 <code>models</code>。只有全局派发开启且该完整型号的 <code>available_accounts</code> 大于 0，才有账号可派发。提交时会再次检查。</p>
+              <div class="api-table-wrap"><table class="api-table">
+                <thead><tr><th scope="col">每个型号的字段</th><th scope="col">含义</th></tr></thead>
+                <tbody>
+                  <tr><td><code>model</code></td><td>带档位的完整型号，例如 <code>gemini-4-hydrogen-xhigh</code>。</td></tr>
+                  <tr><td><code>registered_accounts</code></td><td>登记了该完整型号的账号数。Flash 按已接入账号池统计。</td></tr>
+                  <tr><td><code>available_accounts</code></td><td>当前满足该型号自动派发条件的账号数。</td></tr>
+                  <tr><td><code>blocked_accounts</code></td><td>按额度、授权、核验或暂停等原因统计暂不可派发账号。</td></tr>
+                </tbody>
+              </table></div>
+              <p>没有符合条件的账号时，HTTP <code>409</code> 可返回 <code>gemini_model_unavailable</code>。<code>availability</code> 沿用表中的字段，启用保底时可另返回 <code>fallback_availability</code>。</p>
+              <h3>思考档位与完整型号</h3>
+              <div class="api-table-wrap"><table class="api-table">
+                <thead><tr><th scope="col">模型系列</th><th scope="col">思考档位</th></tr></thead>
+                <tbody>
+                  <tr><td>Gemini 4 Hydrogen、Gemini 4 Neon</td><td>低 <code>low</code>、中 <code>medium</code>、高 <code>high</code>、超高 <code>xhigh</code></td></tr>
+                  <tr><td>Gemini 4 Carbon、Gemini 4 Argon、Gemini 3.8 Flash、Claude Sonnet 5.5、Claude Opus 5.5</td><td>低 <code>low</code>、中 <code>medium</code>、高 <code>high</code></td></tr>
+                  <tr><td>GPT-OSS 120B</td><td>中 <code>medium</code></td></tr>
+                  <tr><td>Orchestrator</td><td>固定档位。传完整型号，省略 <code>effort</code>。</td></tr>
+                </tbody>
+              </table></div>
+              <p>建议直接传目录里的完整 <code>model</code>。如果同时传 <code>effort</code>，两者必须一致。型号与档位以实时目录为准。</p>
               <div class="api-code-head"><span>复制文字请求 · 只用 Hydrogen 高档</span><button type="button" data-copy-code="api-advanced-python">复制代码</button></div><pre class="api-code" tabindex="0"><code id="api-advanced-python">target = "gemini-4-hydrogen-high"
 catalog = call("/api/gemini/models")
 entry = next(row for row in catalog["models"] if row["model"] == target)
@@ -440,6 +465,21 @@ print(call("/api/real-pool/chat", {
     "fallback_model": False, "retry_policy": "never"
 }, rid))
 # 后续用 call(f"/api/real-pool/requests/{rid}") 查询最终型号和回复。</code></pre>
+            </section>
+            <section class="api-panel" aria-labelledby="api-same-model-handoff">
+              <div class="api-heading"><h2 id="api-same-model-handoff" tabindex="-1">Gemini · 多轮同档换号</h2></div>
+              <p>续聊沿用 <code>conversation_id</code>，并为每条新消息生成新的 <code>Idempotency-Key</code>。传 <code>account: "auto"</code> 时优先使用当前账号。省略 <code>model</code> 和 <code>effort</code> 会沿用已绑定的完整型号和档位。</p>
+              <p>发送前确认当前账号不可用，或上游明确返回额度拒绝且本轮尚未开始回复时，工作台可在同一对话及请求编号下切换到支持同一型号和档位的账号。接续优先保留最近已完成的问答，并摘录较早明确的要求及确认过的方案。</p>
+              <p>固定账号或传 <code>retry_policy: "never"</code> 会关闭这条续聊切换路径。多轮文字已开始回复或结果待确认时，保留原请求与回执。客户端应按原编号查询，避免重复发送。</p>
+              <div class="api-code-head"><span>Python · 原对话同档续聊</span><button type="button" data-copy-code="api-code-gemini-handoff">复制代码</button></div><pre class="api-code" tabindex="0"><code id="api-code-gemini-handoff"># chat 是首轮保存的对话，首轮已完成。
+rid = str(uuid4())
+queued = call("/api/real-pool/chat", {
+    "conversation_id": chat["id"], "account": "auto",
+    "prompt": "沿用已经确定的要求，继续分析第二点。"
+}, rid)
+# 用同一个 rid 查询，直到取得最终状态。
+record = call(f"/api/real-pool/requests/{rid}")
+print(record["status"], record["model"])</code></pre>
             </section>
             <section class="api-panel" aria-labelledby="api-model-guide">
               <div class="api-heading"><h2 id="api-model-guide" tabindex="-1">Gemini · 模型使用推荐</h2><p>固定格式的活先用低档，需要理解多份材料用 Gemini 4 Hydrogen 中档，遇到导演取舍或高返工成本的判断用 Gemini 4 Neon，疑难事项交给 Gemini 4 Carbon 深入复核。</p></div>
@@ -546,7 +586,7 @@ print(call("/api/real-pool/chat", {
               <p>遇到账号未开通、额度耗尽或排队时，先查账号和派发状态。换更高档仍受同一账号的共享额度和账号权限约束。已发送、部分返回或结果未知时，按原请求编号查询。</p>
               <p>对照测试时首轮传 <code>fallback_model: false</code>，用结果里的 <code>model</code> 确认实际型号。切换模型系列要用新对话，并把原始材料、已定约束和待查问题一起交接。</p>
               <h3>算力中心选型与计费</h3>
-              <p>算力中心 API 可显式选择 Gemini 4 Hydrogen、Gemini 4 Neon 或 Gemini 4 Carbon 的文字模型。实际档位取决于账号已开通的选项。可使用 <code>gemini-4-hydrogen-low</code>、<code>gemini-4-neon-high</code> 或 <code>gemini-4-carbon-high</code> 等完整模型 ID。同时传 <code>effort</code> 时须与型号一致。首轮省略模型和档位使用 Gemini 4 Hydrogen 中档。没有已开通 Gemini 4 Hydrogen 低档的账号时，可选择 Gemini 4 Hydrogen 中档。切换模型系列要新建对话。</p>
+              <p>文字接口可显式选择 <code>GET /api/gemini/models</code> 列出的完整型号。首轮省略模型和档位使用 Gemini 4 Hydrogen 中档。切换模型系列需新建对话，同档换号沿用原对话。</p>
               <p>识图与视频抽帧使用同一个识别接口，支持 <code>effort</code> 和 <code>fallback_model</code>。需要准确跟随指定档位时，可关闭 Gemini 3.8 Flash 保底。Gemini 4 Neon 和 Gemini 4 Carbon 的文字请求可传整理好的识别结果、镜头笔记或转写。现有识图接口不接收 <code>model</code>。新闻搜索先由外部工具获取原文，再交给算力中心整理。</p>
               <p>算力中心 CLI 使用账号的 Gemini Models 共享额度。下表是 Google Gemini 付费 API 标准价，单位为美元／百万 token，输出含思考用量。搜索调用、缓存和批处理另计。</p>
               <div class="api-table-wrap"><table class="api-table">
