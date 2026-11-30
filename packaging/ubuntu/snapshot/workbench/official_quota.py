@@ -20,6 +20,8 @@ TTL = 300
 AUTO_REFRESH_SECONDS = 6 * 3600
 ADVANCED_REFRESH_SECONDS = 300
 QUOTA_WINDOWS = ('five_hour','weekly')
+USAGE_GROUP = re.compile(r'GEMINI MODELS|CLAUDE AND GPT MODELS', re.I)
+USAGE_LABELS = {'Five Hour Limit Remaining':'five_hour','Weekly Limit Remaining':'weekly'}
 
 
 def verification_entry(text):
@@ -58,12 +60,18 @@ def classify_failure(text, *, sent=False, identity=False):
 
 
 def parse_usage(text, checked_at):
-    """Parse only the Gemini shared model group; unrelated groups never contribute."""
+    """Keep Gemini dispatch windows and the Claude/GPT display windows separate."""
     plain = ANSI.sub('', text).replace('\r', '\n')
-    groups = re.findall(r'GEMINI MODELS(.*?)(?:CLAUDE AND GPT MODELS|\Z)', plain, re.S)
-    if not groups:
-        return None
-    group = groups[-1]
+    parts = USAGE_GROUP.split(plain)
+    groups = dict(zip((m.group().casefold() for m in USAGE_GROUP.finditer(plain)), parts[1:]))
+    result = parse_terminal_windows(groups.get('gemini models',''), checked_at)
+    partner = parse_terminal_windows(groups.get('claude and gpt models',''), checked_at)
+    if partner:
+        result['partner_quota'] = partner
+    return result or None
+
+
+def parse_terminal_windows(group, checked_at):
     result = {}
     for name, label in [('weekly', 'Weekly'), ('five_hour', 'Five Hour')]:
         match = re.search(label + r' Limit Remaining\s*\[[^\]]*\]\s*(\d+(?:\.\d+)?)%\s*(Refreshes in [^\n]+|Quota available)', group)
@@ -71,37 +79,43 @@ def parse_usage(text, checked_at):
             continue
         value = float(match[1])
         if not math.isfinite(value) or not 0 <= value <= 100:
-            return None
+            continue
         reset = None
         if match[2].startswith('Refreshes in '):
             duration = re.fullmatch(r'Refreshes in\s*(?:(\d+)d\s*)?(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s\s*)?', match[2].strip())
             if duration and any(duration.groups()):
                 reset = checked_at + sum(int(n or 0)*unit for n, unit in zip(duration.groups(), (86400,3600,60,1)))
         result[name] = {'remaining_percent': value, 'reset_at': reset}
-    return result or None
+    return result
 
 
 def parse_headless_usage(text):
-    """Read Google's shared Gemini quota from the CLI's tab-delimited response."""
-    windows={}
-    labels={'Five Hour Limit Remaining':'five_hour','Weekly Limit Remaining':'weekly'}
+    groups={'gemini models':{},'claude and gpt models':{}}
+    invalid=set()
     for line in text.splitlines():
-        match=re.fullmatch(r'Gemini Models\t(Weekly Limit Remaining|Five Hour Limit Remaining)\t(\d+(?:\.\d+)?)%\t([^\t]*)',line)
+        match=re.fullmatch(r'(Gemini Models|Claude and GPT Models)\t(Weekly Limit Remaining|Five Hour Limit Remaining)\t(\d+(?:\.\d+)?)%\t([^\t]*)',line,re.I)
         if not match:
             continue
-        window=labels[match[1]]; percent=float(match[2])
+        group=match[1].casefold()
+        windows=groups[group]
+        window=USAGE_LABELS[match[2].title()]; percent=float(match[3])
         if window in windows or not 0<=percent<=100:
-            return None
+            invalid.add(group)
+            continue
         reset=None
-        if match[3]:
+        if match[4]:
             try:
-                date=datetime.fromisoformat(match[3].replace('Z','+00:00'))
+                date=datetime.fromisoformat(match[4].replace('Z','+00:00'))
                 if date.tzinfo is not None:
                     reset=date.timestamp()
             except (ValueError,OverflowError,OSError):
                 pass
         windows[window]={'remaining_percent':percent,'reset_at':reset}
-    return windows or None
+    result={} if 'gemini models' in invalid else groups['gemini models']
+    partner=groups['claude and gpt models']
+    if partner and 'claude and gpt models' not in invalid:
+        result['partner_quota']=partner
+    return result or None
 
 
 def quota_restriction(row, now):
@@ -155,7 +169,9 @@ def read_account(runtime, key, *, save_renewal=False):
     if not account:
         return {'status': 'authorization_unavailable', 'checked_at': time.time()}
     original = account['root']/'home/.gemini/antigravity-cli'
-    advanced=key in runtime.text_models()
+    models=runtime.text_models()
+    advanced=key in models
+    partner=any(model.startswith(('claude-','gpt-oss-')) for model in models.get(key,()))
     # Credentials exist only in this private tmpfs directory, deleted on every exit.
     # The native CLI renews auth in its process; no token is copied back or logged.
     with tempfile.TemporaryDirectory(prefix='workbench-quota-', dir='/dev/shm') as temporary:
@@ -222,7 +238,9 @@ def read_account(runtime, key, *, save_renewal=False):
                     os.write(master,b'/usage\r'); sent = True; output = b''
                 if sent:
                     parsed = parse_usage(output.decode('utf-8',errors='replace'),time.time())
-                    if parsed and all(window in parsed for window in QUOTA_WINDOWS):
+                    if (parsed and all(window in parsed for window in QUOTA_WINDOWS)
+                            and (save_renewal or not partner
+                                 or all(window in parsed.get('partner_quota',{}) for window in QUOTA_WINDOWS))):
                         if save_renewal:
                             save_verified_token(original/token_name,cfg/token_name,original_token,account['email'])
                         return {'status':'ok', 'checked_at':time.time(),'phase':'usage','identity_matched':True, **parsed}

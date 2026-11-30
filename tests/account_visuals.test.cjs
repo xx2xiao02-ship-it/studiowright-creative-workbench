@@ -208,7 +208,7 @@ test('Flow card distinguishes missing bindings from automatic credit updates', (
   assert.notEqual(vm.runInContext("flowAccountReason(account,{},row,'binding').showOnCard",context),true);
 });
 
-test('overview averages each fresh shared quota across the whole Gemini account pool', () => {
+test('overview shows fresh Neon and Opus quotas from their own providers and enrolled accounts', () => {
   const now = 1800000000;
   const shared = {};
   const breakdown = {};
@@ -244,22 +244,28 @@ test('overview averages each fresh shared quota across the whole Gemini account 
         total_accounts: 3,
         accounts: {
           hydrogen: {...accounts.hydrogen,models:['gemini-4-hydrogen-medium','gemini-4-neon-high']},
-          neon: {...accounts.neon,models:['gemini-4-neon-high']},
-          carbon: {...accounts.carbon,models:['gemini-4-carbon-medium']}
+          neon: {...accounts.neon,models:['gemini-4-neon-high','claude-opus-5-5-high'],
+            partner_quota:{five_hour:{remaining_percent:0},weekly:{remaining_percent:90}}},
+          carbon: {...accounts.carbon,models:['gemini-4-carbon-medium','claude-opus-5-5-low'],
+            partner_quota:{five_hour:{remaining_percent:80}}},
+          stale: {...accounts.stale,models:['claude-opus-5-5-medium'],
+            partner_quota:{five_hour:{remaining_percent:100},weekly:{remaining_percent:100}}}
         }
       }
     }
   });
-  for (const name of ['esc', 'savedQuotaValue', 'savedQuotaSummary', 'renderOfficialQuota']) load(name, context);
+  for (const name of ['esc', 'savedQuotaValue', 'renderOfficialQuota']) load(name, context);
   vm.runInContext('renderOfficialQuota()', context);
-  assert.equal((shared.innerHTML.match(/class="quota-shared-card"/g) || []).length, 1);
-  assert.match(shared.innerHTML, /Gemini 共享额度[^]*?近 10 分钟读数/);
-  assert.match(shared.innerHTML, /5 小时额度<\/span><strong>56\.25%[^]*?aria-valuenow="56\.25"[^]*?>4 \/ 6 个账号已读/);
-  assert.match(shared.innerHTML, /每周额度<\/span><strong>63\.33%[^]*?aria-valuenow="63\.33"[^]*?>3 \/ 6 个账号已读/);
+  const cards = shared.innerHTML.split('</article>');
+  assert.equal(cards.length,3);
+  assert.match(cards[0], /Gemini 4 Neon · 共享额度[^]*?aria-valuenow="87\.5"[^]*?>2 \/ 2 个账号已读/);
+  assert.match(cards[0], /每周额度<\/span><strong>60%[^]*?>1 \/ 2 个账号已读/);
+  assert.match(cards[1], /Claude Opus 5\.5 · 共享额度[^]*?aria-valuenow="40"[^]*?>2 \/ 3 个账号已读/);
+  assert.match(cards[1], /每周额度<\/span><strong>90%[^]*?>1 \/ 3 个账号已读/);
   assert.match(breakdown.innerHTML, /账号额度明细/);
   context.officialQuotaReadFailed = true;
   vm.runInContext('renderOfficialQuota()', context);
-  assert.equal((shared.innerHTML.match(/<strong>待读取<\/strong>/g) || []).length, 2);
+  assert.equal((shared.innerHTML.match(/<strong>待读取<\/strong>/g) || []).length, 4);
   assert.doesNotMatch(shared.innerHTML, /aria-valuenow|个账号已读/);
 });
 

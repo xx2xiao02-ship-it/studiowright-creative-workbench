@@ -860,7 +860,7 @@ td strong { color: #283b31; font-size: 13px; } td code { color: #7c8d82; font-si
 .quota-source { display: grid; gap: 3px; }
 .quota-refresh { flex: none; border: 0; padding: 6px 0; background: none; color: #367057; font-size: 12px; font-weight: 600; }
 .quota-details,.dashboard-runtime-details { border-top: 1px solid #e8eee9; font-size: 12px; }
-.quota-shared-slot { min-width: 0; }
+.quota-shared-slot { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr)); gap: 10px; min-width: 0; }
 .quota-shared-slot:empty { display: none; }
 .quota-shared-card { padding: 14px; border: 1px solid #e3ebe5; border-radius: 10px; background: #f8fbf9; }
 .quota-shared-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; color: #385b45; }

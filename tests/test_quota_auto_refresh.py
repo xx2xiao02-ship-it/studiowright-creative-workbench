@@ -76,7 +76,7 @@ class AutoRefreshTickTest(unittest.TestCase):
         self.assertEqual(reader._auto_refresh_tick(advanced_only=True),2)
         self.assertEqual(set(read), {'a'*64,'c'*64})
 
-    def test_headless_usage_counts_only_google_shared_gemini_windows(self):
+    def test_headless_usage_keeps_gemini_and_claude_gpt_windows_separate(self):
         module=load_quota_module()
         output=('Gemini Models\tWeekly Limit Remaining\t96%\t2026-11-26T07:09:35Z\n'
                 'Gemini Models\tFive Hour Limit Remaining\t0%\t2026-11-19T12:09:35Z\n'
@@ -84,11 +84,28 @@ class AutoRefreshTickTest(unittest.TestCase):
         windows=module.parse_headless_usage(output)
         self.assertEqual(windows['weekly']['remaining_percent'],96)
         self.assertEqual(windows['five_hour']['remaining_percent'],0)
+        self.assertEqual(windows['partner_quota']['weekly']['remaining_percent'],43)
+        self.assertNotIn('five_hour',windows['partner_quota'])
         reset=windows['five_hour']['reset_at']
         row={'status':'ok','checked_at':reset-80,**windows}
         self.assertEqual(module.quota_restriction(row,reset-10),'quota_exhausted')
         self.assertIsNone(module.quota_restriction(row,reset+10))
         self.assertEqual(module.quota_restriction({'status':'verification_required'},reset),'verification_required')
+        self.assertIsNone(module.quota_restriction({
+            'status':'ok','checked_at':reset-80,'partner_quota':{'weekly':{'remaining_percent':0}},
+        },reset-10))
+
+    def test_terminal_usage_reads_the_partner_window_without_reusing_gemini_values(self):
+        module=load_quota_module()
+        row=module.parse_usage(
+            'GEMINI MODELS\nWeekly Limit Remaining [===] 65% Quota available\n'
+            'CLAUDE AND GPT MODELS\nFive Hour Limit Remaining [===] 90% Refreshes in 2h\n'
+            'Weekly Limit Remaining [===] 42% Quota available', 100
+        )
+        self.assertEqual(row['weekly']['remaining_percent'],65)
+        self.assertNotIn('five_hour',row)
+        self.assertEqual(row['partner_quota']['weekly']['remaining_percent'],42)
+        self.assertEqual(row['partner_quota']['five_hour']['reset_at'],7300)
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'The official quota reader runs on Ubuntu')
     def test_headless_quota_uses_each_accounts_login_mode(self):

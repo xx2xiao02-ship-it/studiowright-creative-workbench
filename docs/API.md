@@ -150,7 +150,7 @@ print(submission["model"])
 
 Google Antigravity 公告将于 2026 年 11 月 30 日移除 Gemini 3.8 Flash。Flash 保底受供应商实际可用性约束。[Google 模型说明](https://antigravity.google/docs/models?app=antigravity#reasoning-model)
 
-**账号与额度监控**可在工作台「操作台 → Gemini 共享额度」查看。总览覆盖已登记的 Gemini 账号。5 小时和每周额度分别统计最近 10 分钟内读到的账号平均剩余比例，并显示各自的已读账号数。工作台本机面板端口 `18920` 的 `GET /api/channel-status` 返回默认文字模型 `dispatch.model` 与 `dispatch.advanced_pool`。`GET /api/official-quota` 返回各账号的 5 小时和每周剩余与恢复时间。`advanced_pool.quota_scope` 为 `gemini_models_shared`，表示这些数值来自各账号的官方 Gemini Models 共享额度。`advanced_pool.windows.*.total_remaining_percent` 是可读账号剩余百分比的合计，`average_remaining_percent` 是账号平均剩余。两个监控接口由面板提供，程序调用端口 `18922` 提供对话提交及结果查询。可读的高级账号每 5 分钟刷新。
+**账号与额度监控**可在工作台「操作台」查看。Neon 卡统计开通 Neon 的账号的 Gemini 共享额度。Opus 5.5 卡统计开通 Opus 5.5 的账号的 Claude / GPT 共享额度。5 小时和每周分别取最近 10 分钟的有效读数计算平均剩余比例，并显示各自的已读账号数。面板端口 `18920` 的 `GET /api/channel-status` 返回默认文字模型 `dispatch.model` 与 `dispatch.advanced_pool`。`GET /api/official-quota` 返回各账号的窗口剩余和恢复时间。Claude / GPT 的读数在账号条目的 `partner_quota` 中。现有顶层窗口和 `advanced_pool.windows` 继续表示 Gemini 共享额度。对话提交及结果查询使用 `18922`。可读的高级账号每 5 分钟刷新。
 
 接着问时沿用 `conversation_id`，为新消息生成新的请求编号。需要允许同档换号时传 `account: "auto"`。查回复用下方「结果与下载」中的 Gemini 查询接口。
 

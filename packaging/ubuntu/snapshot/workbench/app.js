@@ -2176,17 +2176,6 @@ function savedQuotaValue(row, window) {
     Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
 }
 
-function savedQuotaSummary(data) {
-  const rows = Object.values(data?.accounts || {}).filter(row =>
-    ['five_hour','weekly'].every(window => savedQuotaValue(row,window) !== null));
-  const windows = {};
-  for (const window of ['five_hour','weekly']) {
-    windows[window] = {average_remaining_percent:rows.length ?
-      Math.round(rows.reduce((sum,row)=>sum+savedQuotaValue(row,window),0)/rows.length*100)/100 : null};
-  }
-  return {known_accounts:rows.length,windows};
-}
-
 function accountOfficialQuotaMarkup(key) {
   const row = officialQuotaReadFailed ? null : officialQuotaData?.accounts?.[key];
   const now = Date.now()/1000;
@@ -5289,17 +5278,21 @@ function renderOfficialQuota() {
   const opened = !!target.querySelector('details[open]');
   const focused = target.contains(document.activeElement) ? document.activeElement?.dataset.quotaAction : null;
   const data = officialQuotaReadFailed ? null : officialQuotaData;
-  const saved = savedQuotaSummary(data);
-  const known = saved.known_accounts;
-  const total = data?.total_accounts ?? (state.snapshot?.real_accounts?.items || []).filter(account=>!account.gemini_removed).length;
   const refreshing = data?.refreshing === true;
   const number = value => value == null ? '—' : value.toFixed(2).replace(/\.00$/, '') + '%';
   const resetText = seconds => typeof seconds === 'number' ? `最近恢复 ${dateTime(seconds)}` : '恢复时间以官方状态为准';
   const accounts = state.snapshot?.real_accounts?.items || [];
   const names = new Map(accounts.map(a=>[a.key.replace(/^flow-account-/,''),a.email || a.label || a.profile]));
-  const rows = Object.entries(data?.accounts || {});
-  const rowMarkup = rows.map(([key,row],index)=>{
-    const fresh = row.status === 'ok' && Date.now()/1000-row.checked_at <= 600;
+  const now = Date.now()/1000;
+  const advancedRows = Object.entries(data?.advanced_pool?.accounts || {});
+  const groups = [
+    {title:'Gemini 4 Neon', prefix:'gemini-4-neon-', note:'只统计开通 Neon 的账号，显示该账号的 Gemini 共享额度。'},
+    {title:'Claude Opus 5.5', prefix:'claude-opus-5-5-', partner:true, note:'只统计开通 Opus 5.5 的账号，显示该账号的 Claude / GPT 共享额度。'}
+  ].map(group=>({...group, rows:advancedRows.filter(([,row])=>row.models?.some(model=>model.startsWith(group.prefix)))
+    .map(([key,row])=>[key,group.partner ? {status:row.status,checked_at:row.checked_at,...row.partner_quota} : row])}));
+  const rowMarkup = groups.flatMap(group=>group.rows.map(([key,row],index)=>{
+    const age = now-row.checked_at;
+    const fresh = row.status === 'ok' && age >= 0 && age <= 600;
     const values = ['five_hour','weekly'].map(w=>savedQuotaValue(row,w));
     const resets = ['five_hour','weekly'].map(w=>row[w]?.reset_at).filter(t=>fresh && typeof t==='number' && t>Date.now()/1000);
     let status = '额度暂未获取';
@@ -5312,49 +5305,24 @@ function renderOfficialQuota() {
     } else if (values.some(value=>value!==null)) {
       status = fresh ? '部分额度待读取' : '上次读取 '+dateTime(row.checked_at)+'，仅供参考 · 部分额度待读取';
     }
-    return `<tr><th scope="row">${esc(names.get(key) || `账号 ${index+1}`)}</th>${values.map((v,i)=>`<td><div class="quota-account-value">${number(v)}</div><div class="quota-account-track" role="img" aria-label="${i ? '每周' : '5小时'}剩余 ${v == null ? '未知' : v+'%'}"><i data-quota-fill="${v ?? 0}"></i></div></td>`).join('')}<td>${esc(status)}</td></tr>`;
+    return `<tr><th scope="row">${esc(names.get(key) || `账号 ${index+1}`)}</th><td>${group.title}</td>${values.map((v,i)=>`<td><div class="quota-account-value">${number(v)}</div><div class="quota-account-track" role="img" aria-label="${group.title} ${i ? '每周' : '5 小时'}剩余 ${v == null ? '未知' : v+'%'}"><i data-quota-fill="${v ?? 0}"></i></div></td>`).join('')}<td>${esc(status)}</td></tr>`;
+  })).join('');
+  const sharedTopMarkup = groups.map(group=>{
+    const freshRows = group.rows.filter(([,row])=>now-row.checked_at >= 0 && now-row.checked_at <= 600);
+    const windows = ['five_hour','weekly'].map(window=>{
+      const values = freshRows.map(([,row])=>savedQuotaValue(row,window)).filter(value=>value!==null);
+      const average = values.length ? Math.round(values.reduce((sum,value)=>sum+value,0)/values.length*100)/100 : null;
+      const title = window === 'five_hour' ? '5 小时' : '每周';
+      const meter = average === null ? `role="img" aria-label="${group.title} ${title}额度待读取"`
+        : `role="progressbar" aria-label="${group.title} ${title}平均剩余额度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${average}"`;
+      const coverage = data ? `<em>${values.length} / ${group.rows.length} 个账号已读</em>` : '';
+      return `<div class="quota-shared-window"><span>${title}额度</span><strong>${average === null ? '待读取' : number(average)}${average === null ? '' : '<small>平均剩余</small>'}</strong><div class="quota-track${average === null ? ' is-unknown' : ''}" ${meter}><i data-quota-fill="${average ?? 0}"></i></div>${coverage}</div>`;
+    }).join('');
+    return `<article class="quota-shared-card"><div class="quota-shared-heading"><strong>${group.title} · 共享额度</strong><span>近 10 分钟读数</span></div><div class="quota-shared-windows">${windows}</div><p>${group.note}</p></article>`;
   }).join('');
-  const checked = rows.map(([,r])=>r.checked_at).filter(t=>typeof t==='number');
-  const advanced = data?.advanced_pool;
-  const advancedDispatch = state.channelStatus?.dispatch?.advanced_pool;
-  const advancedRows = Object.entries(advanced?.accounts || {});
-  const now = Date.now()/1000;
-  const freshRows = rows.filter(([,row])=>now-row.checked_at >= 0 && now-row.checked_at <= 600);
-  const sharedWindowMarkup = ['five_hour','weekly'].map(window=>{
-    const values = freshRows
-      .map(([,row])=>savedQuotaValue(row,window))
-      .filter(value=>value!==null);
-    const average = values.length ? Math.round(values.reduce((sum,value)=>sum+value,0)/values.length*100)/100 : null;
-    const title = window === 'five_hour' ? '5 小时' : '每周';
-    const meter = average === null ? `role="img" aria-label="${title}额度待读取"`
-      : `role="progressbar" aria-label="${title}平均剩余额度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${average}"`;
-    const coverage = rows.length ? `<em>${values.length} / ${rows.length} 个账号已读</em>` : '';
-    return `<div class="quota-shared-window"><span>${title}额度</span><strong>${average === null ? '待读取' : number(average)}${average === null ? '' : '<small>平均剩余</small>'}</strong><div class="quota-track${average === null ? ' is-unknown' : ''}" ${meter}><i data-quota-fill="${average ?? 0}"></i></div>${coverage}</div>`;
-  }).join('');
-  const sharedTopMarkup = `<article class="quota-shared-card"><div class="quota-shared-heading"><strong>Gemini 共享额度</strong><span>近 10 分钟读数</span></div><div class="quota-shared-windows">${sharedWindowMarkup}</div><p>同一账号的各 Gemini 模型共用额度。</p></article>`;
-  const advancedQuotaMarkup = advancedRows.length ? `
-    <div class="quota-table-wrap">
-      <table aria-label="高级模型账号额度">
-        <caption>高级模型 · ${advancedDispatch?.ready_accounts ?? '—'} / ${advancedRows.length} 个可派发 · 额度与该账号的 Gemini 模型共享</caption>
-        <thead><tr><th>账号</th><th>5 小时剩余</th><th>每周剩余</th><th>状态</th></tr></thead>
-        <tbody>${advancedRows.map(([key,row])=>{
-          const account = state.channelStatus?.accounts?.find(item=>item.account_key===key);
-          const status = row.status==='verification_required' || account?.block_reason==='verification_required' ? 'Google 验证限制 · 非额度耗尽'
-            : row.status==='authorization_required' || account?.block_reason==='authorization_required' ? '需要重新授权 · 非额度耗尽'
-            : row.status==='eligibility_failed' ? '资格检查失败 · 未确认封禁'
-            : row.status==='network_error' || row.status==='unavailable' ? '额度读取失败 · 无法判断'
-            : account?.advanced_quota_restriction==='quota_exhausted' && ['five_hour','weekly'].every(window => Number.isFinite(row[window]?.remaining_percent)) ? '额度已确认用尽 · 等待恢复'
-            : account?.advanced_quota_restriction==='quota_exhausted' ? '一个额度窗口为 0 · 另一窗口待读取'
-            : !row.models?.length ? '等待实测开通'
-            : account?.dispatch_eligible===false ? '暂不可派发' : '已开通';
-          return `<tr><th scope="row">${esc(names.get(key) || '已登记账号')}</th><td>${number(savedQuotaValue(row,'five_hour'))}</td><td>${number(savedQuotaValue(row,'weekly'))}</td><td>${status}</td></tr>`;
-        }).join('')}</tbody>
-      </table>
-    </div>` : '';
-  const coverage = refreshing ? `正在读取 ${known} / ${total} 个账号` : known ? `已保存 ${known} / ${total} 个账号${known<total ? ' · 汇总仅含已读账号' : ''}` : '额度暂未获取';
   target.setAttribute('aria-busy',String(refreshing));
   $('geminiSharedQuota').innerHTML = sharedTopMarkup;
-  $('geminiQuotaBreakdown').innerHTML = `<div class="quota-footer"><div class="quota-source"><span>Gemini Models：${esc(coverage)}${checked.length ? ` · 更新于 ${esc(dateTime(Math.max(...checked)))}` : ''}</span></div><button type="button" class="quota-refresh" data-quota-action="refresh" ${refreshing || officialQuotaRequest ? 'disabled' : ''}>${refreshing ? '额度读取中…' : '刷新 Gemini 额度'}</button></div><details class="quota-details" ${opened ? 'open' : ''}><summary data-quota-action="details">账号额度明细<span>查看账号剩余与恢复时间</span></summary>${advancedQuotaMarkup}<div class="quota-table-wrap"><table><thead><tr><th>账号</th><th>5 小时剩余</th><th>每周剩余</th><th>状态 / 最近恢复</th></tr></thead><tbody>${rowMarkup || `<tr><td colspan="4">${refreshing ? '正在读取额度…' : '额度暂未获取'}</td></tr>`}</tbody></table></div></details>`;
+  $('geminiQuotaBreakdown').innerHTML = `<div class="quota-footer"><div class="quota-source"><span>额度来源：Google Antigravity</span></div><button type="button" class="quota-refresh" data-quota-action="refresh" ${refreshing || officialQuotaRequest ? 'disabled' : ''}>${refreshing ? '额度读取中…' : '刷新额度'}</button></div><details class="quota-details" ${opened ? 'open' : ''}><summary data-quota-action="details">账号额度明细<span>查看账号剩余与恢复时间</span></summary><div class="quota-table-wrap"><table><thead><tr><th>账号</th><th>模型</th><th>5 小时剩余</th><th>每周剩余</th><th>状态 / 最近恢复</th></tr></thead><tbody>${rowMarkup || `<tr><td colspan="5">${refreshing ? '正在读取额度…' : '额度暂未获取'}</td></tr>`}</tbody></table></div></details>`;
   target.querySelectorAll('[data-quota-fill]').forEach(meter=>{meter.style.width=Number(meter.dataset.quotaFill)+'%';});
   target.querySelector('[data-quota-action="refresh"]').addEventListener('click',()=>refreshOfficialQuota(true));
   if (focused) target.querySelector(`[data-quota-action="${focused}"]`)?.focus({preventScroll:true});
