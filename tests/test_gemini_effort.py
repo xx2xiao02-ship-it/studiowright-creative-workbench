@@ -12,12 +12,72 @@ from official_runtime import OfficialRuntime
 from official_pool import OfficialPool,account_quota_restriction
 from server import make_handler
 from unified_api import allowed_route, handler_for
-from live_pool import RealPool
+from live_pool import Conflict,RealPool
 from dispatch_limit import DispatchBusy
 import test_gemini_stability as fixtures
 from test_flow_regressions import fixture_directory
 
 class Effort(unittest.TestCase):
+    @patch('official_pool.reader_for')
+    def test_automatic_followup_stays_pinned_until_safe_to_move(self,reader_for):
+        first, second, wrong_tier = (letter*64 for letter in 'abc')
+        model = HYDROGEN_FAMILY+'-high'
+        quotas = {}
+        reader_for.return_value.cached_accounts.side_effect=lambda keys:{k:quotas.get(k,{}) for k in keys}
+        with fixture_directory() as directory, closing(RealPool(directory,directory)) as pool:
+            official=pool.official
+            official.runtime=S(inventory=lambda:dict.fromkeys((first,second,wrong_tier),True),
+                               text_models=lambda:{first:{model},second:{model},wrong_tier:{DEFAULT_TEXT_MODEL}})
+            official.priority_order=lambda keys:sorted(keys)
+            items=[{'key':'flow-account-'+key} for key in (first,second,wrong_tier)]
+            initial,_=official.generate('auto','必须保留 CEDAR-271',str(uuid.uuid4()),items,model=model)
+            job=official.claim()
+            official.finish(job,{'submitted':True,'status':'completed','response':'已确认',
+                                 'native':str(uuid.uuid4())})
+            cid=initial['conversation_id']
+            self.assertTrue(pool.conversation(cid)['auto_switch'])
+            rid=str(uuid.uuid4())
+            queued,_=official.generate('auto','继续',rid,items,conversation_id=cid)
+            self.assertEqual((queued['account_key'],queued['model']),(first,model))
+            job=official.claim()
+            self.assertTrue(job['native_before'])
+            self.assertIsNone(job['context_prompt'])
+            official.finish(job,{'submitted':True,'status':'failed','reason':'quota_or_rate_limit'})
+            job=official.claim()
+            self.assertEqual((job['request_id'],job['account_key'],job['model'],job['ordinal']),(rid,second,model,2))
+            self.assertIsNone(job['native_before'])
+            self.assertIn('CEDAR-271',job['context_prompt'])
+            official.finish(job,{'submitted':True,'status':'completed','response':'CEDAR-271',
+                                 'native':str(uuid.uuid4())})
+            with pool.connection() as db:
+                db.execute("UPDATE requests SET selection='manual' WHERE request_id=?",(rid,))
+            self.assertTrue(pool.conversation(cid)['auto_switch'])
+            with self.assertRaises(Conflict):
+                official.generate(first,'锁定原账号',str(uuid.uuid4()),items,conversation_id=cid)
+            self.assertFalse(official.generate('auto','继续',rid,items,conversation_id=cid)[1])
+
+    @patch('official_pool.reader_for')
+    def test_automatic_followup_reroutes_before_provider_submission(self,reader_for):
+        first, second = 'a'*64,'b'*64
+        quotas={}
+        reader_for.return_value.cached_accounts.side_effect=lambda keys:{k:quotas.get(k,{}) for k in keys}
+        with fixture_directory() as directory, closing(RealPool(directory,directory)) as pool:
+            official=pool.official
+            official.runtime=S(inventory=lambda:{first:True,second:True},
+                               text_models=lambda:{first:{DEFAULT_TEXT_MODEL},second:{DEFAULT_TEXT_MODEL}})
+            official.priority_order=lambda keys:sorted(keys)
+            items=[{'key':'flow-account-'+key} for key in (first,second)]
+            initial,_=official.generate('auto','plan',str(uuid.uuid4()),items,model=DEFAULT_TEXT_MODEL)
+            official.finish(official.claim(),{'submitted':True,'status':'completed','response':'previous-plan',
+                                              'native':str(uuid.uuid4())})
+            continued,_=official.generate('auto','continue',str(uuid.uuid4()),items,conversation_id=initial['conversation_id'])
+            self.assertEqual(continued['account_key'],first)
+            quotas[first]={'status':'ok','checked_at':time.time(),'weekly':{'remaining_percent':0}}
+            job=official.claim()
+            self.assertEqual((job['account_key'],job['model'],job['ordinal']),(second,DEFAULT_TEXT_MODEL,1))
+            self.assertIsNone(job['native_before'])
+            self.assertIn('previous-plan',job['context_prompt'])
+
     def test_partner_and_fixed_models_use_the_exact_provider_options(self):
         partner = 'claude-sonnet-5-5-high'
         fixed = 'gemini-pro-orchestrator-neon'
@@ -220,7 +280,7 @@ class Effort(unittest.TestCase):
 
     @unittest.skipUnless(os.name=='posix','Workbench account pool requires Linux')
     @patch('official_pool.reader_for')
-    def test_advanced_auto_continuation_keeps_original_account(self,reader_for):
+    def test_advanced_auto_continuation_moves_only_when_allowed(self,reader_for):
         first,second=('a'*64,'b'*64)
         reader_for.return_value.cached_accounts.return_value={}
         models={key:{NEON_FAMILY+'-high',NEON_FAMILY+'-low'} for key in (first,second)}
@@ -236,15 +296,14 @@ class Effort(unittest.TestCase):
             with pool.connection() as db:
                 db.execute("UPDATE requests SET status='completed' WHERE request_id=?",(rid,))
                 db.execute('UPDATE conversations SET native_json=? WHERE id=?',(json.dumps(native),conversation))
-            def continue_chat():
+            def continue_chat(retry_policy=None):
                 return official.generate('auto','follow up',str(uuid.uuid4()),items,conversation_id=conversation,
-                                         model=NEON_FAMILY,effort='low')
+                                         model=NEON_FAMILY,effort='low',retry_policy=retry_policy)
             reader_for.return_value.cached_accounts.return_value={first:{'status':'verification_required'}}
             with self.assertRaises(DispatchBusy):
-                continue_chat()
-            reader_for.return_value.cached_accounts.return_value={}
+                continue_chat('never')
             result,_=continue_chat()
-            self.assertEqual(result['account_key'],first)
+            self.assertEqual(result['account_key'],second)
             self.assertEqual(result['model'],NEON_FAMILY+'-low')
 
     @unittest.skipUnless(os.name=='posix','Workbench account pool requires Linux')

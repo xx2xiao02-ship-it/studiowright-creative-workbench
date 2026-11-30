@@ -91,6 +91,32 @@ class AccountContextBridge(unittest.TestCase):
         self.assertIn('answer', prompt)
         self.assertIn('当前用户消息', prompt)
 
+    def test_long_history_preserves_recent_order_and_older_confirmations(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript("""
+                CREATE TABLE conversations(id TEXT PRIMARY KEY,native_json TEXT);
+                CREATE TABLE conversation_turns(request_id TEXT PRIMARY KEY,conversation_id TEXT,prompt TEXT);
+                CREATE TABLE requests(request_id TEXT PRIMARY KEY,response TEXT,status TEXT,created REAL);
+                INSERT INTO conversations VALUES('c','{"context_bridge":true}');
+            """)
+            turns = [('必须保留代号 CEDAR-271', '收到'),
+                     ('提出交付方案', '交付格式 UNION-522'),
+                     ('确认', '已确认')]
+            turns.extend((f'问题-{i} ' + '甲'*900, f'答案-{i} ' + '乙'*900) for i in range(3,19))
+            turns.append(('未确认的用户消息', '未确认的部分回复'))
+            for i,(question,answer) in enumerate(turns):
+                status = 'unknown' if i == len(turns)-1 else 'completed'
+                db.execute('INSERT INTO requests VALUES(?,?,?,?)',(str(i),answer,status,i))
+                db.execute('INSERT INTO conversation_turns VALUES(?,?,?)',(str(i),'c',question))
+            prompt=OfficialPool.context_bridge_prompt(db,'c','current')
+        self.assertIn('CEDAR-271',prompt)
+        self.assertIn('UNION-522',prompt)
+        self.assertNotIn('未确认的部分回复',prompt)
+        self.assertNotIn('答案-3 ',prompt)
+        self.assertLess(prompt.index('问题-17'),prompt.index('答案-18'))
+        self.assertLess(len(prompt),12200)
+
     def test_quota_refusal_requeues_on_another_account(self):
         with closing(sqlite3.connect(':memory:')) as db:
             db.row_factory = sqlite3.Row
@@ -123,6 +149,12 @@ class AccountContextBridge(unittest.TestCase):
             job = {'request_id':'r','account_key':'a','model':'gemini-3.8-flash-medium',
                    'conversation_id':'c','native_before':'native-a','attachments':'[]',
                    'no_retry':0,'readiness_probe':0}
+            self.assertFalse(pool.switch_unsent_quota_failure(job, {
+                'status':'failed','reason':'quota_or_rate_limit','response':'partial','first_text_ms':3,
+            }))
+            self.assertFalse(pool.switch_unsent_quota_failure(job, {
+                'status':'unknown','reason':'quota_or_rate_limit','response':None,'first_text_ms':None,
+            }))
             self.assertTrue(pool.switch_unsent_quota_failure(job, {
                 'status':'failed','reason':'quota_or_rate_limit','response':None,'first_text_ms':None,
                 'submitted':True,'total_ms':10,
@@ -130,6 +162,18 @@ class AccountContextBridge(unittest.TestCase):
             self.assertEqual(db.execute('SELECT account_key,status FROM requests').fetchone()[:], ('b','queued'))
             self.assertEqual(db.execute('SELECT reason FROM official_account_blocks').fetchone()[0], 'quota_or_rate_limit')
             self.assertIn('context_bridge', json.loads(db.execute('SELECT native_json FROM conversations').fetchone()[0]))
+            self.assertEqual(json.loads(db.execute('SELECT permitted_accounts FROM official_auto_accounts').fetchone()[0]),['b'])
+
+    def test_multiturn_unknown_or_partial_reply_is_not_replayed(self):
+        pool=OfficialPool.__new__(OfficialPool)
+        pool.pool=S(state_dir=Path('/unused'))
+        job={'request_id':'r','account_key':'a','prompt':'latest','native_before':None,
+             'model':'gemini-4-hydrogen-low','has_history':True,'context_prompt':'prior chat'}
+        for reply in ({'status':'unknown','cli_print_timeout':True},
+                      {'status':'failed','reason':'quota_or_rate_limit','response':'partial','first_text_ms':10}):
+            pool.runtime=S(run=Mock(return_value=reply))
+            self.assertEqual(pool.run_text(job),reply)
+            pool.runtime.run.assert_called_once()
 
 
 class ProbeSlots(unittest.TestCase):

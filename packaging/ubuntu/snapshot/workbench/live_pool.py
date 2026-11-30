@@ -687,7 +687,7 @@ class RealPool:
             row = db.execute('SELECT id,title,created,updated,account_key,blocked,hidden,native_json FROM conversations WHERE id=?', (ident,)).fetchone()
             if not row:
                 return None
-            turns = db.execute('''SELECT t.request_id,t.prompt,t.attachments,r.account_key,r.status,r.response,r.note,r.created,m.first_text_ms,m.token_count,j.queue_wait_ms,am.model AS selected_model,j.reason AS official_reason,a.state AS reauth_state,
+            turns = db.execute('''SELECT t.request_id,t.prompt,t.attachments,r.account_key,r.status,r.response,r.note,r.created,r.selection,m.first_text_ms,m.token_count,j.queue_wait_ms,am.model AS selected_model,j.reason AS official_reason,a.state AS reauth_state,
                                   r.finished,b.reason AS block_reason,b.created AS block_created,
                                   COALESCE(m.total_ms,CASE WHEN r.status='completed' AND r.finished>=r.created THEN (r.finished-r.created)*1000 END) AS total_ms
                                   FROM conversation_turns t JOIN requests r ON r.request_id=t.request_id
@@ -696,7 +696,7 @@ class RealPool:
                                   LEFT JOIN official_reauth a ON a.request_id=r.request_id
                                   LEFT JOIN official_account_blocks b ON b.account_key=r.account_key
                                   LEFT JOIN conversation_attempt_models am ON am.request_id=t.request_id
-                                  WHERE t.conversation_id=? ORDER BY r.created,r.request_id''', (ident,)).fetchall()
+                                  WHERE t.conversation_id=? ORDER BY r.created,r.rowid''', (ident,)).fetchall()
             attempted = db.execute('''SELECT m.model FROM conversation_turns t
                                       JOIN requests r ON r.request_id=t.request_id
                                       JOIN conversation_attempt_models m ON m.request_id=t.request_id
@@ -722,6 +722,9 @@ class RealPool:
         except (TypeError, ValueError):
             result['model'] = None
         result['model_unconfirmed'] = bool(result['blocked'] and not result['model'] and attempted)
+        # Older automatic conversations recorded every follow-up as manual.
+        result['auto_switch'] = (result.get('channel')=='official_antigravity_cli'
+                                 and any(turn['selection']=='auto' for turn in turns))
         if result['model_unconfirmed']:
             result['model'] = attempted['model']
         result['turns'] = []
