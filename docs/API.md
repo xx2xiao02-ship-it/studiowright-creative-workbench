@@ -64,7 +64,9 @@ def call(path, payload=None, request_id=None, *, file=None):
 
 ## Gemini · 对话与推理
 
-新文字对话和识图默认使用 `gemini-4-hydrogen-medium`。文字请求可通过 `model` 指定 HY、Neon 或 Carbon。实际可用档位取决于模型和账号。显式指定完整型号时，`effort` 须与型号一致。续聊省略 `model` 时沿用已保存的模型和账号，可调整同系列的思考等级。
+新文字对话和识图默认使用 `gemini-4-hydrogen-medium`。文字请求可通过 `model` 指定完整型号，实际可派发清单见 `GET /api/gemini/models`。可调等级的型号如同时传 `effort`，它须与完整型号一致。Orchestrator 使用固定等级，提交时省略 `effort`。续聊省略 `model` 时沿用已保存的模型和账号，可调等级的型号可以在同系列内调整。
+
+目录也支持已登记的 Claude Sonnet 5.5、Claude Opus 5.5、GPT-OSS 120B、Gemini 4 Argon 和 Orchestrator 完整型号。它们用于文字对话。要指定 Gemini 3.8 Flash 原型号，需同时传 `fallback_model: false`。Gemini 4 Argon、Gemini 3.8 Flash 和 GPT-OSS 120B 受上游退役计划约束，实际派发取决于授权和额度。 [Google Antigravity 模型说明](https://antigravity.google/docs/models?app=antigravity#reasoning-model)
 
 第一次发送时只需提供对话编号、`account: "auto"` 和消息。
 ```python

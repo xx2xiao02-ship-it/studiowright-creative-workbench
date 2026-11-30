@@ -9,7 +9,7 @@ from unittest.mock import Mock,patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'packaging/ubuntu/snapshot/workbench'))
 from gemini_effort import resolve,DEFAULT,DEFAULT_TEXT_MODEL,NEON_FAMILY,HYDROGEN_FAMILY,CARBON_FAMILY,THOUGHT_LEVELS,text_model_options
 from official_runtime import OfficialRuntime
-from official_pool import OfficialPool
+from official_pool import OfficialPool,account_quota_restriction
 from server import make_handler
 from unified_api import allowed_route, handler_for
 from live_pool import RealPool
@@ -18,6 +18,23 @@ import test_gemini_stability as fixtures
 from test_flow_regressions import fixture_directory
 
 class Effort(unittest.TestCase):
+    def test_partner_and_fixed_models_use_the_exact_provider_options(self):
+        partner = 'claude-sonnet-5-5-high'
+        fixed = 'gemini-pro-orchestrator-neon'
+        quota = {'status': 'ok', 'checked_at': time.time(), 'weekly': {'remaining_percent': 0}}
+        self.assertEqual(resolve('claude-sonnet-5-5', 'high'), partner)
+        self.assertEqual(resolve(fixed), fixed)
+        with self.assertRaises(ValueError):
+            resolve(fixed, 'high')
+        with self.assertRaises(ValueError):
+            resolve('gpt-oss-120b', 'high')
+        options = {row['id']: row for row in text_model_options([partner, fixed])}
+        self.assertEqual(options[partner]['quota_group'], 'partner')
+        self.assertIsNone(options[fixed]['effort'])
+        self.assertNotIn('claude-sonnet-5-5-low', options)
+        self.assertIsNone(account_quota_restriction(partner, quota, time.time()))
+        self.assertEqual(account_quota_restriction(fixed, quota, time.time()), 'quota_exhausted')
+
     @patch('official_pool.reader_for')
     def test_exact_model_catalog_and_rejected_submission_use_the_same_account_scope(self, reader_for):
         self.assertEqual(allowed_route('GET', '/api/gemini/models'), 'workbench')
@@ -291,6 +308,8 @@ class Effort(unittest.TestCase):
             items=[{'key':'flow-account-'+key}]
             text,_=official.generate('auto','legacy client',str(uuid.uuid4()),items,model=DEFAULT)
             self.assertEqual((text['model'],text['fallback']['used']),(DEFAULT_TEXT_MODEL,False))
+            exact,_=official.generate('auto','explicit Flash',str(uuid.uuid4()),items,model=DEFAULT,fallback_model=False)
+            self.assertEqual(exact['model'],DEFAULT)
             attachment={'index':0,'extension':'png','sha256':'f'*64}
             with patch('official_pool.vision.files_for'):
                 image,_=official.generate('auto','identify image',str(uuid.uuid4()),items,[attachment],image_analysis=True)

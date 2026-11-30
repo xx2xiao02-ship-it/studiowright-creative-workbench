@@ -5,6 +5,10 @@ FLASH_FAMILY='gemini-3.8-flash'
 NEON_FAMILY='gemini-4-neon'
 HYDROGEN_FAMILY='gemini-4-hydrogen'
 CARBON_FAMILY='gemini-4-carbon'
+ARGON_FAMILY='gemini-4-argon'
+CLAUDE_SONNET_FAMILY='claude-sonnet-5-5'
+CLAUDE_OPUS_FAMILY='claude-opus-5-5'
+GPT_OSS_FAMILY='gpt-oss-120b'
 DEFAULT_TEXT_MODEL=HYDROGEN_FAMILY+'-medium'
 STANDARD_LEVELS=('low','medium','high')
 THOUGHT_LEVELS=(*STANDARD_LEVELS,'xhigh')
@@ -12,13 +16,31 @@ ADVANCED_FAMILIES={
     NEON_FAMILY: ('Gemini 4 Neon', 'high', THOUGHT_LEVELS),
     HYDROGEN_FAMILY: ('Gemini 4 Hydrogen', 'high', THOUGHT_LEVELS),
     CARBON_FAMILY: ('Gemini 4 Carbon', 'medium', STANDARD_LEVELS),
+    ARGON_FAMILY: ('Gemini 4 Argon', 'medium', STANDARD_LEVELS),
+    CLAUDE_SONNET_FAMILY: ('Claude Sonnet 5.5', 'medium', STANDARD_LEVELS),
+    CLAUDE_OPUS_FAMILY: ('Claude Opus 5.5', 'medium', STANDARD_LEVELS),
+    GPT_OSS_FAMILY: ('GPT-OSS 120B', 'medium', ('medium',)),
+}
+FIXED_MODELS={
+    'gemini-pro-orchestrator': 'Orchestrator · 默认',
+    'gemini-pro-orchestrator-neon': 'Orchestrator · Neon',
+    'gemini-pro-orchestrator-argon': 'Orchestrator · Argon',
 }
 ADVANCED_MODELS={f'{family}-{level}' for family, (_, _, levels) in ADVANCED_FAMILIES.items()
-                 for level in levels}
+                 for level in levels} | FIXED_MODELS.keys()
+PARTNER_FAMILIES={CLAUDE_SONNET_FAMILY, CLAUDE_OPUS_FAMILY, GPT_OSS_FAMILY}
+
+
+def model_family(model):
+    return model if model in FIXED_MODELS else model.rsplit('-',1)[0]
 
 
 def resolve(model=None,effort=None):
     if isinstance(model,str):
+        if model in FIXED_MODELS:
+            if effort is not None:
+                raise ValueError('该模型的思考等级固定，请省略 effort。')
+            return model
         if model in ADVANCED_FAMILIES or model in ADVANCED_MODELS:
             family,level=(model,None) if model in ADVANCED_FAMILIES else model.rsplit('-',1)
             _, default, levels=ADVANCED_FAMILIES[family]
@@ -37,9 +59,15 @@ def resolve(model=None,effort=None):
 def text_model_options(advanced=()):
     families={FLASH_FAMILY:('Gemini 3.8 Flash', 'medium', STANDARD_LEVELS), **ADVANCED_FAMILIES}
     available=set(MODELS.values()) | set(advanced)
-    return [{'id':model,'family':family,'label':label,'effort':effort}
-            for family,(label,_,levels) in families.items() for effort in levels
-            if (model:=f'{family}-{effort}') in available]
+    options=[{'id':model,'family':family,'label':label,'effort':effort}
+             for family,(label,_,levels) in families.items() for effort in levels
+             if (model:=f'{family}-{effort}') in available]
+    for option in options:
+        if option['family'] in PARTNER_FAMILIES:
+            option['quota_group']='partner'
+    options.extend({'id':model,'family':model,'label':label,'effort':None}
+                   for model,label in FIXED_MODELS.items() if model in available)
+    return options
 
 
 def resolve_flash_fallback(model):

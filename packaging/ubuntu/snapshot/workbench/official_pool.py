@@ -6,8 +6,8 @@ from official_runtime import (OfficialRuntime,MODEL,CHANNEL,TEMPORARY_LAUNCH_FAI
 from official_reauth import Reauthorization,SCHEMA as REAUTH_SCHEMA,private_bytes
 import gemini_image_input as vision
 from gemini_completion import saved_capacity_completion, RECOVERED
-from gemini_effort import (ADVANCED_MODELS,DEFAULT_TEXT_MODEL,HYDROGEN_FAMILY,MODELS,THOUGHT_LEVELS,
-                           resolve,resolve_flash_fallback)
+from gemini_effort import (ADVANCED_MODELS,DEFAULT_TEXT_MODEL,HYDROGEN_FAMILY,MODELS,PARTNER_FAMILIES,
+                           THOUGHT_LEVELS,model_family,resolve,resolve_flash_fallback)
 from official_quota import QUOTA_WINDOWS,quota_restriction,reader_for
 from dispatch_limit import DispatchBusy
 
@@ -52,6 +52,8 @@ def quota_restored(row, checked_after, now):
     return True
 
 def account_quota_restriction(model,row,now):
+    if model_family(model) in PARTNER_FAMILIES:
+        return None
     restriction=quota_restriction(row,now)
     # A quota query can need additional authorization even when ordinary Flash calls work.
     return restriction if model in ADVANCED_MODELS or restriction=='quota_exhausted' else None
@@ -221,6 +223,7 @@ class OfficialPool:
     def switch_unsent_quota_failure(self, job, result):
         """Queue a quota-refused turn on another account with a text context bridge."""
         if (job.get('no_retry') or job.get('readiness_probe') or job.get('attachments')!='[]'
+                or model_family(job.get('model', MODEL)) in PARTNER_FAMILIES
                 or result.get('status')!='failed' or result.get('reason')!=QUOTA_LIMIT_BLOCK
                 or result.get('response') or result.get('first_text_ms') is not None):
             return False
@@ -689,7 +692,7 @@ class OfficialPool:
                 conv=db.execute('SELECT * FROM conversations WHERE id=?',(conversation_id,)).fetchone() if conversation_id else None
                 if conversation_id and (not conv or conv['hidden']):raise Conflict('请选择一个未隐藏的对话。')
                 pinned=bool(conv and conv['account_key'])
-                if not pinned and (default_model or legacy_flash) and text_default_for(models)==DEFAULT_TEXT_MODEL:
+                if not pinned and (default_model or legacy_flash and not fallback_disabled) and text_default_for(models)==DEFAULT_TEXT_MODEL:
                     if legacy_flash:
                         requested_effort=model.rsplit('-',1)[1]
                     model=resolve(HYDROGEN_FAMILY,requested_effort or 'medium')
@@ -709,11 +712,11 @@ class OfficialPool:
                         previous_model=data.get('model')
                         if not isinstance(previous_model,str):previous_model=''
                         if (default_model and previous_model in (ADVANCED_MODELS | set(MODELS.values()))
-                                or legacy_flash and previous_model.startswith(HYDROGEN_FAMILY+'-')):
-                            model=resolve(previous_model.rsplit('-',1)[0],requested_effort) if requested_effort else previous_model
+                                or legacy_flash and not fallback_disabled and previous_model.startswith(HYDROGEN_FAMILY+'-')):
+                            model=resolve(model_family(previous_model),requested_effort) if requested_effort else previous_model
                         if (model in ADVANCED_MODELS or previous_model in ADVANCED_MODELS) and (
-                            previous_model.rsplit('-',1)[0]!=model.rsplit('-',1)[0]):
-                            raise ValueError('切换 Gemini 模型需要新建对话。')
+                            model_family(previous_model)!=model_family(model)):
+                            raise ValueError('切换模型系列需要新建对话。')
                         if account not in ('auto',conv['account_key']) and not context_bridge:
                             raise Conflict('多轮对话必须使用最初的账号，不能换号。')
                         account=conv['account_key'];native=data.get('official_conversation_id')
@@ -1080,7 +1083,8 @@ class OfficialPool:
                     db.execute('UPDATE conversations SET native_json=?,updated=?,blocked=NULL WHERE id=?',(json.dumps(native),now,job['conversation_id']))
                 else:
                     db.execute('UPDATE conversations SET blocked=?,updated=? WHERE id=?',(note,now,job['conversation_id']))
-                    if not job.get('readiness_probe') and reason in ACCOUNT_BLOCK_REASONS:
+                    partner_limit = reason == QUOTA_LIMIT_BLOCK and model_family(job.get('model', MODEL)) in PARTNER_FAMILIES
+                    if not job.get('readiness_probe') and reason in ACCOUNT_BLOCK_REASONS and not partner_limit:
                         db.execute('INSERT INTO official_account_blocks VALUES(?,?,?) ON CONFLICT(account_key) DO UPDATE SET reason=excluded.reason,created=excluded.created',(job['account_key'],reason or status,now))
                 db.execute('COMMIT')
             except BaseException:db.execute('ROLLBACK');raise

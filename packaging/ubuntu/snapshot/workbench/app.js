@@ -3593,22 +3593,24 @@ const hydrogenModel='gemini-4-hydrogen';
 const hydrogenMedium=hydrogenModel+'-medium';
 let chatPreferredModel='';
 const flashChatChoices=['low','medium','high'].map(effort=>({
-  id:`${flashModel}-${effort}`, family:flashModel, label:'Gemini 3.8 Flash', effort
+  id:`${flashModel}-${effort}`, family:flashModel, label:'Gemini 3.8 Flash（过渡）', effort
 }));
 
 function geminiChatModelChoices(accountKey, accounts) {
+  function accountChoices(item) {
+    const restricted = officialAccount(item).data?.advanced_quota_restriction;
+    return (item.gemini_model_options || []).filter(option =>
+      option.id && option.family && (!restricted || option.quota_group === 'partner'));
+  }
   if (accountKey !== 'auto') {
     const item = accounts.find(row => row.key === 'flow-account-' + accountKey);
-    if (!item || officialAccount(item).data?.advanced_quota_restriction) return flashChatChoices;
-    const choices = item.gemini_model_options?.filter(option => option.family && option.effort);
-    return choices?.length ? choices : flashChatChoices;
+    const choices = item ? accountChoices(item) : [];
+    return choices.length ? choices : flashChatChoices;
   }
   const choices = new Map(flashChatChoices.map(option => [option.id, option]));
   for (const item of accounts) {
-    if (!geminiAccountAvailability(item).auto || officialAccount(item).data?.advanced_quota_restriction) continue;
-    for (const option of item.gemini_model_options || []) {
-      if (option.family && option.effort) choices.set(option.id, option);
-    }
+    if (!geminiAccountAvailability(item).auto) continue;
+    for (const option of accountChoices(item)) choices.set(option.id, option);
   }
   return [...choices.values()];
 }
@@ -3637,7 +3639,6 @@ function syncConversationControls(announce = false) {
   const newHydrogenChat = !!item && !item.account_key && state.channelStatus?.dispatch?.model === hydrogenMedium;
   const hydrogenUnavailable = newHydrogenChat && !choices.some(option => option.id === hydrogenMedium);
   if (newHydrogenChat) {
-    choices = choices.filter(option => option.family !== flashModel);
     if (hydrogenUnavailable) choices = [...choices,
       {id:hydrogenMedium, family:hydrogenModel, label:'Gemini 4 Hydrogen', effort:'medium'}];
   }
@@ -3652,7 +3653,7 @@ function syncConversationControls(announce = false) {
   if(families.has(chatPreferredModel)) modelSelect.value=chatPreferredModel;
   else if(choices.some(option=>option.id===hydrogenMedium)) modelSelect.value=hydrogenModel;
   const levels=choices.filter(option=>option.family===modelSelect.value);
-  effortSelect.replaceChildren(...levels.map(option=>new Option(chatEffortLabels[option.effort] || '原设置',option.id)));
+  effortSelect.replaceChildren(...levels.map(option=>new Option(option.effort === null ? '固定' : chatEffortLabels[option.effort] || '原设置',option.id)));
   const defaultEffort=modelSelect.value==='gemini-4-neon' ? 'high' : 'medium';
   effortSelect.value=levels.find(option=>option.id===previousEffort)?.id
     || levels.find(option=>option.id===item?.model)?.id
@@ -3938,7 +3939,8 @@ $('chatSend').addEventListener('click', async () => {
     $('chatMessage').textContent = '正在等待回复，请勿重复发送。';
     submitted = true;
     sessionStorage.setItem('conversationRequest', JSON.stringify({id,conversation,prompt}));
-    const record = await postJson('/api/real-pool/chat', {method:'gemini.chat',account,prompt,attachments,conversation_id:conversation,model}, id);
+    const exactModel = model?.startsWith(flashModel+'-') ? {fallback_model:false} : {};
+    const record = await postJson('/api/real-pool/chat', {method:'gemini.chat',account,prompt,attachments,conversation_id:conversation,model,...exactModel}, id);
     if (['queued','dispatching','running'].includes(record.status)) {
       await loadConversations(); observeConversationRequest(id,conversation); return;
     }
