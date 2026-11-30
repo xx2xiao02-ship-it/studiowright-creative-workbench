@@ -7,6 +7,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -28,6 +29,10 @@ namespace StudioWrightClient
         public static readonly string NativeDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "StudioWrightClient", "native");
         static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+        const int MoveFileDelayUntilReboot = 4;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool MoveFileEx(string existingName, string newName, int flags);
 
         [STAThread]
         static void Main(string[] args)
@@ -146,7 +151,7 @@ namespace StudioWrightClient
                 !File.Exists(Path.Combine(NativeDir, "manifest.json")) &&
                 !File.Exists(Path.Combine(NativeDir, "host.cmd"));
             string backup = upgrade ? Path.Combine(BaseDir, "app-upgrade-backup-" + Guid.NewGuid().ToString("N")) : null;
-            if (backup != null) Directory.Move(AppDir, backup);
+            if (backup != null) MoveDirectoryWithRetry(AppDir, backup);
             try
             {
                 ExtractPayload(AppDir);
@@ -154,13 +159,14 @@ namespace StudioWrightClient
                 TryShortcut();
                 bool shortcutReady = ApplyDesktopOption(desktopShortcut,
                     Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), InstalledExe);
-                if (backup != null && Directory.Exists(backup)) Directory.Delete(backup, true);
+                if (backup != null && Directory.Exists(backup) && !TryDeleteDirectory(backup))
+                    MoveFileEx(backup, null, MoveFileDelayUntilReboot);
                 return shortcutReady;
             }
             catch
             {
-                if (Directory.Exists(AppDir)) Directory.Delete(AppDir, true);
-                if (backup != null && Directory.Exists(backup)) Directory.Move(backup, AppDir);
+                if (Directory.Exists(AppDir)) TryDeleteDirectory(AppDir);
+                if (backup != null && Directory.Exists(backup)) MoveDirectoryWithRetry(backup, AppDir);
                 throw;
             }
         }
@@ -262,6 +268,34 @@ namespace StudioWrightClient
             return false;
         }
 
+        static void MoveDirectoryWithRetry(string source, string destination)
+        {
+            Exception last = null;
+            for (int attempt = 0; attempt < 40; attempt++)
+            {
+                try { Directory.Move(source, destination); return; }
+                catch (IOException error) { last = error; }
+                catch (UnauthorizedAccessException error) { last = error; }
+                StopOwnedRuntimeProcesses();
+                Thread.Sleep(250);
+            }
+            throw new IOException("升级文件仍被后台进程或系统扫描占用，已重试 10 秒。", last);
+        }
+
+        static bool TryDeleteDirectory(string path)
+        {
+            for (int attempt = 0; attempt < 40; attempt++)
+            {
+                if (!Directory.Exists(path)) return true;
+                try { Directory.Delete(path, true); return true; }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                StopOwnedRuntimeProcesses();
+                Thread.Sleep(250);
+            }
+            return !Directory.Exists(path);
+        }
+
         static void ExtractPayload(string appDir)
         {
             string baseDir = Path.GetDirectoryName(appDir);
@@ -288,7 +322,7 @@ namespace StudioWrightClient
                             input.CopyTo(output);
                     }
                 }
-                Directory.Move(stage, appDir);
+                MoveDirectoryWithRetry(stage, appDir);
             }
             finally
             {
@@ -296,7 +330,7 @@ namespace StudioWrightClient
                 if (Directory.Exists(stage) &&
                     Path.GetFullPath(stage).StartsWith(Path.GetFullPath(baseDir) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
                     Path.GetFileName(stage).StartsWith("app-install-", StringComparison.Ordinal))
-                    Directory.Delete(stage, true);
+                    TryDeleteDirectory(stage);
             }
         }
 
