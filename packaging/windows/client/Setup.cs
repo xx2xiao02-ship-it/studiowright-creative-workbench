@@ -176,7 +176,7 @@ namespace StudioWrightClient
 
             DateTime deadline = DateTime.UtcNow.AddSeconds(8);
             while (DateTime.UtcNow < deadline && ClientMutexExists()) Thread.Sleep(150);
-            if (!ClientMutexExists()) return true;
+            if (!ClientMutexExists()) return StopOwnedRuntimeProcesses();
 
             // Older clients do not know the exit event. Only terminate a process
             // whose executable is exactly this installation, and include its SSH children.
@@ -201,7 +201,7 @@ namespace StudioWrightClient
             }
             deadline = DateTime.UtcNow.AddSeconds(5);
             while (DateTime.UtcNow < deadline && ClientMutexExists()) Thread.Sleep(150);
-            return !ClientMutexExists();
+            return !ClientMutexExists() && StopOwnedRuntimeProcesses();
         }
 
         static bool ClientMutexExists()
@@ -209,6 +209,57 @@ namespace StudioWrightClient
             try { using (Mutex.OpenExisting(InstanceMutexName)) return true; }
             catch (WaitHandleCannotBeOpenedException) { return false; }
             catch (UnauthorizedAccessException) { return true; }
+        }
+
+        static bool IsOwnedRuntimeProcess(Process process)
+        {
+            try
+            {
+                string path = process.MainModule == null ? null : process.MainModule.FileName;
+                if (String.IsNullOrEmpty(path)) return false;
+                string root = Path.GetFullPath(AppDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                string candidate = Path.GetFullPath(path);
+                return candidate.StartsWith(root, StringComparison.OrdinalIgnoreCase);
+            }
+            catch (InvalidOperationException) { return false; }
+            catch (System.ComponentModel.Win32Exception) { return false; }
+            catch (NotSupportedException) { return false; }
+        }
+
+        static bool StopOwnedRuntimeProcesses()
+        {
+            foreach (var process in Process.GetProcesses())
+            {
+                try
+                {
+                    if (process.Id == Process.GetCurrentProcess().Id || !IsOwnedRuntimeProcess(process)) continue;
+                    using (var taskkill = Process.Start(new ProcessStartInfo("taskkill",
+                        "/PID " + process.Id + " /F") {
+                            UseShellExecute = false, CreateNoWindow = true,
+                            RedirectStandardOutput = true, RedirectStandardError = true }))
+                    {
+                        taskkill.WaitForExit(5000);
+                    }
+                }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+                finally { process.Dispose(); }
+            }
+            DateTime deadline = DateTime.UtcNow.AddSeconds(8);
+            while (DateTime.UtcNow < deadline)
+            {
+                bool running = false;
+                foreach (var process in Process.GetProcesses())
+                {
+                    try { running = IsOwnedRuntimeProcess(process); }
+                    catch { running = false; }
+                    finally { process.Dispose(); }
+                    if (running) break;
+                }
+                if (!running) return true;
+                Thread.Sleep(150);
+            }
+            return false;
         }
 
         static void ExtractPayload(string appDir)
