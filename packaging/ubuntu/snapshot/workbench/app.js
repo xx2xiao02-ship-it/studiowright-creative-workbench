@@ -1739,14 +1739,19 @@ function auditGeminiAccounts(snapshot, channel, quotaData, expected = null) {
       authorization_not_ready:['官方授权未就绪','到账号详情核对授权身份。']};
     reasons.authorization_in_progress=['正在等待本人授权','到 Ubuntu 的授权窗口完成 Google 登录。'];
     if (channel?.production_send_available===false) add('Gemini 官方通道不可用','核对服务连接及账号授权。');
-    if (current && current.dispatch_eligible!==true) add(...(reasons[current.restriction] || ['账号暂不具备派发资格','查看账号详情。']));
+    const now=Date.now()/1000;
+    const quotaCooldown = current?.restriction==='official_call_blocked' && current?.block_reason==='quota_or_rate_limit'
+      ? geminiQuotaCooldown(quota,now) : null;
+    if (quotaCooldown) {
+      issues.push({key:'quota_cooling',title:quotaCooldown.label,action:'额度重置后，系统会自动复查。'});
+    } else if (current && current.dispatch_eligible!==true) add(...(reasons[current.restriction] || ['账号暂不具备派发资格','查看账号详情。']));
     const fresh=Number.isFinite(quota?.checked_at) && Math.abs(Date.now()/1000-quota.checked_at)<=600;
     const values=['five_hour','weekly'].map(w=>quota?.[w]?.remaining_percent);
     if (!callable && fresh && quota.status==='authorization_required')
       issues.push({key:'confirmed_reauth',title:'官方要求重新授权',action:'完成 Google 官方授权后再检查。'});
     if (!callable && fresh && quota.status==='verification_required' && quota.identity_matched===true)
       issues.push({key:'confirmed_verification',title:'Google 要求本人验证',action:'在 Google 验证页完成后重新检查。'});
-    if (!callable && fresh && quota.status==='ok' && values.includes(0)) add('官方额度已用尽','等待对应周期恢复。');
+    if (!quotaCooldown && !callable && fresh && quota.status==='ok' && values.includes(0)) add('官方额度已用尽','等待对应周期恢复。');
     const raw=current?.latest_probe;
     // Show the last cloud check until a newer result or dispatch restriction
     // supersedes it. A manual check still displays only its own requests.
@@ -1754,7 +1759,7 @@ function auditGeminiAccounts(snapshot, channel, quotaData, expected = null) {
     const latestSuccess=current?.latest_success;
     const confirmedAfterProbe=!expected && current?.dispatch_eligible===true && Number.isFinite(latestSuccess?.finished) &&
       (!probe || (['failed','unknown'].includes(probe.status) && Number.isFinite(probe.finished) && latestSuccess.finished>probe.finished));
-    if (!callable && !confirmedAfterProbe && (probe?.status==='failed' || probe?.status==='unknown')) {
+    if (!quotaCooldown && !callable && !confirmedAfterProbe && (probe?.status==='failed' || probe?.status==='unknown')) {
       const code=probe.reason;
       issues.push({key:code==='verification_required' ? 'confirmed_verification' :
         code==='readiness_authorization_required' ? 'confirmed_reauth' : 'cloud_probe',
@@ -2155,6 +2160,17 @@ function updateAccountCooldowns() {
 
 setInterval(updateAccountCooldowns, 1000);
 
+function geminiQuotaCooldown(quota, now) {
+  if (quota?.status !== 'ok' || !Number.isFinite(quota.checked_at) || quota.checked_at > now) return null;
+  const fresh = now-quota.checked_at <= 600;
+  const windows = ['five_hour','weekly'].map(name=>quota[name]).filter(window=>window?.remaining_percent===0);
+  if (windows.some(window=>Number.isFinite(window.reset_at) ? window.reset_at > now : fresh))
+    return {label:'额度冷却中'};
+  if (windows.some(window=>Number.isFinite(window.reset_at) && window.reset_at <= now))
+    return {label:'额度重置待复查'};
+  return null;
+}
+
 function geminiCardStatus(canCall, callBlocked, quota, now, recovery, blockReason) {
   if (blockReason === 'verification_required' || quota?.status === 'verification_required')
     return {label:'Google 验证限制 · 非额度耗尽', attention:true};
@@ -2164,14 +2180,10 @@ function geminiCardStatus(canCall, callBlocked, quota, now, recovery, blockReaso
     return {label:'Google 资格检查失败 · 未确认封禁', attention:true};
   if (quota?.status === 'network_error') return {label:'额度读取网络失败 · 无法判断额度或封禁', attention:true};
   if (quota?.status === 'unavailable') return {label:'额度读取失败 · 无法判断额度或封禁', attention:true};
-  const fresh = quota?.status === 'ok' && Number.isFinite(quota.checked_at) && now - quota.checked_at >= 0 && now - quota.checked_at <= 600;
-  const zeroWindows = ['five_hour','weekly'].filter(window => quota?.[window]?.remaining_percent === 0);
   if (callBlocked && recovery && quota?.status !== 'authorization_required') {
-    const missingWindows = ['five_hour','weekly'].filter(window => !Number.isFinite(quota?.[window]?.remaining_percent));
-    const depleted = fresh && zeroWindows.length > 0;
-    const label = recovery === 'checking' ? '正在核对额度' : depleted
-      ? missingWindows.length ? '已确认一个额度窗口为 0 · 另一个待读取' : '额度已确认用尽 · 等待恢复'
-      : '额度或频率受限 · 等待读取确认';
+    const cooldown = geminiQuotaCooldown(quota,now);
+    if (cooldown) return {...cooldown, attention:false, cooling:true, automaticQuotaRecovery:true};
+    const label = recovery === 'checking' ? '正在核对额度' : '额度或频率受限 · 等待读取确认';
     return {label, attention:true, automaticQuotaRecovery:true};
   }
   if (callBlocked) return {label:'暂不可用', attention:true};
@@ -2206,7 +2218,10 @@ function accountOfficialQuotaMarkup(key) {
     const meter = value === null
       ? `<div class="account-quota-track is-unknown" role="img" aria-label="Gemini ${title}尚未读取"></div>`
       : `<progress class="account-quota-track" aria-label="Gemini ${title}剩余" max="100" value="${value}"></progress>`;
-    return `<div class="account-quota-window" title="${esc(tip)}"><div class="account-quota-label"><span>${label}</span><strong>${text}</strong></div>${meter}</div>`;
+    const resetText = value !== 0 ? '' : Number.isFinite(reset)
+      ? `${reset > now ? '重置' : '已到重置时间'} ${dateTime(reset)}`
+      : '重置时间待官方更新';
+    return `<div class="account-quota-window" title="${esc(tip)}"><div class="account-quota-label"><span>${label}</span><strong>${text}</strong></div>${meter}${resetText ? `<small class="account-quota-reset">${esc(resetText)}</small>` : ''}</div>`;
   };
   const quotaReason = {
     verification_required:row?.reason==='provider_validation_no_entry' ? '额度查询受限，Google 未提供验证入口' : 'Google 验证尚未通过，额度暂不可读',
@@ -2624,7 +2639,7 @@ function renderAccounts() {
   const affectedAccounts = new Set();
   for (const account of accounts) for (const issue of accountIssues(account,state.snapshot,geminiReadinessNow.rows.get(account.key))) {
     if (issue.key.startsWith('flow_') !== flow) continue;
-    if (['historical_unconfirmed', 'quota_stale', 'gemini_confirmed_verification'].includes(issue.key)) continue;
+    if (['historical_unconfirmed', 'quota_stale', 'gemini_confirmed_verification', 'gemini_quota_cooling'].includes(issue.key)) continue;
     if (flowReadinessNow.rows.get(account.profile)?.recovering && ['flow_unknown','flow_page_state','flow_draft'].includes(issue.key)) continue;
     affectedAccounts.add(account.key);
     const previous = issueCounts.get(issue.key);
@@ -2645,7 +2660,7 @@ function renderAccounts() {
     const issues = accountIssues(item,state.snapshot,geminiRow,flowRow?.recovering ? null : flowRow?.page ?? null)
       .filter(issue => issue.key !== 'historical_unconfirmed' && issue.key.startsWith('flow_') === flow
         && (!flowRow?.recovering || issue.key !== 'flow_unknown'));
-    const issueBadges = issues.filter(issue => !['quota_stale', 'flow_paused', 'flow_cooling', 'flow_empty', 'flow_unknown', 'unresolved', 'gemini_disabled', 'keepalive_disabled', 'keepalive_paused', 'gemini_confirmed_verification'].includes(issue.key));
+    const issueBadges = issues.filter(issue => !['quota_stale', 'flow_paused', 'flow_cooling', 'flow_empty', 'flow_unknown', 'unresolved', 'gemini_disabled', 'keepalive_disabled', 'keepalive_paused', 'gemini_confirmed_verification', 'gemini_quota_cooling'].includes(issue.key));
     const hasBalance = typeof item.flow_balance === "number" && Number.isFinite(item.flow_balance) && item.flow_balance >= 0;
     const balance = hasBalance ? item.flow_balance.toLocaleString("zh-CN") : "—";
     const dailyCredits = item.flow_daily_credits_remaining;
@@ -2691,7 +2706,7 @@ function renderAccounts() {
       officialQuotaReadFailed ? null : officialQuotaData?.accounts?.[quotaKey], Date.now()/1000, quotaRecovery,
       callState.data?.block_reason);
     const flowIssues = flowRow?.issues || [];
-    const geminiIssues = issues.filter(issue => !issue.key.startsWith('flow_') && issue.key !== 'quota_stale' && issue.key !== 'gemini_confirmed_verification');
+    const geminiIssues = issues.filter(issue => !issue.key.startsWith('flow_') && !['quota_stale','gemini_confirmed_verification','gemini_quota_cooling'].includes(issue.key));
     const windowIssue = flowWindowIssue(item.profile, state.snapshot);
     const flowActivity = flow && state.snapshotFresh ? flowAccountActivity(item, state.snapshot) : null;
     const flowProgress = flowActivity ? `<div class="account-flow-progress" role="progressbar" aria-label="Flow · ${esc(flowActivity.stage)}" title="任务 ${esc(flowActivity.taskId)} · ${esc(flowActivity.stage)}"></div>` : '';
@@ -2699,7 +2714,7 @@ function renderAccounts() {
     const flowBalancePending = flowReason?.balancePending;
     const flowFallback = (!flowReason?.showOnCard && !flowActivity && !flowReady && !flowRow?.recovering && !cooling && !flowPaused && !windowIssue && !flowIssues.length)
       ? ({blocked:'账号处于不可派发状态，等待就绪核对通过。', unknown:'账号状态尚未完成核对，等待下次检查。', checking:'正在验活，请稍候。'}[flowRow?.status] || '账号状态待核对，等待下次检查。') : '';
-    const geminiFallback = (!item.gemini_removed && !geminiReady && !geminiIssues.length && !(geminiRow?.checking))
+    const geminiFallback = (!item.gemini_removed && !geminiReady && !geminiCard.cooling && !geminiIssues.length && !(geminiRow?.checking))
       ? ({blocked:'Gemini 处于不可派发状态，等待就绪核对通过。', unknown:'Gemini 状态尚未完成核对，等待下次检查。'}[geminiRow?.status] || 'Gemini 状态待核对，等待下次检查。') : '';
     // Derive each service's presentation from its own recorded state only.
     const flowNeedsAttention = flowRow?.status==='blocked' && !flowBalancePending && !cooling && !flowOperatorPaused &&

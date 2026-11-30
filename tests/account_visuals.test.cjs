@@ -344,17 +344,23 @@ test('Gemini account avatars distinguish Neon and Carbon independently', () => {
 test('Gemini quota blocks show automatic recovery while Google verification stays available', () => {
   const now = 1800000000;
   const context = vm.createContext({});
-  load('geminiCardStatus', context);
+  for (const name of ['geminiQuotaCooldown', 'geminiCardStatus']) load(name, context);
   const render = (quota, recovery, blocked = true) => context.geminiCardStatus(!blocked, blocked, quota, now, recovery);
   const empty = {status:'ok', checked_at:now-10, five_hour:{remaining_percent:0}, weekly:{remaining_percent:0}};
-  assert.equal(render(empty, 'waiting').label, '额度已确认用尽 · 等待恢复');
+  assert.equal(render(empty, 'waiting').label, '额度冷却中');
+  assert.equal(render(empty, 'waiting').attention, false);
   assert.equal(render(empty, 'waiting').automaticQuotaRecovery, true);
   assert.equal(render(null, 'waiting').label, '额度或频率受限 · 等待读取确认');
   assert.equal(render(null, 'checking').label, '正在核对额度');
   assert.equal(render({status:'verification_required'}, 'waiting').label, 'Google 验证限制 · 非额度耗尽');
   assert.equal(render({status:'authorization_required'}, 'waiting').automaticQuotaRecovery, undefined);
   assert.equal(render({status:'eligibility_failed'}, 'waiting').label, 'Google 资格检查失败 · 未确认封禁');
-  assert.equal(render({status:'ok',checked_at:now-10,five_hour:{remaining_percent:0}}, 'waiting').label, '已确认一个额度窗口为 0 · 另一个待读取');
+  const partial = {status:'ok', checked_at:now-601, weekly:{remaining_percent:0, reset_at:now+300}};
+  assert.equal(render(partial, 'checking').label, '额度冷却中');
+  assert.equal(render(partial, 'checking').attention, false);
+  partial.weekly.reset_at = now-1;
+  assert.equal(render(partial, 'waiting').label, '额度重置待复查');
+  assert.equal(render(partial, 'waiting').attention, false);
   assert.equal(context.geminiCardStatus(false, true, {status:'network_error'}, now, 'waiting').label, '额度读取网络失败 · 无法判断额度或封禁');
   assert.equal(render(null, null, false).label, '可调用');
 });
@@ -467,6 +473,11 @@ test('a missing Gemini quota is neutral, and a confirmed zero stays visible', ()
   assert.equal(partial.message, '部分额度待读取');
   assert.match(partial.html, /<progress[^>]*max="100" value="0"/);
   assert.match(partial.html, /每周<\/span><strong>待读取/);
+  assert.match(partial.html, /class="account-quota-reset">重置时间待官方更新<\/small>/);
+  const depleted = {status:'ok', checked_at:now, weekly:{remaining_percent:0, reset_at:now+300}};
+  assert.match(show(depleted).html, /class="account-quota-reset">重置 日期1800000300<\/small>/);
+  depleted.weekly.reset_at = now-1;
+  assert.match(show(depleted).html, /class="account-quota-reset">已到重置时间 日期1799999999<\/small>/);
   const stale = show({status: 'ok', checked_at: now - 601, weekly: {remaining_percent: 100}});
   assert.match(stale.message, /上次读取.*部分额度待读取/);
   assert.match(stale.html, /5 小时<\/span><strong>待读取/);
