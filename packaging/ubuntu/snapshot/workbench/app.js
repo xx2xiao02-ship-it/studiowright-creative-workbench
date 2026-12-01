@@ -3606,25 +3606,22 @@ const flashModel='gemini-3.8-flash';
 const hydrogenModel='gemini-4-hydrogen';
 const hydrogenMedium=hydrogenModel+'-medium';
 let chatPreferredModel='';
-const flashChatChoices=['low','medium','high'].map(effort=>({
-  id:`${flashModel}-${effort}`, family:flashModel, label:'Gemini 3.8 Flash（过渡）', effort
-}));
 
 function geminiChatModelChoices(accountKey, accounts) {
   const mode = accountKey === 'auto' ? 'auto' : 'manual';
   function accountChoices(item) {
     const restricted = officialAccount(item).data?.advanced_quota_restriction;
     return (item.gemini_model_options || []).filter(option =>
-      option.id && option.family && (option.quota_group === 'partner'
+      option.id && option.family && option.family !== flashModel && (option.quota_group === 'partner'
         ? geminiAccountAvailability(item,true)[mode]
         : !restricted && geminiAccountAvailability(item)[mode]));
   }
   if (accountKey !== 'auto') {
     const item = accounts.find(row => row.key === 'flow-account-' + accountKey);
     const choices = item ? accountChoices(item) : [];
-    return choices.length ? choices : flashChatChoices;
+    return choices;
   }
-  const choices = new Map(flashChatChoices.map(option => [option.id, option]));
+  const choices = new Map();
   for (const item of accounts) {
     for (const option of accountChoices(item)) choices.set(option.id, option);
   }
@@ -3646,7 +3643,8 @@ function syncConversationControls(announce = false) {
   } else if([...select.options].some(o=>o.value===prior)) select.value=prior;
   const pending=!!item?.turns?.some(t=>['queued','dispatching','running'].includes(t.status));
   const imageAnalysis=item?.channel==='official_antigravity_image_analysis';
-  const archived=!!item && (removedBinding || item.simulated || !!item.blocked || (item.turns.length>0 && item.channel!=='official_antigravity_cli'));
+  const retiredFlash=item?.model?.startsWith(flashModel+'-');
+  const archived=!!item && (retiredFlash || removedBinding || item.simulated || !!item.blocked || (item.turns.length>0 && item.channel!=='official_antigravity_cli'));
   select.disabled=!item || !!item.account_key || archived || pending || chatSending || !!item.hidden || !ready;
   $('chatPrompt').disabled=!!item?.simulated || imageAnalysis;
   $('chatFiles').disabled=true;
@@ -3681,7 +3679,7 @@ function syncConversationControls(announce = false) {
   modelSelect.disabled=locked || !!item?.account_key || families.size<2;
   effortSelect.disabled=locked || levels.length<2;
   const blockedByHydrogen = hydrogenUnavailable && modelSelect.value === hydrogenModel;
-  $('chatModelNote').textContent=imageAnalysis ? 'API 识图记录 · 每次识图独立提问。' : archived ? '历史归档只读；原问答与草稿保留，请新建官方对话。' : blockedByHydrogen && select.value !== 'auto' ? '所选账号的 HY 中档当前不可用，请选择自动分配或核对授权和额度。' : item?.auto_switch ? '优先沿用当前账号。确认本轮尚无回复时，可换号接续，保留所选模型和档位。' : newHydrogenChat && modelSelect.value === hydrogenModel && select.value === 'auto' ? '首轮优先用 HY，无可用账号时在发送前用 Flash 保底。' : '续聊沿用所选账号，可调整思考等级。';
+  $('chatModelNote').textContent=imageAnalysis ? 'API 识图记录 · 每次识图独立提问。' : retiredFlash ? 'Gemini 3.8 Flash 已下线。请新建 Hydrogen 对话。' : archived ? '历史归档只读；原问答与草稿保留，请新建官方对话。' : blockedByHydrogen && select.value !== 'auto' ? '所选账号的 HY 中档当前不可用，请选择自动分配或核对授权和额度。' : item?.auto_switch ? '优先沿用当前账号。确认本轮尚无回复时，可换号接续，保留所选模型和档位。' : !item?.account_key && select.value === 'auto' ? '首轮所选模型在发送前没有可用账号时，可用 Hydrogen 保底。' : '续聊沿用所选账号，可调整思考等级。';
   $('chatSend').disabled=!ready || !item || archived || pending || chatSending || !!item.hidden || (blockedByHydrogen && select.value !== 'auto') || !geminiSelectionReady(select.value,effortSelect.value);
   if(announce && !chatSending) $('chatMessage').textContent=!item ? '请选择或新建对话。' : imageAnalysis ? (pending ? '正在处理识图请求，请等待结果。' : '继续传图请使用 API 文档里的 Gemini 识图接口。') : archived ? '历史记录保留；请新建对话使用官方通道。' : pending ? '任务正在排队或处理；可在原消息下查看处理和重试进度。' : !ready ? '官方调用暂不可用，草稿保留。' : '';
 }
@@ -3957,8 +3955,7 @@ $('chatSend').addEventListener('click', async () => {
     $('chatMessage').textContent = '正在等待回复，请勿重复发送。';
     submitted = true;
     sessionStorage.setItem('conversationRequest', JSON.stringify({id,conversation,prompt}));
-    const exactModel = model?.startsWith(flashModel+'-') ? {fallback_model:false} : {};
-    const record = await postJson('/api/real-pool/chat', {method:'gemini.chat',account,prompt,attachments,conversation_id:conversation,model,...exactModel}, id);
+    const record = await postJson('/api/real-pool/chat', {method:'gemini.chat',account,prompt,attachments,conversation_id:conversation,model}, id);
     if (['queued','dispatching','running'].includes(record.status)) {
       await loadConversations(); observeConversationRequest(id,conversation); return;
     }

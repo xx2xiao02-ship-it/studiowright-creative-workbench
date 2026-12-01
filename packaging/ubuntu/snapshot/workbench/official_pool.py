@@ -7,8 +7,8 @@ from official_runtime import (OfficialRuntime,MODEL,CHANNEL,TEMPORARY_LAUNCH_FAI
 from official_reauth import Reauthorization,SCHEMA as REAUTH_SCHEMA,private_bytes
 import gemini_image_input as vision
 from gemini_completion import saved_capacity_completion, RECOVERED
-from gemini_effort import (ADVANCED_MODELS,DEFAULT_TEXT_MODEL,HYDROGEN_FAMILY,MODELS,PARTNER_FAMILIES,
-                           THOUGHT_LEVELS,model_family,resolve,resolve_flash_fallback)
+from gemini_effort import (ADVANCED_MODELS,DEFAULT_TEXT_MODEL,FLASH_FAMILY,HYDROGEN_FAMILY,MODELS,PARTNER_FAMILIES,
+                           THOUGHT_LEVELS,model_family,resolve,resolve_hydrogen_fallback)
 from official_quota import QUOTA_WINDOWS,quota_restriction,reader_for
 from dispatch_limit import DispatchBusy
 
@@ -78,13 +78,15 @@ def account_quota_restriction(model,row,now):
     return restriction if model in ADVANCED_MODELS or restriction=='quota_exhausted' else None
 
 def model_candidates(eligible,model,models,quota,now):
+    if model in MODELS.values():
+        return []
     return [key for key in eligible
             if (model not in ADVANCED_MODELS or model in models.get(key,()))
             and not account_quota_restriction(model,quota.get(key,{}),now)]
 
 def model_availability(model, restrictions, models, quota, blocks, now):
     registered = [key for key in restrictions
-                  if model not in ADVANCED_MODELS or model in models.get(key,())]
+                  if model in ADVANCED_MODELS and model in models.get(key,())]
     eligible = [key for key in registered if restrictions[key] is None]
     available = set(model_candidates(eligible, model, models, quota, now))
     blocked = {}
@@ -132,7 +134,7 @@ def permitted_account_keys(items):
 
 
 def text_default_for(models):
-    return DEFAULT_TEXT_MODEL if any(DEFAULT_TEXT_MODEL in levels for levels in models.values()) else MODEL
+    return DEFAULT_TEXT_MODEL
 
 def context_excerpt(text, limit):
     text = (text or '').strip()
@@ -512,7 +514,7 @@ class OfficialPool:
                     WHERE r.account_key=? AND r.finished=? AND j.reason=? AND j.readiness_probe=0
                     ORDER BY r.created DESC LIMIT 1""", (key,block[1],QUOTA_LIMIT_BLOCK)).fetchone()
                 enrolled = models.get(key,())
-                supported = old and (old[0] in enrolled or old[0] in MODELS.values())
+                supported = old and old[0] in enrolled and old[0] not in MODELS.values()
                 model = old[0] if supported else text_default_for({key:enrolled})
                 candidates.append((key,block,model))
         queued = []
@@ -577,7 +579,7 @@ class OfficialPool:
                 'default_model': text_default_for(models), 'accounts': len(permitted),
                 'models': [model_availability(model, partner_restrictions if model_family(model) in PARTNER_FAMILIES
                                               else restrictions, models, quota, blocks, now)
-                           for model in sorted(ADVANCED_MODELS | set(MODELS.values()))]}
+                           for model in sorted(ADVANCED_MODELS)]}
 
     def public_status(self):
         available=self.runtime.inventory()
@@ -702,7 +704,8 @@ class OfficialPool:
         elif attachments:raise ValueError('普通对话只收文字；请使用 Gemini 识图接口传图。')
         default_model = model in (None, '') and not readiness_probe
         requested_effort = effort if isinstance(effort,str) and effort in THOUGHT_LEVELS else None
-        fallback_model = resolve_flash_fallback(fallback_model)
+        fallback_intent = fallback_model
+        fallback_model = resolve_hydrogen_fallback(fallback_model)
         fallback_disabled = fallback_model is False
         model=resolve(model,effort)
         if not isinstance(account,str):raise ValueError('请选择账号或按优先顺序分配。')
@@ -710,7 +713,7 @@ class OfficialPool:
         advanced=model in ADVANCED_MODELS
         legacy_flash = not (default_model or advanced or image_analysis or readiness_probe)
         if fallback_model and (account!='auto' or readiness_probe):
-            raise ValueError('Flash 保底仅用于自动选账号的新请求。')
+            raise ValueError('Hydrogen 保底仅用于自动选账号的新请求。')
         if quota_recheck is not None and (not readiness_probe or account=='auto' or image_analysis
                 or conversation_id or prompt!=READINESS_PROMPT or retry_policy!='never'):
             raise ValueError('额度复查需要固定账号的独立测试。')
@@ -722,7 +725,9 @@ class OfficialPool:
         if conversation_id:self.pool.conversation_id(conversation_id)
         payload={'account':account,'prompt':prompt,'conversation_id':conversation_id,'model':model or MODEL}
         if fallback_disabled:payload['fallback_model']=False
-        elif fallback_model:payload['fallback_model']=fallback_model
+        elif fallback_model:
+            payload['fallback_model']=resolve(fallback_intent) if (
+                fallback_intent==FLASH_FAMILY or fallback_intent in MODELS.values()) else fallback_model
         if retry_policy == 'never':payload['retry_policy']='never'
         if image_analysis:payload.update(channel=vision.CHANNEL,attachments=attachments)
         digest=hashlib.sha256(json.dumps(payload,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
@@ -759,12 +764,19 @@ class OfficialPool:
                 conv=db.execute('SELECT * FROM conversations WHERE id=?',(conversation_id,)).fetchone() if conversation_id else None
                 if conversation_id and (not conv or conv['hidden']):raise Conflict('请选择一个未隐藏的对话。')
                 pinned=bool(conv and conv['account_key'])
-                if not pinned and (default_model or legacy_flash and not fallback_disabled) and text_default_for(models)==DEFAULT_TEXT_MODEL:
-                    if legacy_flash:
-                        requested_effort=model.rsplit('-',1)[1]
+                retired_model = model if legacy_flash else None
+                if not pinned and (default_model or readiness_probe and model in MODELS.values()):
                     model=resolve(HYDROGEN_FAMILY,requested_effort or 'medium')
-                if not pinned and account=='auto' and not fallback_disabled and model.startswith(HYDROGEN_FAMILY+'-'):
-                    fallback_model=fallback_model or MODEL
+                if retired_model and not pinned:
+                    if fallback_disabled:
+                        raise Conflict('Gemini 3.8 Flash 已从 Antigravity 下线，请改用 Gemini 4 Hydrogen。')
+                    model=resolve(HYDROGEN_FAMILY,retired_model.rsplit('-',1)[1])
+                    fallback_model=None
+                if not pinned and account=='auto' and not fallback_disabled and model_family(model)!=HYDROGEN_FAMILY:
+                    level=model.rsplit('-',1)[-1]
+                    fallback_model=fallback_model or resolve(HYDROGEN_FAMILY,level if level in THOUGHT_LEVELS else 'medium')
+                if not pinned and fallback_model==model:
+                    fallback_model=None
                 native=None
                 context_bridge=False
                 if fallback_model and pinned:
@@ -778,7 +790,9 @@ class OfficialPool:
                         if data.get('channel')!=CHANNEL:raise Conflict('旧通道对话保留为历史记录，请新建官方对话。')
                         previous_model=data.get('model')
                         if not isinstance(previous_model,str):previous_model=''
-                        if (default_model and previous_model in (ADVANCED_MODELS | set(MODELS.values()))
+                        if previous_model in MODELS.values():
+                            raise Conflict('原对话使用的 Gemini 3.8 Flash 已下线，请新建 Hydrogen 对话。')
+                        if (default_model and previous_model in ADVANCED_MODELS
                                 or legacy_flash and not fallback_disabled and previous_model.startswith(HYDROGEN_FAMILY+'-')):
                             model=resolve(model_family(previous_model),requested_effort) if requested_effort else previous_model
                         if (model in ADVANCED_MODELS or previous_model in ADVANCED_MODELS) and (
@@ -790,8 +804,6 @@ class OfficialPool:
                         if not native and not context_bridge:raise Conflict('原生上下文尚未确认，不能重新提交。')
                     if db.execute("SELECT 1 FROM conversation_turns t JOIN requests r USING(request_id) WHERE t.conversation_id=? AND r.status IN ('queued','dispatching')",(conversation_id,)).fetchone():raise Conflict('该对话还有一轮正在等待或执行，请等待完成。')
                 advanced=model in ADVANCED_MODELS
-                if fallback_model and not advanced:
-                    raise ValueError('当前主模型无法使用 Flash 保底。')
                 restrictions={k:self.model_reason(
                     db,k,available,model,quota,now,(quota_recheck or self.readiness_block(db,k)) if readiness_probe and k==account else None,
                     readiness_probe=readiness_probe and k==account) for k in permitted if k in available}
@@ -799,8 +811,6 @@ class OfficialPool:
                 requested_model=model
                 fallback_reason=None
                 can_switch=selection=='auto' and not image_analysis and retry_policy!='never'
-                if advanced and account!='auto' and not can_switch and model not in models.get(account,()):
-                    raise ValueError('所选账号未开通该模型和思考等级。')
                 if account=='auto' or can_switch:
                     candidates=model_candidates(eligible,model,models,quota,now)
                     if not candidates and fallback_model:
@@ -821,6 +831,8 @@ class OfficialPool:
                             native=None;context_bridge=True
                 else:
                     if account not in eligible:raise Conflict('该账号授权未就绪、已暂停或存在未确认结果，消息未发送。')
+                    if advanced and not readiness_probe and model not in models.get(account,()):
+                        raise ValueError('所选账号未开通该模型和思考等级。')
                     if account_quota_restriction(model,quota.get(account,{}),now):
                         raise GeminiModelUnavailable(model_availability(model,{account: None},models,quota,{},now))
                 if not conv:
@@ -838,7 +850,10 @@ class OfficialPool:
                            (request_id,conversation_id,model,native,int(readiness_probe),int(retry_policy=='never'),marker))
                 if selection=='auto' and (not pinned or can_switch):
                     db.execute('INSERT INTO official_auto_accounts VALUES(?,?)',(request_id,json.dumps(permitted)))
-                if fallback_model:
+                if retired_model and not pinned:
+                    db.execute('INSERT INTO official_model_fallbacks VALUES(?,?,?,?,?)',
+                               (request_id,retired_model,model,json.dumps(sorted(permitted)),'model_retired'))
+                elif fallback_model:
                     db.execute('INSERT INTO official_model_fallbacks VALUES(?,?,?,?,?)',
                                (request_id,requested_model,fallback_model,json.dumps(sorted(permitted)),fallback_reason))
                 db.execute('COMMIT')
@@ -859,10 +874,11 @@ class OfficialPool:
             return None
         now=time.time()
         model=row['model']
-        permitted=[key for key in json.loads(scope['permitted_accounts']) if key!=row['account_key']]
-        eligible=[key for key in permitted if self.model_reason(db,key,available,model,quota,now) is None]
+        permitted=json.loads(scope['permitted_accounts'])
+        eligible=[key for key in permitted
+                  if key!=row['account_key'] and self.model_reason(db,key,available,model,quota,now) is None]
         candidates=model_candidates(eligible,model,models,quota,now)
-        if not candidates and policy and not policy['reason'] and model==policy['requested_model']:
+        if not candidates and policy and not policy['reason'] and not row['has_history'] and model==policy['requested_model']:
             model=policy['fallback_model']
             candidates=model_candidates([key for key in permitted if self.reason(db,key,available) is None],
                                         model,models,quota,now)
@@ -896,7 +912,7 @@ class OfficialPool:
                                   JOIN conversation_turns t USING(request_id) JOIN conversations c ON c.id=j.conversation_id
                                   LEFT JOIN official_reauth a USING(request_id) LEFT JOIN official_model_fallbacks f USING(request_id)
                                   WHERE r.status='queued' ORDER BY j.readiness_probe,r.created,r.rowid""").fetchall()
-                models=self.runtime.text_models() if any(r['model'] in ADVANCED_MODELS for r in rows) else {}
+                models=self.runtime.text_models() if rows else {}
                 quota=self.account_quotas(available) if rows else {}
                 for row in rows:
                     if probe_only is not None and bool(row['readiness_probe']) != probe_only:continue
@@ -931,6 +947,8 @@ class OfficialPool:
                     reason=self.model_reason(db,row['account_key'],available,row['model'],quota,time.time(),
                                        (row['block_reason'],row['block_created']) if resumed else timeout_block or recovery,
                                        readiness_probe=bool(row['readiness_probe']))
+                    if row['model'] in MODELS.values():
+                        reason='model_retired'
                     if not reason and quota_probe:
                         if not recovery or not quota_restored(quota.get(row['account_key'],{}),
                                                                recovery[1]+QUOTA_RECHECK_COOLDOWN,time.time()):
@@ -966,7 +984,9 @@ class OfficialPool:
                         if updated:
                             row,reason=updated,None
                     if reason:
-                        db.execute("UPDATE requests SET status='failed',finished=?,note='排队期间账号状态变化；本轮未发送，不重试或换号。' WHERE request_id=?",(time.time(),row['request_id']))
+                        note=('Gemini 3.8 Flash 已从 Antigravity 下线，本轮未发送。' if reason=='model_retired'
+                              else '排队期间账号状态变化；本轮未发送，不重试或换号。')
+                        db.execute("UPDATE requests SET status='failed',finished=?,note=? WHERE request_id=?",(time.time(),note,row['request_id']))
                         if resumed:db.execute("UPDATE official_reauth SET state='stopped' WHERE request_id=?",(row['request_id'],))
                         db.execute('UPDATE official_jobs SET reason=? WHERE request_id=?',(reason,row['request_id']));continue
                     try:

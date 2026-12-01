@@ -132,21 +132,21 @@ class AccountContextBridge(unittest.TestCase):
                 CREATE TABLE official_reauth(request_id TEXT,account_key TEXT,state TEXT);
                 CREATE TABLE official_account_blocks(account_key TEXT PRIMARY KEY,reason TEXT,created REAL);
                 INSERT INTO requests VALUES('r','a','dispatching',NULL,NULL,NULL);
-                INSERT INTO official_jobs VALUES('r','c','gemini-3.8-flash-medium','native-a',NULL,0,1,NULL,0);
-                INSERT INTO conversations VALUES('c','a','{"channel":"official_antigravity_cli","model":"gemini-3.8-flash-medium","official_conversation_id":"native-a"}',1,NULL);
+                INSERT INTO official_jobs VALUES('r','c','gemini-4-hydrogen-medium','native-a',NULL,0,1,NULL,0);
+                INSERT INTO conversations VALUES('c','a','{"channel":"official_antigravity_cli","model":"gemini-4-hydrogen-medium","official_conversation_id":"native-a"}',1,NULL);
                 INSERT INTO official_attempts VALUES('r',1,'running',NULL,NULL,NULL,NULL,NULL);
                 INSERT INTO official_auto_accounts VALUES('r','["a","b"]');
             """)
             pool = OfficialPool.__new__(OfficialPool)
             pool.pool = S(connection=lambda: nullcontext(db), maintenance=lambda: False)
-            pool.runtime = S(inventory=lambda: {'a': True, 'b': True}, text_models=lambda: {})
+            pool.runtime = S(inventory=lambda: {'a': True, 'b': True}, text_models=lambda: {k:{'gemini-4-hydrogen-medium'} for k in ('a','b')})
             pool.account_quotas = lambda _: {
                 'a': {'status':'ok','checked_at':100,'five_hour':{'remaining_percent':0},'weekly':{'remaining_percent':0}},
                 'b': {'status':'ok','checked_at':100,'five_hour':{'remaining_percent':100},'weekly':{'remaining_percent':100}},
             }
             pool.priority_order = lambda items: list(items)
             pool.wake = threading.Event()
-            job = {'request_id':'r','account_key':'a','model':'gemini-3.8-flash-medium',
+            job = {'request_id':'r','account_key':'a','model':'gemini-4-hydrogen-medium',
                    'conversation_id':'c','native_before':'native-a','attachments':'[]',
                    'no_retry':0,'readiness_probe':0}
             self.assertFalse(pool.switch_unsent_quota_failure(job, {
@@ -209,7 +209,7 @@ class ProbePriority(unittest.TestCase):
             db.executescript('''
               CREATE TABLE official_dispatch_settings(id INTEGER PRIMARY KEY,maximum INTEGER NOT NULL);
               CREATE TABLE requests(request_id TEXT PRIMARY KEY, account_key TEXT,created REAL,finished REAL,status TEXT,note TEXT);
-              CREATE TABLE official_jobs(request_id TEXT PRIMARY KEY,reason TEXT,conversation_id TEXT,native_before TEXT,readiness_probe INTEGER,no_retry INTEGER,started REAL,queue_wait_ms REAL,model TEXT DEFAULT 'gemini-3.8-flash-medium');
+              CREATE TABLE official_jobs(request_id TEXT PRIMARY KEY,reason TEXT,conversation_id TEXT,native_before TEXT,readiness_probe INTEGER,no_retry INTEGER,started REAL,queue_wait_ms REAL,model TEXT DEFAULT 'gemini-4-hydrogen-medium');
               CREATE TABLE official_model_fallbacks(request_id TEXT PRIMARY KEY, requested_model TEXT, fallback_model TEXT, permitted_accounts TEXT, reason TEXT);
               CREATE TABLE conversation_turns(request_id TEXT, prompt TEXT, attachments TEXT, conversation_id TEXT);
               CREATE TABLE conversations(id TEXT PRIMARY KEY,hidden INTEGER,native_json TEXT);
@@ -231,7 +231,8 @@ class ProbePriority(unittest.TestCase):
         pool = OfficialPool.__new__(OfficialPool)
         pool.pool = S(connection=connect, maintenance=lambda: False)
         pool.wake = threading.Event()
-        pool.runtime = S(inventory=lambda: {'a': True, 'b': True})
+        pool.runtime = S(inventory=lambda: {'a': True, 'b': True},
+                         text_models=lambda: {k:{'gemini-4-hydrogen-medium'} for k in ('a','b')})
         pool.account_quotas = lambda _: {}
         pool.reason = lambda *args, **kwargs: None
         pool.readiness_block = lambda *args: None
@@ -359,7 +360,8 @@ class LocalTransport(unittest.TestCase):
         binary.chmod(0o700)
         (root / 'workspace').mkdir()
         runtime = OfficialRuntime(root / 'official-runtime.json')
-        runtime.account = lambda _: dict(root=root,binary=binary,email='fixture@example.test')
+        runtime.account = lambda _: dict(root=root,binary=binary,email='fixture@example.test',
+                                         advanced_text_models={'gemini-4-hydrogen-medium'})
         (root / 'gemini-execution.json').write_text(json.dumps(dict(
             text_total_seconds=4,image_total_seconds=4,idle_seconds=1)))
         return runtime, root
@@ -399,7 +401,7 @@ class LocalTransport(unittest.TestCase):
             for line in sys.stdin:
                 req=json.loads(line);i=req['id']
                 if i==1:r={'agentCapabilities':{'promptCapabilities':{'image':True}}}
-                elif i==2:r={'sessionId':'fixture','models':{'currentModelId':'gemini-3.8-flash-medium'}}
+                elif i==2:r={'sessionId':'fixture','models':{'currentModelId':'gemini-4-hydrogen-medium'}}
                 elif i==4:
                     if req['params']['prompt']==['idle']:
                         emit({'method':'session/update','params':{'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'A'}}}})

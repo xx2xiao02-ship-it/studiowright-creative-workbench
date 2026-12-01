@@ -225,7 +225,7 @@ class Effort(unittest.TestCase):
         self.assertEqual(OfficialRuntime._text_models({'neon_text_enabled':True}),{NEON_FAMILY+'-high'})
         configured=OfficialRuntime._text_models({'neon_text_enabled':True,'advanced_text_models':[HYDROGEN_FAMILY+'-xhigh','invalid']})
         self.assertEqual([row['id'] for row in text_model_options(configured)],[
-            'gemini-3.8-flash-low',DEFAULT,'gemini-3.8-flash-high',HYDROGEN_FAMILY+'-xhigh',
+            HYDROGEN_FAMILY+'-xhigh',
         ])
 
     def test_carbon_accepts_three_levels_and_advertises_only_enabled_levels(self):
@@ -260,7 +260,7 @@ class Effort(unittest.TestCase):
             rid=str(uuid.uuid4())
             result,_=official.generate('auto','new Carbon chat',rid,items,model=CARBON_FAMILY)
             self.assertEqual((result['account_key'],result['model']),(carbon,CARBON_FAMILY+'-medium'))
-            self.assertNotIn('fallback',result)
+            self.assertFalse(result['fallback']['used'])
             conversation=result['conversation_id']
             native={'channel':'official_antigravity_cli','model':result['model'],'official_conversation_id':str(uuid.uuid4())}
             with pool.connection() as db:
@@ -287,7 +287,7 @@ class Effort(unittest.TestCase):
     def test_advanced_auto_prefers_the_first_supported_account_until_quota_changes(self,reader_for):
         a,b,standard=('a'*64,'b'*64,'c'*64)
         keys=(a,b,standard)
-        models={a:{NEON_FAMILY+'-high',HYDROGEN_FAMILY+'-low'},b:{NEON_FAMILY+'-high'}}
+        models={a:{NEON_FAMILY+'-high',HYDROGEN_FAMILY+'-low',DEFAULT_TEXT_MODEL},b:{NEON_FAMILY+'-high'}}
         quotas={}
         reader_for.return_value.cached_accounts.side_effect=lambda keys:{k:quotas.get(k,{}) for k in keys}
         with tempfile.TemporaryDirectory() as directory:
@@ -354,41 +354,38 @@ class Effort(unittest.TestCase):
             rid=str(uuid.uuid4())
             result,_=official.generate('auto','default',rid,items)
             self.assertEqual((result['model'],result['account_key']),(DEFAULT_TEXT_MODEL,hydrogen))
-            self.assertFalse(result['fallback']['used'])
+            self.assertNotIn('fallback',result)
             quotas[hydrogen]={'status':'ok','checked_at':time.time(),'weekly':{'remaining_percent':0}}
             self.assertFalse(official.generate('auto','default',rid,items)[1])
             with self.assertRaises(DispatchBusy):
                 official.generate('auto','quota depleted',str(uuid.uuid4()),items,fallback_model=False)
-            fallback,_=official.generate('auto','use reserve model',str(uuid.uuid4()),items)
-            self.assertEqual((fallback['model'],fallback['requested_model']),(DEFAULT,DEFAULT_TEXT_MODEL))
-            self.assertTrue(fallback['fallback']['used'])
-            claimed=official.claim()
-            self.assertEqual((claimed['request_id'],claimed['model'],claimed['account_key']),(rid,DEFAULT,standard))
-            flash,_=official.generate('auto','explicit flash',str(uuid.uuid4()),items,model=DEFAULT)
-            self.assertEqual((flash['model'],flash['requested_model']),(DEFAULT,DEFAULT_TEXT_MODEL))
+            with self.assertRaises(DispatchBusy):
+                official.generate('auto','no retired reserve',str(uuid.uuid4()),items)
+            self.assertIsNone(official.claim())
+            self.assertEqual(pool.get(rid)['status'],'failed')
 
     @unittest.skipUnless(os.name=='posix','Workbench account pool requires Linux')
     @patch('official_pool.reader_for')
-    def test_legacy_flash_replay_and_follow_up_keep_the_pinned_model(self,reader_for):
+    def test_legacy_flash_replay_is_readable_and_follow_up_is_rejected(self,reader_for):
         key='a'*64
         reader_for.return_value.cached_accounts.return_value={}
         with fixture_directory() as directory, closing(RealPool(directory,directory)) as pool:
             official=pool.official
-            official.runtime=S(inventory=lambda:{key:True},text_models=lambda:{})
+            official.runtime=S(inventory=lambda:{key:True},text_models=lambda:{key:{DEFAULT_TEXT_MODEL}})
             items=[{'key':'flow-account-'+key}]
             rid=str(uuid.uuid4())
             result,_=official.generate('auto','legacy prompt',rid,items,model=DEFAULT)
-            official.runtime.text_models=lambda:{key:{DEFAULT_TEXT_MODEL}}
-            replay,created=official.generate('auto','legacy prompt',rid,items)
-            self.assertFalse(created)
-            self.assertEqual(replay['model'],DEFAULT)
             conversation=result['conversation_id']
             saved={'channel':'official_antigravity_cli','model':DEFAULT,'official_conversation_id':str(uuid.uuid4())}
             with pool.connection() as db:
                 db.execute("UPDATE requests SET status='completed' WHERE request_id=?",(rid,))
                 db.execute('UPDATE conversations SET native_json=? WHERE id=?',(json.dumps(saved),conversation))
-            follow_up,_=official.generate('auto','follow up',str(uuid.uuid4()),items,conversation_id=conversation)
-            self.assertEqual((follow_up['model'],follow_up['account_key']),(DEFAULT,key))
+                db.execute('UPDATE official_jobs SET model=? WHERE request_id=?',(DEFAULT,rid))
+            replay,created=official.generate('auto','legacy prompt',rid,items)
+            self.assertFalse(created)
+            self.assertEqual(replay['model'],DEFAULT)
+            with self.assertRaisesRegex(Conflict,'下线'):
+                official.generate('auto','follow up',str(uuid.uuid4()),items,conversation_id=conversation)
 
     @unittest.skipUnless(os.name=='posix','Workbench account pool requires Linux')
     @patch('official_pool.reader_for')
@@ -400,13 +397,14 @@ class Effort(unittest.TestCase):
             official.runtime=S(inventory=lambda:{key:True},text_models=lambda:{key:{DEFAULT_TEXT_MODEL}})
             items=[{'key':'flow-account-'+key}]
             text,_=official.generate('auto','legacy client',str(uuid.uuid4()),items,model=DEFAULT)
-            self.assertEqual((text['model'],text['fallback']['used']),(DEFAULT_TEXT_MODEL,False))
-            exact,_=official.generate('auto','explicit Flash',str(uuid.uuid4()),items,model=DEFAULT,fallback_model=False)
-            self.assertEqual(exact['model'],DEFAULT)
+            self.assertEqual((text['model'],text['requested_model'],text['fallback']['reason']),
+                             (DEFAULT_TEXT_MODEL,DEFAULT,'model_retired'))
+            with self.assertRaisesRegex(Conflict,'下线'):
+                official.generate('auto','explicit Flash',str(uuid.uuid4()),items,model=DEFAULT,fallback_model=False)
             attachment={'index':0,'extension':'png','sha256':'f'*64}
             with patch('official_pool.vision.files_for'):
                 image,_=official.generate('auto','identify image',str(uuid.uuid4()),items,[attachment],image_analysis=True)
-            self.assertEqual((image['model'],image['fallback']['used']),(DEFAULT_TEXT_MODEL,False))
+            self.assertEqual(image['model'],DEFAULT_TEXT_MODEL)
 
     def test_capacity_retry_keeps_level(self):
         p=OfficialPool.__new__(OfficialPool);p.pool=S(state_dir=Path('/unused'))
@@ -417,7 +415,7 @@ class Effort(unittest.TestCase):
         for c in p.runtime.run.call_args_list:self.assertEqual(c.kwargs['model'],'gemini-3.8-flash-high')
 
     @patch('official_pool.reader_for')
-    def test_opt_in_flash_fallback_at_admission_and_before_first_send(self,reader_for):
+    def test_hydrogen_fallback_at_admission_and_before_first_send(self,reader_for):
         first, second, standard = ('a'*64, 'b'*64, 'c'*64)
         neon = NEON_FAMILY + '-xhigh'
         quotas = {}
@@ -426,7 +424,7 @@ class Effort(unittest.TestCase):
         with fixture_directory() as directory, closing(RealPool(directory,directory)) as pool:
             official = pool.official
             official.runtime = S(inventory=lambda:dict.fromkeys((first,second,standard),True),
-                                 text_models=lambda:{first:{neon},second:{neon}})
+                                 text_models=lambda:{first:{neon},second:{neon},standard:{HYDROGEN_FAMILY+'-low',HYDROGEN_FAMILY+'-xhigh'}})
             items = [{'key':'flow-account-'+k} for k in (first,second,standard)]
             def submit(rid, fallback='gemini-3.8-flash-low'):
                 return official.generate('auto','test',rid,items,model=neon,fallback_model=fallback)
@@ -442,17 +440,20 @@ class Effort(unittest.TestCase):
             request, created = submit(immediate_id)
             self.assertTrue(created)
             self.assertEqual((request['account_key'],request['model'],request['requested_model']),
-                             (standard,'gemini-3.8-flash-low',neon))
+                             (standard,HYDROGEN_FAMILY+'-low',neon))
             self.assertEqual(request['fallback']['reason'],'advanced_pool_unavailable')
             self.assertFalse(submit(immediate_id)[1])
             self.assertEqual(official.claim()['request_id'], immediate_id)
+            automatic,_=submit(str(uuid.uuid4()), None)
+            self.assertEqual(automatic['model'],HYDROGEN_FAMILY+'-xhigh')
+            self.assertEqual(official.claim()['request_id'],automatic['request_id'])
             quotas.clear()
             fallback_id = str(uuid.uuid4())
             submit(fallback_id)
             quotas.update({first:blocked,second:blocked})
             self.assertEqual(official.claim()['account_key'],standard)
             result = pool.get(fallback_id)
-            self.assertEqual(result['fallback'],{'model':'gemini-3.8-flash-low','used':True,'reason':'quota_exhausted'})
+            self.assertEqual(result['fallback'],{'model':HYDROGEN_FAMILY+'-low','used':True,'reason':'quota_exhausted'})
             self.assertEqual(len(result['attempts']),1)
             quotas[standard] = blocked
             with self.assertRaises(DispatchBusy):

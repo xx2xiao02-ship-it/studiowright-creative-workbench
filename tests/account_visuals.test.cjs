@@ -39,13 +39,13 @@ test('automatic Gemini chats only offer models with an eligible account', () => 
       {...opus,id:'claude-opus-5-5-high',effort:'high'}
     ]}
   ];
-  const context = vm.createContext({accounts, flashChatChoices:[flash],
+  const context = vm.createContext({accounts, flashModel:flash.family,
     geminiAccountAvailability: (item,partner) => ({auto:partner?item.partner:item.auto,manual:partner?item.partner:item.auto}),
     officialAccount: item => ({data:{advanced_quota_restriction:item.restriction}})});
   load('geminiChatModelChoices', context);
   const options = key => JSON.stringify(vm.runInContext(`geminiChatModelChoices('${key}', accounts).map(option => option.id)`, context));
-  assert.equal(options('auto'), JSON.stringify([flash.id, hydrogen.id,opus.id]));
-  assert.equal(options('ready'), JSON.stringify([flash.id, hydrogen.id]));
+  assert.equal(options('auto'), JSON.stringify([hydrogen.id,opus.id]));
+  assert.equal(options('ready'), JSON.stringify([hydrogen.id]));
   assert.equal(options('limited'), JSON.stringify([opus.id]));
 });
 

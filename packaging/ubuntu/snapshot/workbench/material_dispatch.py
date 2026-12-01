@@ -9,7 +9,6 @@ from pathlib import Path
 from material_backfill import has_labels
 from material_vision import analyze, read_media, PROMPT, SHOT_PROMPT, clean_shot_notes
 from official_pool import busy_official, model_candidates, text_default_for
-from official_runtime import MODEL
 
 
 def initialize(pool):
@@ -86,9 +85,6 @@ def claim(pool, auto):
             eligible=sorted(k for k in available if official.reason(db,k,available) is None and not busy_official(db,k))
             model=text_default_for(models)
             candidates=model_candidates(eligible,model,models,quota,now)
-            if not candidates and model!=MODEL:
-                model=MODEL
-                candidates=model_candidates(eligible,model,models,quota,now)
             if not candidates:return None
             key=official.priority_order(candidates)[0]
             request_id=str(uuid.uuid4())

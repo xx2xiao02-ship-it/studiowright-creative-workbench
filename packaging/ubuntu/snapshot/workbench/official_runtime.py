@@ -3,7 +3,7 @@ import ast,errno,http.client,json,os,re,selectors,signal,subprocess,time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from gemini_execution import call_budget
-from gemini_effort import ADVANCED_MODELS,NEON_FAMILY,resolve
+from gemini_effort import ADVANCED_MODELS,DEFAULT_TEXT_MODEL,NEON_FAMILY,resolve
 from gemini_completion import completed_after_capacity_error, RECOVERED
 
 CHANNEL='official_antigravity_cli'
@@ -200,7 +200,7 @@ class OfficialRuntime:
         return result
 
     def run(self,key,prompt,native,audit,*,probe=False,model=None):
-        selected=resolve(model)
+        selected=resolve(model or DEFAULT_TEXT_MODEL)
         account=self.account(key)
         if not account:return {'submitted':False,'status':'failed','reason':'authorization_not_ready'}
         root=account['root'];home=root/'home'
@@ -209,7 +209,7 @@ class OfficialRuntime:
              'XDG_DATA_HOME':str(home/'.local/share'),'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','TERM':'xterm-256color'}
         env.update(official_network_env())
         if selected in ADVANCED_MODELS:
-            if selected not in account.get('advanced_text_models',()):
+            if selected not in account.get('advanced_text_models',()) and not (probe and selected==DEFAULT_TEXT_MODEL):
                 return {'submitted':False,'status':'failed','reason':'model_account_unavailable'}
             # Match the SSH OAuth path used to enroll this headless CLI account.
             env['SSH_TTY']='workbench'

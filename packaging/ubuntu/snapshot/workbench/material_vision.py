@@ -11,8 +11,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from official_runtime import MODEL, official_network_env
-from gemini_effort import resolve
+from official_runtime import official_network_env
+from gemini_effort import DEFAULT_TEXT_MODEL, resolve
 from gemini_execution import call_budget
 from material_backfill import IMPORTED_MAX_BYTES
 
@@ -104,7 +104,7 @@ def frame_parts(media, mime):
 
 def analyze(runtime, key, parts, receipt, *, keep_partial=False, model=None):
     """Exactly one ACP prompt. Unknown submissions are never retried here."""
-    selected=resolve(model)
+    selected=resolve(model or DEFAULT_TEXT_MODEL)
     account = runtime.account(key)
     if not account:
         return {'status':'failed','submitted':False,'reason':'authorization_not_ready'}

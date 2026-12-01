@@ -57,8 +57,8 @@ def resolve(model=None,effort=None):
 
 
 def text_model_options(advanced=()):
-    families={FLASH_FAMILY:('Gemini 3.8 Flash', 'medium', STANDARD_LEVELS), **ADVANCED_FAMILIES}
-    available=set(MODELS.values()) | set(advanced)
+    families=ADVANCED_FAMILIES
+    available=set(advanced)
     options=[{'id':model,'family':family,'label':label,'effort':effort}
              for family,(label,_,levels) in families.items() for effort in levels
              if (model:=f'{family}-{effort}') in available]
@@ -70,9 +70,13 @@ def text_model_options(advanced=()):
     return options
 
 
-def resolve_flash_fallback(model):
+def resolve_hydrogen_fallback(model):
     if model is None or model is False:
         return model
-    if model not in (FLASH_FAMILY,*MODELS.values()):
-        raise ValueError('fallback_model 必须为受支持的 Flash 型号，或设为 false 关闭保底。')
-    return resolve(model)
+    if model==FLASH_FAMILY or model in MODELS.values():
+        return resolve(HYDROGEN_FAMILY,resolve(model).rsplit('-',1)[1])
+    if model==HYDROGEN_FAMILY:
+        return DEFAULT_TEXT_MODEL
+    if not isinstance(model,str) or model not in ADVANCED_MODELS or model_family(model)!=HYDROGEN_FAMILY:
+        raise ValueError('fallback_model 必须为受支持的 Hydrogen 型号，或设为 false 关闭保底。')
+    return model

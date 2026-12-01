@@ -414,8 +414,8 @@ def call(path, payload=None, request_id=None, *, file=None):
               <div class="api-endpoint"><b class="api-method-post">POST</b><code>/api/conversations</code><span>传 title，返回对话 id。</span></div>
               <div class="api-endpoint"><b class="api-method-post">POST</b><code>/api/real-pool/chat</code><span>传 conversation_id、account: "auto"、prompt，返回 request_id 和 status。</span></div>
               <p>新文字对话默认使用 <code>gemini-4-hydrogen-medium</code>。通过 <code>model</code> 可指定完整型号。提交前查实时模型目录，查询结果里的 <code>model</code> 是实际执行型号。</p>
-              <p>自动选账号的 HY 首轮在发送前找不到可用主模型账号时，才用 3.8 Flash 保底。可传 <code>fallback_model: false</code> 关闭。结果里的 <code>requested_model</code>、<code>model</code> 和 <code>fallback.used</code> 分别显示主模型、实际模型和是否保底。</p>
-              <p>首轮若要指定 3.8 Flash 原型号，请同时传 <code>fallback_model: false</code>。Flash 的可用性受官方退役安排和当前账号额度影响。</p>
+              <p>首轮使用 <code>account: "auto"</code> 时，所选非 Hydrogen 模型在发送前没有可用账号，可用同档 Hydrogen 保底。固定档位模型用 Hydrogen 中档保底。可传完整 Hydrogen 型号指定保底档位，或传 <code>fallback_model: false</code> 锁定主模型。结果里的 <code>requested_model</code>、<code>model</code> 和 <code>fallback.used</code> 分别显示主模型、实际模型和是否保底。</p>
+              <p>Antigravity 已于 2026 年 11 月 30 日移除 Gemini 3.8 Flash。旧客户端首轮传 Flash 型号时默认映射到同档 Hydrogen，显式关闭保底时返回 HTTP 409。历史 Flash 对话可查看，继续工作需新建 Hydrogen 对话。</p>
               <div class="api-code-head"><span>复制文字请求 · 实际发送</span><button type="button" data-copy-code="api-official-python">复制代码</button></div><pre class="api-code" tabindex="0"><code id="api-official-python">chat = call("/api/conversations", {"title": "我的对话"})
 rid = str(uuid4())
 print("请求编号:", rid, flush=True)
@@ -433,7 +433,7 @@ print(queued["request_id"], queued["model"], queued.get("fallback"))
                 <thead><tr><th scope="col">每个型号的字段</th><th scope="col">含义</th></tr></thead>
                 <tbody>
                   <tr><td><code>model</code></td><td>带档位的完整型号，例如 <code>gemini-4-hydrogen-xhigh</code>。</td></tr>
-                  <tr><td><code>registered_accounts</code></td><td>登记了该完整型号的账号数。Flash 按已接入账号池统计。</td></tr>
+                  <tr><td><code>registered_accounts</code></td><td>登记了该完整型号的账号数。</td></tr>
                   <tr><td><code>available_accounts</code></td><td>当前满足该型号自动派发条件的账号数。</td></tr>
                   <tr><td><code>blocked_accounts</code></td><td>按额度、授权、核验或暂停等原因统计暂不可派发账号。</td></tr>
                 </tbody>
@@ -444,7 +444,7 @@ print(queued["request_id"], queued["model"], queued.get("fallback"))
                 <thead><tr><th scope="col">模型系列</th><th scope="col">思考档位</th></tr></thead>
                 <tbody>
                   <tr><td>Gemini 4 Hydrogen、Gemini 4 Neon</td><td>低 <code>low</code>、中 <code>medium</code>、高 <code>high</code>、超高 <code>xhigh</code></td></tr>
-                  <tr><td>Gemini 4 Carbon、Gemini 4 Argon、Gemini 3.8 Flash、Claude Sonnet 5.5、Claude Opus 5.5</td><td>低 <code>low</code>、中 <code>medium</code>、高 <code>high</code></td></tr>
+                  <tr><td>Gemini 4 Carbon、Gemini 4 Argon、Claude Sonnet 5.5、Claude Opus 5.5</td><td>低 <code>low</code>、中 <code>medium</code>、高 <code>high</code></td></tr>
                   <tr><td>GPT-OSS 120B</td><td>中 <code>medium</code></td></tr>
                   <tr><td>Orchestrator</td><td>固定档位。传完整型号，省略 <code>effort</code>。</td></tr>
                 </tbody>
@@ -494,23 +494,12 @@ print(record["status"], record["model"])</code></pre>
               <div class="api-table-wrap"><table class="api-table">
                 <thead><tr><th scope="col">任务特征</th><th scope="col">先选</th><th scope="col">下一步</th></tr></thead>
                 <tbody>
-                  <tr><td>结果好抽查，输入已经齐全</td><td>Gemini 3.8 Flash 低档或 Gemini 4 Hydrogen 低档</td><td>CLI 上把 Gemini 3.8 Flash 作为过渡。长期用 Gemini 4 Hydrogen 低档，账号只开中档时用 Gemini 4 Hydrogen 中档。另接 Google API 做大批量时，可小样验证 3.5 Flash-Lite 的 <code>minimal</code> 档。</td></tr>
+                  <tr><td>结果好抽查，输入已经齐全</td><td>Gemini 4 Hydrogen 低档</td><td>账号只开中档时用 Gemini 4 Hydrogen 中档。另接 Google API 做大批量时，可小样验证 3.5 Flash-Lite 的 <code>minimal</code> 档。</td></tr>
                   <tr><td>要综合多篇资料、图片细节或已有分镜</td><td>Gemini 4 Hydrogen 中档</td><td>输入完整但仍漏关系、因果或约束时，用 Gemini 4 Hydrogen 高档复核。</td></tr>
                   <tr><td>要定方案，错了会重拍、重生成或影响发布</td><td>Gemini 4 Neon 中档或高档</td><td>普通分镜、方案比较用中档。复杂场景调度、重要结论与终审用高档。</td></tr>
                   <tr><td>多套方案都有漏洞，根因存疑，或要复核长材料</td><td>Gemini 4 Carbon 中档或高档</td><td>明确核验项用中档。要追证据、找反例或检查多个边界条件时用高档。</td></tr>
                 </tbody>
               </table></div>
-              <h3>Gemini 3.8 Flash · 哪些活可以交给它</h3>
-              <div class="api-table-wrap"><table class="api-table">
-                <thead><tr><th scope="col">适合的场景</th><th scope="col">思考档位</th><th scope="col">实际怎么用</th></tr></thead>
-                <tbody>
-                  <tr><td>搜新闻和公告、标题去重、短摘要</td><td>低档 <code>low</code></td><td>先用实时搜索取回来源。让 Gemini 3.8 Flash 汇总重点并保留标题、发布时间和原文链接。</td></tr>
-                  <tr><td>固定字段提取、短文翻译、改标题、素材粗标签</td><td>低档 <code>low</code></td><td>有明确的输入和输出格式时用低档。图片或已抽好的视频帧可做主体、场景、风格初筛。</td></tr>
-                  <tr><td>几条报道合成简报、按多条格式要求改稿、对照几张截图</td><td>中档 <code>medium</code></td><td>当低档漏字段或漏掉素材差异时升中档。让它给出对应原文或图号，方便复核。</td></tr>
-                  <tr><td>沿用原 Gemini 3.8 Flash 对话做较复杂整理、对照旧工作流输出</td><td>高档 <code>high</code></td><td>适合保持旧项目的口径，或与 Gemini 4 Hydrogen 做同题对测。要查多来源矛盾、做长材料分析时，按 Gemini 4 Hydrogen、Gemini 4 Neon 或 Gemini 4 Carbon 的档位选用。</td></tr>
-                </tbody>
-              </table></div>
-              <p>目前可在官方 CLI 仍列出 Gemini 3.8 Flash 时直接选用。算力中心 API 新对话提交旧 Gemini 3.8 Flash 型号会先尝试同档 Gemini 4 Hydrogen，Gemini 3.8 Flash 可用时可做发送前保底。按 Google 公告，Antigravity 计划于 2026 年 11 月 30 日移除 Gemini 3.8 Flash。另接官方付费 API 时，Gemini 3.8 Flash 的促销单价到 12 月 31 日是 Gemini 4 Hydrogen 的一半，2027 年起两者标准单价相同。</p>
               <h3>Gemini 4 Hydrogen · 哪些活值得用它</h3>
               <div class="api-table-wrap"><table class="api-table">
                 <thead><tr><th scope="col">适合的场景</th><th scope="col">思考档位</th><th scope="col">实际怎么用</th></tr></thead>
@@ -541,7 +530,7 @@ print(record["status"], record["model"])</code></pre>
               <div class="api-table-wrap"><table class="api-table">
                 <thead><tr><th scope="col">流程</th><th scope="col">模型怎么接力</th><th scope="col">交付时检查</th></tr></thead>
                 <tbody>
-                  <tr><td>每日新闻与公告</td><td>先用搜索工具取官方原文、报道和发布日期，再用 Gemini 3.8 Flash 低档或 Gemini 4 Hydrogen 低档整理。有矛盾的条目单独交给 Gemini 4 Hydrogen 中档。</td><td>每项有原文链接和时间。发布时间与事件日期分开，无法确认的结论标明原因。</td></tr>
+                  <tr><td>每日新闻与公告</td><td>先用搜索工具取官方原文、报道和发布日期，再用 Gemini 4 Hydrogen 低档整理。有矛盾的条目单独交给 Gemini 4 Hydrogen 中档。</td><td>每项有原文链接和时间。发布时间与事件日期分开，无法确认的结论标明原因。</td></tr>
                   <tr><td>TrendPilot 专家作品</td><td>Gemini 4 Hydrogen 低档批量提取标题、观点和引用，Gemini 4 Hydrogen 中档逐篇总结。跨作品归纳遇到证据冲突时，用 Gemini 4 Neon 中档复核。</td><td>关键观点能定位到原文，区分作者观点、可复用做法和适用条件。</td></tr>
                   <tr><td>素材入库与镜头检索</td><td>Gemini 4 Hydrogen 低档批量打标签。小字、快动作或需要精确定位时，先裁图、加密取帧或截短片段，再用 Gemini 4 Hydrogen 中档。</td><td>有素材编号、片段时间范围、识别依据和待确认项。涉及对白时补转写或带音轨的输入。</td></tr>
                   <tr><td>短剧、漫剧与口播编导</td><td>把目标、时长、参考和人物约束交给 Gemini 4 Neon 中档出分镜。复杂场景用 Gemini 4 Neon 高档定走位与衔接。定稿后用 Gemini 4 Hydrogen 中档批量写提示词，再走 Flow 和 Lyria。</td><td>逐镜核对叙事作用、起止动作、方向和时长。Gemini 4 Neon 高档做生成前终审，疑点才交 Gemini 4 Carbon 高档复核。</td></tr>
@@ -552,7 +541,7 @@ print(record["status"], record["model"])</code></pre>
               <div class="api-table-wrap"><table class="api-table">
                 <thead><tr><th scope="col">场景</th><th scope="col">建议模型与思考档</th><th scope="col">升档条件和使用要点</th></tr></thead>
                 <tbody>
-                  <tr><td>搜新闻、找公告</td><td>Gemini 3.8 Flash 低档（过渡）／Gemini 4 Hydrogen 低档</td><td>先取实时来源，输出链接和日期。报道冲突、需要核对政策原文时用 Gemini 4 Hydrogen 中档，重大结论用 Gemini 4 Neon 中档复核。</td></tr>
+                  <tr><td>搜新闻、找公告</td><td>Gemini 4 Hydrogen 低档</td><td>先取实时来源，输出链接和日期。报道冲突、需要核对政策原文时用 Gemini 4 Hydrogen 中档，重大结论用 Gemini 4 Neon 中档复核。</td></tr>
                   <tr><td>去重、分类、表格字段与 JSON 提取</td><td>Gemini 4 Hydrogen 低档</td><td>只返回要求的字段。另接付费 API 做大批量时可验证 3.5 Flash-Lite 最低档，复杂或嵌套字段用 Gemini 4 Hydrogen 中档。</td></tr>
                   <tr><td>短摘要、翻译、标题与文案改写</td><td>Gemini 4 Hydrogen 低档</td><td>长材料、多种语气或需要保留细微含义时用 Gemini 4 Hydrogen 中档。</td></tr>
                   <tr><td>TrendPilot 专家作品逐篇总结</td><td>Gemini 4 Hydrogen 中档</td><td>输出原文依据、做法和适用条件。跨作品归纳且证据冲突时，用 Gemini 4 Neon 中档复核。</td></tr>
@@ -594,7 +583,7 @@ print(record["status"], record["model"])</code></pre>
               <p>对照测试时首轮传 <code>fallback_model: false</code>，用结果里的 <code>model</code> 确认实际型号。切换模型系列要用新对话，并把原始材料、已定约束和待查问题一起交接。</p>
               <h3>算力中心选型与计费</h3>
               <p>文字接口可显式选择 <code>GET /api/gemini/models</code> 列出的完整型号。首轮省略模型和档位使用 Gemini 4 Hydrogen 中档。切换模型系列需新建对话，同档换号沿用原对话。</p>
-              <p>识图与视频抽帧使用同一个识别接口，支持 <code>effort</code> 和 <code>fallback_model</code>。需要准确跟随指定档位时，可关闭 Gemini 3.8 Flash 保底。Gemini 4 Neon 和 Gemini 4 Carbon 的文字请求可传整理好的识别结果、镜头笔记或转写。现有识图接口不接收 <code>model</code>。新闻搜索先由外部工具获取原文，再交给算力中心整理。</p>
+              <p>识图与视频抽帧使用同一个识别接口，支持 <code>effort</code> 和 <code>fallback_model</code>。识图默认使用 Hydrogen 中档。自动选账号时可显式指定另一个 Hydrogen 档位作为保底。Gemini 4 Neon 和 Gemini 4 Carbon 的文字请求可传整理好的识别结果、镜头笔记或转写。现有识图接口不接收 <code>model</code>。新闻搜索先由外部工具获取原文，再交给算力中心整理。</p>
               <p>算力中心 CLI 使用账号的 Gemini Models 共享额度。下表是 Google Gemini 付费 API 标准价，单位为美元／百万 token，输出含思考用量。搜索调用、缓存和批处理另计。</p>
               <div class="api-table-wrap"><table class="api-table">
                 <thead><tr><th scope="col">模型</th><th scope="col">输入</th><th scope="col">输出</th><th scope="col">应用与价格期限</th></tr></thead>
@@ -646,7 +635,7 @@ print(result["request_id"], result["model"])
               <div class="api-heading"><h2 id="api-gemini-vision" tabindex="-1">Gemini · 上传图片并识别</h2></div>
               <div class="api-endpoint"><b class="api-method-post">POST</b><code>/api/real-pool/uploads/{请求编号}/{序号}/{扩展名}</code><span>传图片原始字节。序号从 0 开始；返回 index、extension、sha256。</span></div>
               <div class="api-endpoint"><b class="api-method-post">POST</b><code>/api/real-pool/image-analysis</code><span>传 account: "auto"、prompt、attachments（上传回执数组），请求头沿用上传路径中的编号。返回 request_id、status 和 conversation_id。</span></div>
-              <p>识图默认使用 HY 中档，自动选账号时沿用发送前的 Flash 保底规则。通过 <code>fallback_model: false</code> 限制为只用 HY。</p>
+              <p>识图使用 Hydrogen，默认中档。可传 <code>effort</code> 选档，或通过 <code>fallback_model</code> 为自动选账号的请求指定另一 Hydrogen 档位。</p>
               <p>识图或视频抽帧如果在建立 Gemini 会话时超时，且确认图片尚未发送，会用原账号和原请求编号再试一次。<code>retry_policy: "never"</code> 会关闭这次重试。</p>
               <p>可传 1～4 张 JPG、PNG、WebP，单张最多 8 MiB、合计 16 MiB、单张不超过 2400 万像素。只校验时用 <code>POST /api/real-pool/image-analysis-validate</code>，参数相同，返回 <code>valid</code>、<code>submitted: false</code> 和 <code>image_count</code>。</p>
               <div class="api-code-head"><span>复制识图请求 · 默认只校验</span><button type="button" data-copy-code="api-code-gemini-vision">复制代码</button></div><pre class="api-code" tabindex="0"><code id="api-code-gemini-vision">files = [Path("产品.png"), Path("场景.jpg")]

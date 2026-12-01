@@ -72,7 +72,7 @@ class AccountOrderTest(unittest.TestCase):
             self.assertEqual(pool.priority_order(KEYS[:3]), list(reversed(KEYS[:3])))
 
     @unittest.skipUnless(os.name == 'posix', 'Workbench account pool requires Linux')
-    def test_flash_chat_and_material_jobs_share_the_saved_order(self):
+    def test_hydrogen_chat_and_material_jobs_share_the_saved_order(self):
         with tempfile.TemporaryDirectory() as directory:
             pool = RealPool(directory, directory)
             try:
@@ -82,7 +82,7 @@ class AccountOrderTest(unittest.TestCase):
                 official.account_quotas = lambda _: quotas
                 official.runtime = SimpleNamespace(
                     settings=lambda: {'accounts': accounts}, inventory=lambda: accounts,
-                    text_models=lambda: {},
+                    text_models=lambda: {k:{'gemini-4-hydrogen-medium'} for k in accounts},
                 )
                 official.save_account_order([KEYS[2], KEYS[0], KEYS[3], KEYS[1]])
                 items = [{'key': 'flow-account-' + key} for key in KEYS]
@@ -95,7 +95,7 @@ class AccountOrderTest(unittest.TestCase):
                 official.finish(job, {'status': 'completed', 'response': 'fixture reply', 'native': str(uuid.uuid4())})
                 quotas[KEYS[2]] = {'status':'ok','checked_at':time.time(),'five_hour':{'remaining_percent':0}}
                 with self.assertRaises(DispatchBusy):
-                    official.generate('auto','follow up',str(uuid.uuid4()),items,conversation_id=first['conversation_id'])
+                    official.generate('auto','follow up',str(uuid.uuid4()),items,conversation_id=first['conversation_id'],retry_policy='never')
                 rerouted = official.claim()
                 self.assertEqual(rerouted['request_id'], another['request_id'])
                 self.assertEqual(rerouted['account_key'], KEYS[0])

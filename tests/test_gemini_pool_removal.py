@@ -29,6 +29,8 @@ class GeminiPoolRemovalTest(unittest.TestCase):
             (other_root / 'workspace').mkdir()
             config = runtime.settings()
             config['accounts'][other] = {'root': str(other_root), 'email': other_email}
+            for item in config['accounts'].values():
+                item['advanced_text_models'] = ['gemini-4-hydrogen-medium']
             runtime.config.write_text(json.dumps(config))
             original_config = runtime.config.read_bytes()
             items = [{'email': email, 'key': 'flow-account-' + key, 'flow_login': 'verified'}
