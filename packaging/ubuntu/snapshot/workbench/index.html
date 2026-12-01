@@ -415,7 +415,7 @@ def call(path, payload=None, request_id=None, *, file=None):
               <div class="api-endpoint"><b class="api-method-post">POST</b><code>/api/real-pool/chat</code><span>传 conversation_id、account: "auto"、prompt，返回 request_id 和 status。</span></div>
               <p>新文字对话默认使用 <code>gemini-4-hydrogen-medium</code>。通过 <code>model</code> 可指定完整型号。提交前查实时模型目录，查询结果里的 <code>model</code> 是实际执行型号。</p>
               <p>首轮使用 <code>account: "auto"</code> 时，所选非 Hydrogen 模型在发送前没有可用账号，可用同档 Hydrogen 保底。固定档位模型用 Hydrogen 中档保底。可传完整 Hydrogen 型号指定保底档位，或传 <code>fallback_model: false</code> 锁定主模型。结果里的 <code>requested_model</code>、<code>model</code> 和 <code>fallback.used</code> 分别显示主模型、实际模型和是否保底。</p>
-              <p>Antigravity 已于 2026 年 11 月 30 日移除 Gemini 3.8 Flash。旧客户端首轮传 Flash 型号时默认映射到同档 Hydrogen，显式关闭保底时返回 HTTP 409。历史 Flash 对话可查看，继续工作需新建 Hydrogen 对话。</p>
+              <p>Antigravity 已于 2026 年 11 月 30 日移除 Gemini 3.8 Flash。旧客户端首轮传 Flash 型号时默认映射到同档 Hydrogen，回执的 <code>fallback.reason</code> 为 <code>model_retired</code>。显式关闭保底时返回 HTTP 400。历史 Flash 对话可查看，继续工作需新建 Hydrogen 对话。</p>
               <div class="api-code-head"><span>复制文字请求 · 实际发送</span><button type="button" data-copy-code="api-official-python">复制代码</button></div><pre class="api-code" tabindex="0"><code id="api-official-python">chat = call("/api/conversations", {"title": "我的对话"})
 rid = str(uuid4())
 print("请求编号:", rid, flush=True)

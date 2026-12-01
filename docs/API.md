@@ -121,7 +121,7 @@ Gemini CLI 账号池默认总并发 50，可在操作台 Gemini 卡下设置 1�
 | `gemini-4-neon` | `low`、`medium`、`high`、`xhigh` | 可显式选择的文字模型 |
 | `gemini-4-carbon` | `low`、`medium`、`high` | 可显式选择的文字模型，省略档位时用 `medium` |
 
-使用 `account: "auto"` 时，按账号池顺序选择开通对应型号、授权就绪且额度可用的账号。旧客户端用 Flash 型号发起新对话时，默认映射到同档 Hydrogen。若传 `fallback_model: false`，返回 HTTP 409。已绑定 Flash 的历史对话可查看，继续工作需新建 Hydrogen 对话。
+使用 `account: "auto"` 时，按账号池顺序选择开通对应型号、授权就绪且额度可用的账号。旧客户端用 Flash 型号发起新对话时，默认映射到同档 Hydrogen，回执的 `fallback.reason` 为 `model_retired`。若传 `fallback_model: false`，返回 HTTP 400。已绑定 Flash 的历史对话可查看，继续工作需新建 Hydrogen 对话。
 
 - 首轮传 `account: "auto"` 时，所选非 Hydrogen 模型在发送前没有可用账号，可用同档 Hydrogen 保底。固定档位的模型默认用 Hydrogen 中档保底。可用 `fallback_model` 指定完整 Hydrogen 型号，或传 `false` 锁定主模型。旧客户端传 Flash 保底型号时兼容映射到同档 Hydrogen。
 - 入队前两个池都不可用时返回 HTTP 409。排队期间账号情况变化时，仍可以在第一次发送前更换账号或启用已设定的保底。文字调用明确额度拒绝且没有回复时，会在原请求编号下切换账号并携带受限上下文继续。收到部分回复或结果待确认时，保留原模型、原账号和请求编号。
