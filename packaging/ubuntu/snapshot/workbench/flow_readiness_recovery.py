@@ -445,13 +445,20 @@ async def reload_fixed_project(ws, account, expected, project, actions, issue, *
     return state
 
 
-async def reopen_redirected_project(ws, account, expected, project, actions):
-    await asyncio.to_thread(guard_live, account)
+async def reopen_redirected_project(ws, account, expected, project, actions, *, home_url=None):
+    live = await asyncio.to_thread(guard_live, account)
     frame = (await command(ws, 'Page.getFrameTree'))['frameTree']['frame']
-    if not flow_project_redirect(frame['url'], project):
+    if home_url:
+        if (home_url not in FLOW_HOME_URLS or frame['url'] != home_url
+                or project.rsplit('/', 1)[-1] not in live[0]):
+            return {}
+    elif not flow_project_redirect(frame['url'], project):
         return {}
     state = await evaluate(ws, expected)
     if not state.get('origin') or state.get('busy') or state.get('draft'):
+        return state
+    if home_url and (not state.get('emptyHome') or state.get('login')
+                     or state.get('otherAccount') or state.get('overlay')):
         return state
     current = (await command(ws, 'Page.getFrameTree'))['frameTree']['frame']
     if current.get('loaderId') != frame.get('loaderId') or current['url'] != frame['url']:
@@ -497,10 +504,11 @@ async def repair(account, initial, actions, safe_only=False, reset_draft=False, 
     except ValueError:
         project = None
     old = TaskWindowRegistry().get(current['account_key'])
-    redirected = bool(old and old.get('binding_state') == 'verified'
-                      and old.get('project_url', '').rsplit('/', 1)[-1] in projects
-                      and flow_project_redirect(page['url'], old['project_url']))
-    if redirected:
+    owned_binding = (old and old.get('binding_state') == 'verified'
+                     and old.get('project_url', '').rsplit('/', 1)[-1] in projects)
+    home_url = page['url'] if page['url'] in FLOW_HOME_URLS else None
+    redirected = bool(owned_binding and flow_project_redirect(page['url'], old['project_url']))
+    if redirected or (home_url and owned_binding):
         project = old['project_url']
     same = project and project.rsplit('/',1)[1] in projects
     if not same and len(standard) != 1:
@@ -511,15 +519,16 @@ async def repair(account, initial, actions, safe_only=False, reset_draft=False, 
     try:
         async with websockets.connect(endpoint,open_timeout=2,close_timeout=1,max_size=65536) as ws:
             current['chrome_window'] = (await command(ws,'Browser.getWindowForTarget',{'targetId':current['page_target']}))['windowId']
-            if redirected:
-                if any(old.get(key) != value for key, value in current.items()):
+            if redirected or home_url:
+                if redirected and any(old.get(key) != value for key, value in current.items()):
                     return 'binding', None
-                before = await reopen_redirected_project(ws, account, expected, desired, actions)
+                before = await reopen_redirected_project(ws, account, expected, desired, actions, home_url=home_url)
                 navigated_once = 'return_to_project' in actions
             else:
                 before = await evaluate(ws,expected)
             verdict = page_verdict(before)
-            if verdict in ('login', 'verification_required', 'flow_landing') or (redirected and verdict != 'ok'):
+            if verdict in ('login', 'verification_required', 'flow_landing') or (
+                    (redirected or home_url) and (not navigated_once or verdict != 'ok')):
                 return verdict,None
             auto_draft = auto_reset_draft and initial == 'draft'
             if verdict == 'load_failed' or (verdict == 'draft' and (reset_draft or auto_draft)) or (

@@ -152,6 +152,30 @@ class FlowOverlayReload(unittest.IsolatedAsyncioTestCase):
         command.assert_awaited_once()
         self.assertEqual(actions, [])
 
+    async def test_idle_home_opens_the_owned_project_without_waiting_for_account_metadata(self):
+        home = 'https://flow.google.com/'
+        original = dict(id='frame', loaderId='old', url=home)
+        before = {'frameTree': {'frame': original}}
+        after = {'frameTree': {'frame': dict(original, loaderId='new', url=PROJECT)}}
+        ready = dict(STATE, overlay=False, editor=True)
+        for flag in (None, 'busy', 'draft', 'login', 'otherAccount', 'overlay', 'foreign_project'):
+            with self.subTest(flag=flag):
+                projects = set() if flag == 'foreign_project' else {PROJECT.rsplit('/', 1)[1]}
+                state = dict(origin=True, emptyHome=True, account=False)
+                if flag:
+                    state[flag] = True
+                actions = []
+                with patch.object(recovery, 'guard_live', return_value=(projects, projects)), \
+                        patch.object(recovery, 'command', AsyncMock(side_effect=[before, before, {}, after])) as command, \
+                        patch.object(recovery, 'evaluate', AsyncMock(side_effect=[state, ready])), \
+                        patch.object(recovery.asyncio, 'sleep', AsyncMock()):
+                    result = await recovery.reopen_redirected_project(None, {}, '', PROJECT, actions, home_url=home)
+                navigations = [call for call in command.await_args_list if call.args[1] == 'Page.navigate']
+                self.assertEqual(len(navigations), 0 if flag else 1)
+                if not flag:
+                    self.assertEqual(result, ready)
+                    self.assertEqual(actions, ['return_to_project'])
+
     async def test_refreshes_same_project_and_checks_new_document(self):
         loaded = dict(STATE, overlay=False, editor=True)
         old = {'frameTree': {'frame': {'url': PROJECT, 'loaderId': 'old'}}}

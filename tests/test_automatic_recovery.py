@@ -43,6 +43,7 @@ class AutomaticRecoverySafety(unittest.IsolatedAsyncioTestCase):
 
             with patch.dict(sys.modules, {'shared_session_controller': controller}), \
                  patch('flow_window_policy.Lifecycle'), \
+                 patch('task_coordinator.Coordinator'), \
                  patch.object(recovery, 'inspect_page', AsyncMock(return_value='binding')), \
                  patch.object(recovery, 'repair', side_effect=repair_account), \
                  patch.object(recovery.subprocess, 'check_output', return_value='active'):
