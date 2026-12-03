@@ -43,9 +43,9 @@ class PublicGeminiFailover(unittest.TestCase):
         self.sources = Mock()
         self.sources.snapshot.return_value = {'real_accounts': {'available': True,
             'items': [{'key': 'flow-account-' + key} for key in (A, B)]}}
-        upstream = self.serve(make_handler(self.sources, real_pool=self.pool))
+        self.workbench = self.serve(make_handler(self.sources, real_pool=self.pool))
         self.gateway = self.serve(handler_for(SimpleNamespace(allows=lambda key: key=='fixture-key'),
-                                             upstream_port=upstream.server_port))
+                                             upstream_port=self.workbench.server_port))
 
     def serve(self, handler):
         server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
@@ -163,6 +163,12 @@ class PublicGeminiFailover(unittest.TestCase):
             self.turn()
             self.turn()
         self.assert_switch(rid,'official_antigravity_image_analysis','red')
+        detail_url = f'http://127.0.0.1:{self.workbench.server_port}/api/real-pool/activity/{rid}'
+        with build_opener(ProxyHandler({})).open(detail_url, timeout=10) as response:
+            detail = json.load(response)
+        self.assertEqual((detail['prompt'], detail['response']), ('what color', 'red'))
+        self.assertEqual([(a['account_key'], a['reason']) for a in detail['attempts']],
+                         [(A, 'quota_or_rate_limit'), (B, None)])
         self.assertEqual([c[0] for c in calls],[A,B])
         self.assertEqual(calls[0][1],calls[1][1])
         self.assertEqual([c[2].name for c in calls],[rid+'.json',rid+'.attempt-2.json'])

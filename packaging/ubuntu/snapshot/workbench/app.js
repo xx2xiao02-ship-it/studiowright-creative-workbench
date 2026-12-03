@@ -155,7 +155,7 @@ function safeRecordedNote(value) {
 }
 function renderGeminiReply(record) {
   const retry=record.attempts?.find(a => a.ordinal > 1 && a.status === 'running');
-  if (record.status === 'dispatching' && retry) return `<p class="subtle">正在用原账号进行第 ${retry.ordinal-1} 次重试。</p>`;
+  if (record.status === 'dispatching' && retry) return `<p class="subtle">正在进行第 ${retry.ordinal} 次尝试。</p>`;
   if (['queued','dispatching','running'].includes(record.status)) return `<p class="subtle">${record.status==='queued' ? '排队中，等待并发空位。' : '官方调用处理中。'} 不会重复提交。</p>`;
   const text=record.response ? `<p>${esc(record.response).replace(/\n/g,'<br>')}</p>` : '';
   const images=(record.images || []).filter(url=>/^\/api\/gemini-images\/[0-9a-f-]{36}\/[0-3]$/.test(url)).map(url=>`<a href="${esc(url)}" target="_blank" rel="noopener"><img src="${esc(url)}" alt="历史生成图片" style="max-width:100%">查看或下载图片</a>`).join('');
@@ -164,6 +164,8 @@ function renderGeminiReply(record) {
 }
 function renderGeminiAttempts(attempts) {
   if (!Array.isArray(attempts) || !attempts.length) return '';
+  const accounts = new Map((state.snapshot?.real_accounts?.items || []).map(
+    item => [item.key.replace(/^flow-account-/, ''), item.email || item.label]));
   const statuses = {running:'处理中', completed:'成功', failed:'失败', unknown:'结果待核对'};
   const reasons = {
     temporary_cli_launch_failure:'调用程序启动遇到临时故障',
@@ -172,7 +174,7 @@ function renderGeminiAttempts(attempts) {
     authorization_required_unsent:'原账号需要重新授权',
     execution_interrupted:'调用程序执行中断',
     verification_required:'需要 Google 额外核验',
-    quota_or_rate_limit:'额度或频率受限',
+    quota_or_rate_limit:'上游返回额度或频率限制',
     provider_error:'Gemini 返回错误',
     timeout_unconfirmed:'等待回复超时',
     output_limit_unconfirmed:'回复超过读取上限',
@@ -188,10 +190,14 @@ function renderGeminiAttempts(attempts) {
     readiness_authorization_required:'云端验活未发送，账号需要授权',
     readiness_unexpected_reply:'云端验活回复与预期不符',
   };
-  return attempts.map(attempt => {
-    const label = attempt.ordinal > 1 ? `第 ${attempt.ordinal-1} 次重试（原账号）` : '首次尝试';
+  return attempts.map((attempt, index) => {
+    const previousAccount = attempts[index - 1]?.account_key;
+    const switched = previousAccount && attempt.account_key && attempt.account_key !== previousAccount;
+    const label = attempt.ordinal > 1 ? `第 ${attempt.ordinal} 次尝试` : '首次尝试';
+    const account = accounts.get(attempt.account_key) || (attempt.account_key ? '账号名称未找到' : '账号未记录');
     const reason = attempt.reason ? reasons[attempt.reason] || '调用未完成' : attempt.status === 'failed' || attempt.status === 'unknown' ? '未收到可核对的结果' : '';
-    const detail = [label, statuses[attempt.status] || '状态待核对', reason, attempt.submitted === 0 ? '未发送' : '', typeof attempt.total_ms === 'number' ? (attempt.total_ms / 1000).toFixed(2) + ' 秒' : ''].filter(Boolean).join(' · ');
+    const detail = [label, account, switched ? '已换号' : '', statuses[attempt.status] || '状态待核对', reason,
+      attempt.submitted === 0 ? '未发送' : '', typeof attempt.total_ms === 'number' ? (attempt.total_ms / 1000).toFixed(2) + ' 秒' : ''].filter(Boolean).join(' · ');
     const previous=attempt!==attempts.at(-1) && attempt.response
       ? `<details><summary>查看这次回复</summary><p>${esc(attempt.response).replace(/\n/g,'<br>')}</p></details>` : '';
     return `<small class="response-timing">${esc(detail)}</small>`+previous;
@@ -679,6 +685,9 @@ $('geminiRecordTable')?.addEventListener('toggle',async event=>{
       content.style.overflowWrap='anywhere';
       content.textContent=value;
       body.append(heading,content);
+    }
+    if (row.attempts?.length) {
+      body.insertAdjacentHTML('beforeend', '<strong>调用记录</strong>' + renderGeminiAttempts(row.attempts));
     }
   } catch (_) {
     body.textContent='详情暂时无法读取，合上后可再展开重试。';
@@ -2190,7 +2199,8 @@ function geminiCardStatus(canCall, callBlocked, quota, now, recovery, blockReaso
   if (callBlocked && recovery && quota?.status !== 'authorization_required') {
     const cooldown = geminiQuotaCooldown(quota,now);
     if (cooldown) return {...cooldown, attention:false, cooling:true, automaticQuotaRecovery:true};
-    const label = recovery === 'checking' ? '正在核对额度' : '额度或频率受限 · 等待读取确认';
+    const label = quota?.status === 'ok' ? '调用受限 · 下方为共享额度'
+      : recovery === 'checking' ? '正在核对额度' : '额度或频率受限 · 等待读取确认';
     return {label, attention:true, automaticQuotaRecovery:true};
   }
   if (callBlocked) return {label:'暂不可用', attention:true};
@@ -2244,7 +2254,7 @@ function accountOfficialQuotaMarkup(key) {
   else if (!message && !available) message = '额度暂未获取';
   else if (!message && !fresh) message = '上次读取 '+dateTime(row.checked_at)+'，仅供参考'+(partial ? ' · 部分额度待读取' : '');
   else if (!message && partial) message = '部分额度待读取';
-  const html = `<div class="account-quota-windows">${windowMarkup('five_hour','5 小时','5 小时额度')}${windowMarkup('weekly','每周','每周额度')}</div>`;
+  const html = `<div class="account-quota-windows">${windowMarkup('five_hour','5 小时','5 小时共享额度')}${windowMarkup('weekly','每周','每周共享额度')}</div>`;
   return {html, message};
 }
 

@@ -25,6 +25,23 @@ test('Gemini history names stored models and thinking tiers without guessing mis
   assert.equal(label(null), '—');
 });
 
+test('Gemini attempt history shows the actual switch and preserves missing account evidence', () => {
+  const context = vm.createContext({state:{snapshot:{real_accounts:{items:[
+    {key:'flow-account-a',email:'a@example.com'}, {key:'flow-account-b',email:'b@example.com'}
+  ]}}}});
+  for (const name of ['esc', 'renderGeminiAttempts']) load(name, context);
+  const html = context.renderGeminiAttempts([
+    {ordinal:1,account_key:'a',status:'failed',reason:'quota_or_rate_limit',submitted:1},
+    {ordinal:2,account_key:'b',status:'failed',reason:'verification_required',submitted:0},
+    {ordinal:3,account_key:'b',status:'completed'},
+    {ordinal:4,status:'failed'}
+  ]);
+  assert.match(html, /首次尝试 · a@example\.com · 失败 · 上游返回额度或频率限制/);
+  assert.match(html, /第 2 次尝试 · b@example\.com · 已换号 · 失败 · 需要 Google 额外核验 · 未发送/);
+  assert.match(html, /第 3 次尝试 · b@example\.com · 成功/);
+  assert.match(html, /第 4 次尝试 · 账号未记录/);
+});
+
 test('automatic Gemini chats only offer models with an eligible account', () => {
   const flash = {id:'gemini-3.8-flash-medium', family:'gemini-3.8-flash', effort:'medium'};
   const hydrogen = {id:'gemini-4-hydrogen-medium', family:'gemini-4-hydrogen', effort:'medium'};
@@ -358,6 +375,9 @@ test('Gemini quota blocks show automatic recovery while Google verification stay
   assert.equal(render(empty, 'waiting').automaticQuotaRecovery, true);
   assert.equal(render(null, 'waiting').label, '额度或频率受限 · 等待读取确认');
   assert.equal(render(null, 'checking').label, '正在核对额度');
+  const full = {status:'ok', checked_at:now-10, five_hour:{remaining_percent:100}, weekly:{remaining_percent:100}};
+  assert.equal(render(full, 'waiting').label, '调用受限 · 下方为共享额度');
+  assert.equal(render(full, null, false).label, '可调用');
   assert.equal(render({status:'verification_required'}, 'waiting').label, 'Google 验证限制 · 非额度耗尽');
   assert.equal(render({status:'authorization_required'}, 'waiting').automaticQuotaRecovery, undefined);
   assert.equal(render({status:'eligibility_failed'}, 'waiting').label, 'Google 资格检查失败 · 未确认封禁');
@@ -448,12 +468,12 @@ test('Gemini accounts show both reset dates even when quota remains', () => {
   });
   for (const name of ['esc', 'savedQuotaValue', 'accountOfficialQuotaMarkup']) load(name, context);
   const markup = () => vm.runInContext("accountOfficialQuotaMarkup('sample').html", context);
-  assert.match(markup(), /title="5 小时额度 · 恢复 日期1800000300"/);
-  assert.match(markup(), /title="每周额度 · 恢复时间待官方更新"/);
+  assert.match(markup(), /title="5 小时共享额度 · 恢复 日期1800000300"/);
+  assert.match(markup(), /title="每周共享额度 · 恢复时间待官方更新"/);
   assert.match(markup(), /class="account-quota-reset">重置 日期1800000300<\/small>/);
   assert.match(markup(), /class="account-quota-reset">已到重置时间 日期1799999940<\/small>/);
   context.officialQuotaData.accounts.sample.checked_at = now - 601;
-  assert.match(markup(), /title="5 小时额度 · 恢复 日期1800000300（上次读取）"/);
+  assert.match(markup(), /title="5 小时共享额度 · 恢复 日期1800000300（上次读取）"/);
 });
 
 test('a missing Gemini quota is neutral, and a confirmed zero stays visible', () => {

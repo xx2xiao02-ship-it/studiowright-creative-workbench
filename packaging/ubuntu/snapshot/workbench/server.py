@@ -1928,14 +1928,17 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
                 status, result = coordinator.request("GET", self.path.replace("/api/scheduler/", "/api/", 1))
                 return self.json_response(status, result)
             elif real_pool and re.fullmatch(r"/api/real-pool/activity/[0-9a-f-]{36}", self.path):
-                with real_pool.connection() as db:
-                    row = db.execute("""SELECT r.request_id,r.status,r.response,r.note,t.prompt,j.model
-                                        FROM requests r LEFT JOIN conversation_turns t USING(request_id)
-                                        LEFT JOIN official_jobs j USING(request_id) WHERE r.request_id=?""",
-                                     (self.path.rsplit('/',1)[-1],)).fetchone()
-                if row is None:
+                request_id = self.path.rsplit('/', 1)[-1]
+                record = real_pool.get(request_id)
+                if record is None:
                     return self.json_response(404, {"error":"没有找到该请求。"})
-                return self.json_response(200,dict(row))
+                with real_pool.connection() as db:
+                    turn = db.execute("SELECT prompt FROM conversation_turns WHERE request_id=?", (request_id,)).fetchone()
+                return self.json_response(200, {
+                    **{field: record.get(field) for field in ('request_id', 'status', 'response', 'note', 'model')},
+                    'prompt': turn['prompt'] if turn else None,
+                    'attempts': record.get('attempts', []),
+                })
             elif real_pool and self.path in ('/api/real-pool/activity','/api/real-pool/activity?include_checks=0'):
                 result = real_pool.request_history(include_checks=not self.path.endswith('?include_checks=0'))
             elif real_pool and re.fullmatch(r"/api/real-pool/requests/[0-9a-f-]{36}", self.path):

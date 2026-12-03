@@ -714,9 +714,10 @@ class RealPool:
             image_status = {r['request_id']:dict(r) for r in db.execute('''SELECT s.request_id,s.expected,s.saved FROM gemini_image_status s
                             JOIN conversation_turns t USING(request_id) WHERE t.conversation_id=?''', (ident,))}
             attempts = {}
-            for entry in db.execute('''SELECT a.request_id,a.ordinal,a.status,a.reason,a.submitted,a.started,a.finished,a.total_ms,
+            for entry in db.execute('''SELECT a.request_id,a.ordinal,p.account_key,a.status,a.reason,a.submitted,a.started,a.finished,a.total_ms,
                        CASE WHEN a.status!='completed' THEN a.response END AS response
                        FROM official_attempts a JOIN conversation_turns t USING(request_id)
+                       LEFT JOIN official_attempt_accounts p USING(request_id,ordinal)
                        WHERE t.conversation_id=? ORDER BY a.ordinal''', (ident,)):
                 attempt = dict(entry)
                 attempts.setdefault(attempt.pop('request_id'), []).append(attempt)
