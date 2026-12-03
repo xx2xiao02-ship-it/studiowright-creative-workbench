@@ -208,6 +208,62 @@ class AutomaticRecoverySafety(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current['window_id'],101)
         self.assertEqual(page['id'],'A')
 
+    async def test_candidate_recovers_with_only_flow_homes_after_fixed_tab_disappears(self):
+        account = dict(profile='fixture', key='flow-account-'+'a'*64)
+        known = dict(browser_pid=123, port=9222, process_start='stamp', page_target='old',
+                     window_id=101, workspace=0)
+        home = 'https://flow.google.com/'
+        pages = [dict(id=x, url=url, webSocketDebuggerUrl='ws://127.0.0.1:9222/devtools/page/'+x)
+                 for x, url in [('B', home), ('A', home+'?pli=1')]]
+        with patch.object(recovery, 'registration', return_value=dict(pid=123, port=9222)), \
+             patch.object(recovery, 'process_identity', return_value=('fixture', 'stamp')), \
+             patch.object(recovery, '_pages', return_value=pages) as tabs, \
+             patch.object(recovery, 'focus_call', return_value=[dict(id=101, workspace=0)]), \
+             patch.object(recovery, 'TaskWindowRegistry') as registry:
+            registry.return_value.get.return_value = known
+            current, page, _ = await recovery.candidate(account)
+            self.assertEqual(current['page_target'], 'A')
+            self.assertTrue(page['recovery_home'])
+            tabs.assert_called_once_with('a'*64, 123, 9222, include_non_flow=True)
+            tabs.return_value = [pages[0], dict(pages[1], url=home+'about')]
+            with self.assertRaisesRegex(ValueError, '^unique$'):
+                await recovery.candidate(account)
+
+    async def test_bound_gemini_tab_is_preserved_and_existing_flow_recovery_tab_is_reused(self):
+        project = 'https://flow.google.com/project/11111111-1111-4111-8111-111111111111'
+        account = dict(profile='fixture', key='flow-account-'+'a'*64)
+        known = dict(account_key='a'*64, profile='fixture', browser_pid=123, port=9222,
+                     process_start='stamp', page_target='old', window_id=101, workspace=0,
+                     project_url=project, chrome_window=5)
+        old = dict(id='old', url='https://gemini.google.com/app',
+                   webSocketDebuggerUrl='ws://127.0.0.1:9222/devtools/page/old')
+        new = dict(id='new', url=project, webSocketDebuggerUrl='ws://127.0.0.1:9222/devtools/page/new')
+        fake_websockets = types.SimpleNamespace(connect=Mock(return_value=AsyncMock()))
+        actions = []
+        with patch.dict(sys.modules, websockets=fake_websockets), \
+             patch.object(recovery, 'registration', return_value=dict(pid=123, port=9222)), \
+             patch.object(recovery, 'process_identity', return_value=('fixture', 'stamp')), \
+             patch.object(recovery, '_pages', side_effect=[[old], [old], [old, new], [old, new]]), \
+             patch.object(recovery, 'focus_call', return_value=[dict(id=101, workspace=0)]), \
+             patch.object(recovery, 'TaskWindowRegistry') as registry, \
+             patch.object(recovery, 'guard_live', return_value=({project.rsplit('/', 1)[1]}, set())), \
+             patch.object(recovery, 'command', AsyncMock(side_effect=[dict(windowId=5), dict(targetId='new'), dict(windowId=5)])) as command, \
+             patch.object(recovery.asyncio, 'sleep', AsyncMock()):
+            registry.return_value.get.return_value = known
+            current, page, endpoint = await recovery.candidate(account)
+            self.assertEqual(page, old)
+            current, page, _ = await recovery.reopen_alongside_gemini(account, current, page, endpoint, known, actions)
+            self.assertEqual(current['page_target'], 'new')
+            self.assertTrue(page['recovery_alongside'])
+            current, page, _ = await recovery.candidate(account)
+            self.assertEqual(current['page_target'], 'new')
+            self.assertTrue(page['recovery_alongside'])
+        self.assertEqual(actions, ['reopen_project_in_new_tab'])
+        self.assertEqual([call.args[1] for call in command.await_args_list],
+                         ['Browser.getWindowForTarget', 'Target.createTarget', 'Browser.getWindowForTarget'])
+        self.assertEqual(command.await_args_list[1].args[2], dict(url=project, background=True))
+
+
     async def test_bounded_no_output_evidence_is_distinct_from_a_generic_timeout(self):
         task=dict(status='failed',error='no image reply within 240 s, and no new image is in the project',
                   result={'source_jobs':[dict(status='failed',media_ids=[],files=[])]})

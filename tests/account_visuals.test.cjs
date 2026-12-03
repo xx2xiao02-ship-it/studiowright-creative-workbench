@@ -196,6 +196,12 @@ test('Flow card distinguishes missing bindings from automatic credit updates', (
     assert.match(reason.text,/如果 Google 显示登录页.*重新登录.*点「Flow 一键就绪」/);
     assert.doesNotMatch(reason.text,/任务窗口绑定待核对|保留上次余额/);
   }
+  row.recoveryFailed = true;
+  assert.match(vm.runInContext("flowAccountReason(account,{},row,'unique').text",context),
+    /有多个标签页，无法安全确认任务页/);
+  assert.match(vm.runInContext("flowAccountReason(account,{},row,'project').text",context),
+    /当前页面与登记项目不匹配/);
+  delete row.recoveryFailed;
   const blocked = vm.runInContext("flowAccountReason(account,{},row,'ok')",context);
   assert.equal(blocked.label,'暂不可用原因');
   row.issues.shift();

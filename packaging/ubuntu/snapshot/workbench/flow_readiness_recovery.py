@@ -222,23 +222,51 @@ async def candidate(account):
         profile_check,stamp = process_identity(pid,key,port)
         if profile_check != profile:
             raise ValueError('binding')
-    pages = await asyncio.to_thread(_pages,key,pid,port)
+    tabs = await asyncio.to_thread(_pages, key, pid, port, include_non_flow=True)
+    pages = [page for page in tabs if page.get('url', '').startswith('https://flow.google.com/')]
     windows = await asyncio.to_thread(focus_call,'List',pid)
-    if len(pages) != 1 or len(windows) != 1:
+    if len(tabs) != 1 or len(pages) != 1 or len(windows) != 1:
         known = TaskWindowRegistry().get(key)
-        if (not known or known.get('browser_pid')!=pid or known.get('process_start')!=stamp or known.get('port')!=port):
+        if (known and known.get('browser_pid') == pid and known.get('process_start') == stamp
+                and known.get('port') == port):
+            fixed = [tab for tab in tabs if tab['id'] == known.get('page_target')]
+            native = [win for win in windows if win['id'] == known.get('window_id')
+                      and win['workspace'] == known.get('workspace')]
+            if len(fixed) == len(native) == 1:
+                if len(tabs) == 2 and len(windows) == 1 and gemini_tab(fixed[0].get('url', '')):
+                    replacement = [tab for tab in pages if tab_is_project(tab, known.get('project_url'))]
+                    if len(replacement) == 1:
+                        fixed = [dict(replacement[0], recovery_alongside=True)]
+                pages, windows = fixed, native
+        if len(windows) != 1:
             raise ValueError('unique')
-        pages = [p for p in pages if p.get('id')==known.get('page_target')]
-        windows = [w for w in windows if w.get('id')==known.get('window_id') and w.get('workspace')==known.get('workspace')]
-        if len(pages)!=1 or len(windows)!=1:
+        if len(pages) > 1 and all(tab.get('url') in FLOW_HOME_URLS for tab in tabs):
+            # Recover in one home and keep the others until the project is verified.
+            pages = [dict(min(pages, key=lambda tab: tab['id']), recovery_home=True)]
+        if len(pages) != 1:
             raise ValueError('unique')
     page,win = pages[0],windows[0]
-    endpoint = urlsplit(page.get('webSocketDebuggerUrl',''))
-    if (endpoint.scheme,endpoint.netloc,endpoint.path,endpoint.query,endpoint.fragment) != (
-            'ws',f'127.0.0.1:{port}','/devtools/page/'+page['id'],'',''):
-        raise ValueError('binding')
     return {'account_key':key,'profile':profile,'browser_pid':pid,'process_start':stamp,'port':port,
-            'page_target':page['id'],'window_id':win['id'],'workspace':win['workspace']},page,endpoint.geturl()
+            'page_target':page['id'],'window_id':win['id'],'workspace':win['workspace']},page,page_endpoint(page, port)
+
+
+def page_endpoint(page, port):
+    endpoint = f"ws://127.0.0.1:{port}/devtools/page/{page['id']}"
+    if page.get('webSocketDebuggerUrl') != endpoint:
+        raise ValueError('binding')
+    return endpoint
+
+
+def tab_is_project(tab, project):
+    try:
+        return canonical_project_url(tab.get('url')) == project
+    except ValueError:
+        return False
+
+
+def gemini_tab(url):
+    location = urlsplit(url)
+    return location.scheme == 'https' and location.netloc == 'gemini.google.com'
 
 
 async def command(ws, method, params=None):
@@ -256,7 +284,7 @@ async def evaluate(ws, expression):
     return raw.get('result',{}).get('value',{})
 
 
-async def check_duplicate(account, binding, page, remaining=None):
+async def check_duplicate(account, binding, page, remaining=None, *, recovered_home=False):
     """Close only a proven empty copy or unused Flow home, after fresh guards."""
     import websockets
 
@@ -266,6 +294,10 @@ async def check_duplicate(account, binding, page, remaining=None):
     if page.get('webSocketDebuggerUrl') != endpoint or target == binding['page_target']:
         return False
     async with websockets.connect(endpoint, open_timeout=2, close_timeout=1, max_size=65536) as ws:
+        if recovered_home:
+            window = await command(ws, 'Browser.getWindowForTarget', {'targetId': target})
+            if window.get('windowId') != binding['chrome_window']:
+                return False
         if remaining is not None:
             await asyncio.to_thread(guard_live, account)
             if TaskWindowRegistry().get(binding['account_key']) != binding:
@@ -280,8 +312,10 @@ async def check_duplicate(account, binding, page, remaining=None):
             return False
         verdict = page_verdict(state)
         if page['url'] in FLOW_HOME_URLS:
-            empty = (verdict == 'editor' and state.get('account') is True
+            empty = (state.get('account') is True and verdict == 'editor'
                      and state.get('emptyHome') is True and state.get('path') == '/')
+            if recovered_home:
+                empty = idle_flow_home(state)
         else:
             empty = verdict == 'ok' and state.get('path', '').rstrip('/') == urlsplit(binding['project_url']).path
         if not empty:
@@ -291,7 +325,7 @@ async def check_duplicate(account, binding, page, remaining=None):
     return True
 
 
-async def reconcile_fixed_window(account, binding, actions):
+async def reconcile_fixed_window(account, binding, actions, *, recovered_home=False):
     """Keep the verified binding, remove empty copies, and record a fresh count."""
     from flow_window_policy import Lifecycle
     from task_coordinator import Coordinator
@@ -315,12 +349,12 @@ async def reconcile_fixed_window(account, binding, actions):
         return 'unique'
     duplicates = [page for page in tabs if page['id'] != fixed]
     for page in duplicates:
-        if not await check_duplicate(account, binding, page):
+        if not await check_duplicate(account, binding, page, recovered_home=recovered_home):
             return 'unique'
 
     remaining = {page['id']: page['url'] for page in tabs}
     for page in duplicates:
-        if not await check_duplicate(account, binding, page, remaining):
+        if not await check_duplicate(account, binding, page, remaining, recovered_home=recovered_home):
             return 'unique'
         remaining.pop(page['id'])
         for _ in range(15):
@@ -339,10 +373,11 @@ async def reconcile_fixed_window(account, binding, actions):
     await asyncio.to_thread(guard_live, account)
     if TaskWindowRegistry().get(key) != binding:
         return 'binding'
-    Lifecycle().observe(account['profile'], 1, 1)
     if not duplicates:
         actions.append('recheck_window')
-    Coordinator().event(account['profile'], None, 'readiness_recovered', actions=actions)
+    if not recovered_home:
+        Lifecycle().observe(account['profile'], 1, 1)
+        Coordinator().event(account['profile'], None, 'readiness_recovered', actions=actions)
     return 'ok'
 
 
@@ -445,6 +480,11 @@ async def reload_fixed_project(ws, account, expected, project, actions, issue, *
     return state
 
 
+def idle_flow_home(state):
+    return (state.get('origin') and state.get('path') == '/' and state.get('emptyHome')
+            and not any(state.get(key) for key in ('login', 'otherAccount', 'overlay', 'busy', 'draft', 'editing', 'loadFailed')))
+
+
 async def reopen_redirected_project(ws, account, expected, project, actions, *, home_url=None):
     live = await asyncio.to_thread(guard_live, account)
     frame = (await command(ws, 'Page.getFrameTree'))['frameTree']['frame']
@@ -457,8 +497,7 @@ async def reopen_redirected_project(ws, account, expected, project, actions, *, 
     state = await evaluate(ws, expected)
     if not state.get('origin') or state.get('busy') or state.get('draft'):
         return state
-    if home_url and (not state.get('emptyHome') or state.get('login')
-                     or state.get('otherAccount') or state.get('overlay')):
+    if home_url and not idle_flow_home(state):
         return state
     current = (await command(ws, 'Page.getFrameTree'))['frameTree']['frame']
     if current.get('loaderId') != frame.get('loaderId') or current['url'] != frame['url']:
@@ -489,6 +528,43 @@ async def reopen_redirected_project(ws, account, expected, project, actions, *, 
     return state
 
 
+async def reopen_alongside_gemini(account, current, page, endpoint, binding, actions):
+    """Restore the owned project while leaving the Gemini document and its draft open."""
+    import websockets
+
+    key, pid, port = current['account_key'], current['browser_pid'], current['port']
+    async with websockets.connect(endpoint, open_timeout=2, close_timeout=1, max_size=65536) as ws:
+        projects, _ = await asyncio.to_thread(guard_live, account)
+        if binding['project_url'].rsplit('/', 1)[-1] not in projects:
+            raise ValueError('project')
+        chrome = await command(ws, 'Browser.getWindowForTarget', {'targetId': current['page_target']})
+        if (any(binding.get(name) != value for name, value in current.items())
+                or chrome.get('windowId') != binding['chrome_window']
+                or TaskWindowRegistry().get(key) != binding):
+            raise ValueError('binding')
+        windows = await asyncio.to_thread(focus_call, 'List', pid)
+        tabs = await asyncio.to_thread(_pages, key, pid, port, include_non_flow=True)
+        if (len(windows) != 1 or windows[0].get('id') != current['window_id']
+                or windows[0].get('workspace') != current['workspace']
+                or [(tab['id'], tab['url']) for tab in tabs] != [(page['id'], page['url'])]):
+            raise ValueError('unique')
+        created = await command(ws, 'Target.createTarget', {'url': binding['project_url'], 'background': True})
+        target_id = created['targetId']
+        actions.append('reopen_project_in_new_tab')
+        chrome = await command(ws, 'Browser.getWindowForTarget', {'targetId': target_id})
+        if chrome.get('windowId') != binding['chrome_window']:
+            raise ValueError('binding')
+
+    for _ in range(16):
+        await asyncio.sleep(.5)
+        tabs = await asyncio.to_thread(_pages, key, pid, port, include_non_flow=True)
+        opened = next((tab for tab in tabs if tab['id'] == target_id), None)
+        if opened and (tab_is_project(opened, binding['project_url'])
+                       or google_login_page(opened['url']) or flow_project_redirect(opened['url'], binding['project_url'])):
+            return dict(current, page_target=target_id), dict(opened, recovery_alongside=True), page_endpoint(opened, port)
+    raise ValueError('project')
+
+
 async def repair(account, initial, actions, safe_only=False, reset_draft=False, auto_reset_draft=False,
                  browser_start=None):
     if browser_start is None:
@@ -498,16 +574,27 @@ async def repair(account, initial, actions, safe_only=False, reset_draft=False, 
     from task_coordinator import Coordinator
     projects, standard = await asyncio.to_thread(guard_live,account)
     current, page, endpoint = await candidate(account)
+    old = TaskWindowRegistry().get(current['account_key'])
+    owned_binding = (old and old.get('binding_state') == 'verified'
+                     and old.get('project_url', '').rsplit('/', 1)[-1] in projects)
+    if gemini_tab(page['url']):
+        if not owned_binding:
+            return 'binding', None
+        current, page, endpoint = await reopen_alongside_gemini(account, current, page, endpoint, old, actions)
+    if login := google_login_page(page['url']):
+        return login, None
+    if not page['url'].startswith('https://flow.google.com/'):
+        return 'project', None
+    recovered_home = page.get('recovery_home') is True
     expected = composer_expression(account['email'])
     try:
         project = canonical_project_url(page['url'])
     except ValueError:
         project = None
-    old = TaskWindowRegistry().get(current['account_key'])
-    owned_binding = (old and old.get('binding_state') == 'verified'
-                     and old.get('project_url', '').rsplit('/', 1)[-1] in projects)
     home_url = page['url'] if page['url'] in FLOW_HOME_URLS else None
     redirected = bool(owned_binding and flow_project_redirect(page['url'], old['project_url']))
+    if redirected and 'reopen_project_in_new_tab' in actions:
+        return 'flow_landing', None
     if redirected or (home_url and owned_binding):
         project = old['project_url']
     same = project and project.rsplit('/',1)[1] in projects
@@ -519,6 +606,8 @@ async def repair(account, initial, actions, safe_only=False, reset_draft=False, 
     try:
         async with websockets.connect(endpoint,open_timeout=2,close_timeout=1,max_size=65536) as ws:
             current['chrome_window'] = (await command(ws,'Browser.getWindowForTarget',{'targetId':current['page_target']}))['windowId']
+            if page.get('recovery_alongside') and (not owned_binding or current['chrome_window'] != old['chrome_window']):
+                return 'binding', None
             if redirected or home_url:
                 if redirected and any(old.get(key) != value for key, value in current.items()):
                     return 'binding', None
@@ -656,7 +745,7 @@ async def repair(account, initial, actions, safe_only=False, reset_draft=False, 
             verdict = await inspect_page(account,provisional)
         except (OSError,ValueError,websockets.WebSocketException):
             continue
-        if verdict == 'ok':
+        if verdict == 'ok' or (recovered_home and verdict == 'unique'):
             break
         if verdict == 'overlay' and not checked_overlay:
             checked_overlay = True
@@ -686,12 +775,20 @@ async def repair(account, initial, actions, safe_only=False, reset_draft=False, 
             except (OSError,ValueError):
                 continue
         return 'binding',None
-    if verdict != 'ok':
+    if verdict != 'ok' and not (recovered_home and verdict == 'unique'):
         return verdict,None
     await asyncio.to_thread(guard_live,account)
     TaskWindowRegistry().bind(**current,project_url=desired)
     if old is None or any(old.get(k)!=v for k,v in provisional.items()):
         actions.append('rebind')
+    if verdict == 'unique':
+        # The selected project and its account passed inspection. Clean up only confirmed idle homes.
+        binding = TaskWindowRegistry().get(current['account_key'])
+        if binding is None:
+            return 'binding', None
+        verdict = await reconcile_fixed_window(account, binding, actions, recovered_home=True)
+        if verdict != 'ok':
+            return verdict, None
     life = Lifecycle()
     life.observe(account['profile'],1,1)
     coordinator = Coordinator()
@@ -771,7 +868,9 @@ async def recover_account(account, paths, binding, unique, actions, payload, tim
     except Timeout:
         return 'busy'
     except ValueError as exc:
-        return 'busy' if str(exc) in {'maintenance', 'account_controls_changed', 'account_busy', 'account_busy_or_review'} else 'unconfirmed'
+        if str(exc) in {'maintenance', 'account_controls_changed', 'account_busy', 'account_busy_or_review'}:
+            return 'busy'
+        return str(exc) if str(exc) in RETRYABLE_PAGE_STATES else 'unconfirmed'
     except (OSError, TypeError, KeyError, sqlite3.Error, subprocess.SubprocessError, WebSocketException):
         return 'unconfirmed'
 

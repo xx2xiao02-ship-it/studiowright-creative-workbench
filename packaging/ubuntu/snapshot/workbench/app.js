@@ -282,9 +282,16 @@ function flowAccountReason(account, snapshot, row, pageState, activity) {
   }
   if (row?.recovering && !activity) return {label:'自动恢复中',text:'正在重新连接或刷新原项目页，你暂时不需要操作。',
     showOnCard:true,noScreenshot:true};
-  if (row?.recoveryFailed && !activity) return {label:'自动恢复未通过',
-    text:'已尝试 3 次。请在这个账号的 Ubuntu 浏览器打开原 Flow 项目，再点「Flow 一键就绪」。',
-    showOnCard:true,noScreenshot:true};
+  if (row?.recoveryFailed && !activity) {
+    const reasons = {
+      binding:'无法确认原任务标签页。', unique:'有多个标签页，无法安全确认任务页。',
+      project:'当前页面与登记项目不匹配。', load_failed:'原项目页加载失败。',
+      editor:'原项目页未显示可用的输入框。', overlay:'项目页有弹窗挡住输入。'
+    };
+    return {label:'自动恢复未通过',
+      text:`${reasons[page] || ''}已尝试 3 次。请在这个账号的 Ubuntu 浏览器打开原 Flow 项目，再点「Flow 一键就绪」。`,
+      showOnCard:true,noScreenshot:true};
+  }
   const window = (snapshot?.flow_coordination?.windows || []).find(w => w.profile === account.profile);
   const tasks = (snapshot?.tasks || []).filter(t => ['image','video'].includes(t.kind) &&
     (t.source_profile === account.profile || (t.retry?.attempts || []).some(a => a.profile === account.profile)));

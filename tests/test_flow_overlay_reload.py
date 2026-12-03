@@ -158,10 +158,10 @@ class FlowOverlayReload(unittest.IsolatedAsyncioTestCase):
         before = {'frameTree': {'frame': original}}
         after = {'frameTree': {'frame': dict(original, loaderId='new', url=PROJECT)}}
         ready = dict(STATE, overlay=False, editor=True)
-        for flag in (None, 'busy', 'draft', 'login', 'otherAccount', 'overlay', 'foreign_project'):
+        for flag in (None, 'busy', 'draft', 'login', 'otherAccount', 'overlay', 'editing', 'loadFailed', 'foreign_project'):
             with self.subTest(flag=flag):
                 projects = set() if flag == 'foreign_project' else {PROJECT.rsplit('/', 1)[1]}
-                state = dict(origin=True, emptyHome=True, account=False)
+                state = dict(origin=True, path='/', emptyHome=True, account=False)
                 if flag:
                     state[flag] = True
                 actions = []
