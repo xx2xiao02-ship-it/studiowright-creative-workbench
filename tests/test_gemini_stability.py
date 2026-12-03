@@ -396,6 +396,58 @@ class LocalTransport(unittest.TestCase):
             self.assertTrue((root/'idle-audit/result.json').is_file())
 
     @patch('material_vision.official_network_env', return_value={})
+    def test_acp_image_checks_current_model_and_effort_before_prompt(self, _):
+        body = '''
+            import json,sys
+            selected='gemini-4-neon'
+            effort='high'
+            def options():
+                return [
+                    {'id':'model','category':'model','currentValue':selected,
+                     'options':[{'group':'gemini','options':[{'value':'gemini-4-hydrogen'},{'value':'gemini-4-neon'}]}]},
+                    {'id':'thought_level','category':'thought_level','currentValue':effort,
+                     'options':[{'value':'medium'},{'value':'high'}]},
+                ]
+            for line in sys.stdin:
+                req=json.loads(line); method=req['method']; args=req['params']
+                if method=='initialize':
+                    result={'agentCapabilities':{'promptCapabilities':{'image':True}}}
+                elif method=='session/new':
+                    result={'sessionId':'fixture','configOptions':options()}
+                elif method=='session/set_config_option':
+                    if args['configId']=='model':
+                        assert args['value']=='gemini-4-hydrogen'
+                        selected=args['value']
+                    else:
+                        assert selected=='gemini-4-hydrogen' and args['configId']=='thought_level'
+                        assert args['value']=='medium'
+                        if not STICK_TO_HIGH:
+                            effort=args['value']
+                    result={'configOptions':options()}
+                elif method=='session/prompt':
+                    assert not STICK_TO_HIGH and effort=='medium'
+                    assert args['prompt']==[{'type':'image','data':'AA==','mimeType':'image/jpeg'}]
+                    update={'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'answer'}}
+                    print(json.dumps({'method':'session/update','params':{'update':update}}),flush=True)
+                    result={'stopReason':'end_turn'}
+                else:
+                    raise AssertionError(method)
+                print(json.dumps({'id':req['id'],'result':result}),flush=True)
+        '''
+        parts=[{'type':'image','data':'AA==','mimeType':'image/jpeg'}]
+        for stuck in (False, True):
+            with self.subTest(stuck=stuck), tempfile.TemporaryDirectory() as directory:
+                runtime, root = self.setup_runtime(directory, body.replace('STICK_TO_HIGH', repr(stuck)))
+                receipt=root/'receipt.json'
+                result=material_vision.analyze(runtime,'a',parts,receipt)
+                self.assertEqual(result['submitted'],not stuck)
+                self.assertEqual(receipt.is_file(),not stuck)
+                if stuck:
+                    self.assertEqual((result['status'],result['reason']),('failed','model_selection_unconfirmed'))
+                else:
+                    self.assertEqual((result['status'],result['response']),('completed','answer'))
+
+    @patch('material_vision.official_network_env', return_value={})
     def test_acp_stream_is_not_cut_off_while_text_arrives(self, _):
         body = '''
             import json,sys,time

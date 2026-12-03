@@ -15,7 +15,7 @@ class CapacityRetries(unittest.TestCase):
                 with closing(sqlite3.connect(path)) as db:
                     db.executescript("CREATE TABLE requests(request_id TEXT,status TEXT,account_key TEXT,note TEXT);CREATE TABLE official_jobs(request_id TEXT,no_retry INTEGER);CREATE TABLE official_attempts(request_id TEXT,ordinal INTEGER,status TEXT,reason TEXT,submitted INTEGER,started REAL,finished REAL,total_ms REAL,response TEXT);INSERT INTO requests VALUES('r','dispatching','a',NULL);INSERT INTO official_jobs VALUES('r',0);INSERT INTO official_attempts VALUES('r',1,'running',NULL,1,0,NULL,NULL,NULL);")
                 def connect():return closing(sqlite3.connect(path,isolation_level=None))
-                p=OfficialPool.__new__(OfficialPool);p.pool=S(connection=connect,maintenance=lambda:scenario=='maintenance');p.runtime=S(inventory=lambda:{'a':True});p.reason=lambda *a:None;p.stop=threading.Event()
+                p=OfficialPool.__new__(OfficialPool);p.pool=S(connection=connect,maintenance=lambda:scenario=='maintenance');p.runtime=S(inventory=lambda:{'a':True});p.reason=Mock(return_value=None);p.stop=threading.Event()
                 job=dict(request_id='r',account_key='a',no_retry=scenario=='never')
                 bad=dict(status='failed',reason='provider_unavailable',capacity_retry_safe=True,submitted=True,response=None)
                 if scenario=='partial':bad['response']='partial'

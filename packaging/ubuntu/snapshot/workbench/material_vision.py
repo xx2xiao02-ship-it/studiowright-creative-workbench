@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from official_runtime import ACCOUNT_QUOTA_ERROR, official_network_env
-from gemini_effort import DEFAULT_TEXT_MODEL, resolve
+from gemini_effort import DEFAULT_TEXT_MODEL, model_family, resolve
 from gemini_execution import call_budget
 from material_backfill import IMPORTED_MAX_BYTES
 
@@ -102,6 +102,50 @@ def frame_parts(media, mime):
     return [{'type':'text','text':PROMPT}, *frames]
 
 
+def _session_options(reply):
+    return {item.get('category') or item.get('id'): item
+            for item in reply.get('configOptions', []) if isinstance(item, dict)}
+
+
+def _option_values(option):
+    return {item.get('value') for group in option.get('options', [])
+            for item in group.get('options', [group])}
+
+
+def _select_session_model(call, session, selected):
+    sid = session['sessionId']
+    options = _session_options(session)
+    model = options.get('model')
+    if model is None:
+        if session.get('models', {}).get('currentModelId') != selected:
+            call(3, 'session/set_model', {'sessionId': sid, 'modelId': selected}, 12)
+        return
+
+    values = _option_values(model)
+    family = model_family(selected)
+    model_value = selected if selected in values else family
+    effort = selected.removeprefix(family + '-') if model_value != selected else None
+    if model_value not in values:
+        raise ValueError('model_account_unavailable')
+    if model.get('currentValue') != model_value:
+        options = _session_options(call(3, 'session/set_config_option',
+            {'sessionId': sid, 'configId': model['id'], 'value': model_value}, 12))
+    if options.get('model', {}).get('currentValue') != model_value:
+        raise ValueError('model_selection_unconfirmed')
+    thought = options.get('thought_level', {})
+    if effort is not None and thought.get('currentValue') != effort:
+        if not thought.get('id'):
+            raise ValueError('model_selection_unconfirmed')
+        if effort not in _option_values(thought):
+            raise ValueError('model_account_unavailable')
+        # Keep request ID 4 for the prompt and its existing timeout diagnostics.
+        options = _session_options(call(5, 'session/set_config_option',
+            {'sessionId': sid, 'configId': thought['id'], 'value': effort}, 12))
+    if (options.get('model', {}).get('currentValue') != model_value
+            or effort is not None and options.get('thought_level', {}).get('currentValue') != effort):
+        raise ValueError('model_selection_unconfirmed')
+
+
 def analyze(runtime, key, parts, receipt, *, keep_partial=False, model=None):
     """Exactly one ACP prompt. Unknown submissions are never retried here."""
     selected=resolve(model or DEFAULT_TEXT_MODEL)
@@ -184,15 +228,13 @@ def analyze(runtime, key, parts, receipt, *, keep_partial=False, model=None):
                     if cap.get('agentCapabilities',{}).get('promptCapabilities',{}).get('image') is not True:
                         raise ValueError('image_input_unavailable')
                     session=call(2,'session/new',{'cwd':cwd,'mcpServers':[]},15)
-                    sid=session['sessionId']
-                    if session.get('models',{}).get('currentModelId')!=selected:
-                        call(3,'session/set_model',{'sessionId':sid,'modelId':selected},12)
+                    _select_session_model(call,session,selected)
                     fd=os.open(receipt,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
                     with os.fdopen(fd,'w') as f:
                         json.dump({'account_key':key,'model':selected,'created':time.time()},f)
                         f.flush();os.fsync(f.fileno())
                     submitted=True
-                    result=call(4,'session/prompt',{'sessionId':sid,'prompt':parts},None)
+                    result=call(4,'session/prompt',{'sessionId':session['sessionId'],'prompt':parts},None)
                     text=''.join(chunks).strip()
                     if keep_partial and (result.get('stopReason')=='max_tokens' or
                                          result.get('stopReason')=='end_turn' and not text):

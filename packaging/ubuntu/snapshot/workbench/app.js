@@ -170,6 +170,8 @@ function renderGeminiAttempts(attempts) {
   const reasons = {
     temporary_cli_launch_failure:'调用程序启动遇到临时故障',
     protocol_timeout_2:'建立 Gemini 会话超时，图片尚未发送',
+    model_account_unavailable:'该账号没有所选型号或档位',
+    model_selection_unconfirmed:'未确认所选型号或档位，图片尚未发送',
     authorization_not_ready:'账号授权未就绪',
     authorization_required_unsent:'原账号需要重新授权',
     execution_interrupted:'调用程序执行中断',
