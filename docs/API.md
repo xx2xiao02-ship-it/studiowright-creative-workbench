@@ -68,7 +68,7 @@ def call(path, payload=None, request_id=None, *, file=None):
 
 目录也支持已登记的 Claude Sonnet 5.5、Claude Opus 5.5、GPT-OSS 120B、Gemini 4 Argon 和 Orchestrator 完整型号。它们用于文字对话。实际派发取决于授权和额度。 [Google Antigravity 模型说明](https://antigravity.google/docs/models?app=antigravity#reasoning-model)
 
-第一次发送时只需提供对话编号、`account: "auto"` 和消息。
+第一次发送时只需提供对话编号和消息。公共 Gemini 接口为兼容旧调用方继续接收 `account`，该字段不参与选号。
 ```python
 chat = call("/api/conversations", {"title": "Hydrogen 对话示例"})
 rid = str(uuid4())
@@ -82,7 +82,7 @@ print(submission["request_id"], submission["model"], submission.get("fallback"))
 识图沿用图片上传回执。识图接口和只校验接口都接受 `effort` 与 `fallback_model`。
 
 
-公共 Gemini 接口的文字、续聊和识图遇到明确的单账号额度耗尽时，会用同一请求编号改派给开通相同型号和档位的可用账号，每个账号在该请求内最多尝试一次。显式账号用于选择首个账号，续聊优先使用当前会话账号。文字接续沿用同一会话，带上最近完成的问答和较早确认的要求及方案。识图复用已经登记的原附件。查询原编号始终返回这一条业务请求，`attempts` 可区分各次账号尝试。
+公共 Gemini 接口的文字、续聊和识图始终由算力中心选号。续聊优先使用当前会话账号。遇到明确的单账号额度耗尽时，会用同一请求编号改派给开通相同型号和档位的可用账号，每个账号在该请求内最多尝试一次。文字接续沿用同一会话，带上最近完成的问答和较早确认的要求及方案。识图复用已经登记的原附件。查询原编号始终返回这一条业务请求，`attempts` 可区分各次账号尝试。
 
 若 CLI 曾报告容量不足 503，但后续在同一原生对话中给出明确的完整回复结束标记，且流式文字与最终全文逐字一致，后台确认 `completed`，并在说明及原始调用回执保留“早期容量503已恢复”的记录。仅有文字、没有完整结束证据，或出现后续错误、对话不符、进程中止时，不据此确认成功。历史记录的核对恢复不会创建新请求或增加尝试次数。
 
@@ -96,7 +96,7 @@ Gemini CLI 账号池默认总并发 50，可在操作台 Gemini 卡下设置 1�
 
 **`POST /api/conversations`** · 传 title，返回对话 id。
 
-**`POST /api/real-pool/chat`** · 传 conversation_id、account: "auto"、prompt，返回 request_id 和 status。
+**`POST /api/real-pool/chat`** · 传 conversation_id、prompt，返回 request_id 和 status。
 
 ### 查询型号的派单条件
 
@@ -121,9 +121,9 @@ Gemini CLI 账号池默认总并发 50，可在操作台 Gemini 卡下设置 1�
 | `gemini-4-neon` | `low`、`medium`、`high`、`xhigh` | 可显式选择的文字模型 |
 | `gemini-4-carbon` | `low`、`medium`、`high` | 可显式选择的文字模型，省略档位时用 `medium` |
 
-使用 `account: "auto"` 时，按账号池顺序选择开通对应型号、授权就绪且额度可用的账号。旧客户端用 Flash 型号发起新对话时，默认映射到同档 Hydrogen，回执的 `fallback.reason` 为 `model_retired`。若传 `fallback_model: false`，返回 HTTP 400。已绑定 Flash 的历史对话可查看，继续工作需新建 Hydrogen 对话。
+公共接口按账号池顺序选择开通对应型号、授权就绪且额度可用的账号。旧客户端用 Flash 型号发起新对话时，默认映射到同档 Hydrogen，回执的 `fallback.reason` 为 `model_retired`。若传 `fallback_model: false`，返回 HTTP 400。已绑定 Flash 的历史对话可查看，继续工作需新建 Hydrogen 对话。
 
-- 首轮传 `account: "auto"` 时，所选非 Hydrogen 模型在发送前没有可用账号，可用同档 Hydrogen 保底。固定档位的模型默认用 Hydrogen 中档保底。可用 `fallback_model` 指定完整 Hydrogen 型号，或传 `false` 锁定主模型。旧客户端传 Flash 保底型号时兼容映射到同档 Hydrogen。
+- 首轮所选非 Hydrogen 模型在发送前没有可用账号，可用同档 Hydrogen 保底。固定档位的模型默认用 Hydrogen 中档保底。可用 `fallback_model` 指定完整 Hydrogen 型号，或传 `false` 锁定主模型。旧客户端传 Flash 保底型号时兼容映射到同档 Hydrogen。
 - 入队前两个池都不可用时返回 HTTP 409。排队期间账号情况变化时，仍可以在第一次发送前更换账号或启用已设定的保底。文字调用明确额度拒绝且没有回复时，会在原请求编号下切换账号并携带受限上下文继续。收到部分回复或结果待确认时，保留原模型、原账号和请求编号。
 - 查询回执里的 `requested_model` 查看主模型，`model` 查看实际模型，`fallback.used` 和 `fallback.reason` 查看是否保底及原因。续聊使用原对话编号，新消息采用新请求编号。
 
@@ -153,7 +153,7 @@ Google Antigravity 于 2026 年 11 月 30 日移除 Gemini 3.8 Flash。算力中
 
 面板端口 `18920` 的额度接口以账号标识索引 `accounts`。每个账号的 `five_hour`（5 小时）和 `weekly`（每周）窗口各有 `remaining_percent`（剩余百分比）和 `reset_at`（官方重置时间，Unix 秒）。在「账号 → Gemini 账号池」中，两个窗口均显示重置日期和时间。字段为 `null` 或窗口缺失时显示「重置时间待官方更新」。已确认额度耗尽时显示「额度冷却中」，到点后以新的额度读数确认是否恢复。
 
-接着问时沿用 `conversation_id`，为新消息生成新的请求编号。需要允许同档换号时传 `account: "auto"`。查回复用下方「结果与下载」中的 Gemini 查询接口。
+接着问时沿用 `conversation_id`，为新消息生成新的请求编号。查回复用下方「结果与下载」中的 Gemini 查询接口。
 
 收到部分回复、会话启动超时或结果不明时，查询原请求编号。`attempts` 记录每次尝试的账号、状态、原因和耗时。
 
@@ -329,7 +329,7 @@ print(result["request_id"], result["model"])
 
 **`POST /api/real-pool/uploads/{请求编号}/{序号}/{扩展名}`** · 传图片原始字节。序号从 0 开始；返回 index、extension、sha256。
 
-**`POST /api/real-pool/image-analysis`** · 传 account: "auto"、prompt、attachments（上传回执数组），可选 Hydrogen 的完整 `model` 和匹配的 `effort`。请求头沿用上传路径中的编号。返回 request_id、status 和 conversation_id。
+**`POST /api/real-pool/image-analysis`** · 传 prompt、attachments（上传回执数组），可选 Hydrogen 的完整 `model` 和匹配的 `effort`。请求头沿用上传路径中的编号。返回 request_id、status 和 conversation_id。
 
 可传 1～4 张 JPG、PNG、WebP，单张最多 8 MiB、合计 16 MiB、单张不超过 2400 万像素。只校验时用 `POST /api/real-pool/image-analysis-validate`，参数相同，返回 `valid`、`submitted: false` 和 `image_count`。
 

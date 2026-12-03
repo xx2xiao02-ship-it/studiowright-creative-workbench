@@ -58,6 +58,10 @@ def image_attempt_receipt(state_dir, request_id, ordinal):
     return state_dir/'official-image-audit'/(request_id+suffix+'.json')
 
 
+def request_digest(payload):
+    return hashlib.sha256(json.dumps(payload,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+
+
 def quota_restored(row, checked_after, now):
     checked = row.get('checked_at')
     if (row.get('status') != 'ok' or row.get('identity_matched') is not True
@@ -744,6 +748,8 @@ class OfficialPool:
         fallback_model = resolve_hydrogen_fallback(fallback_model)
         fallback_disabled = fallback_model is False
         model=resolve(model,effort)
+        if public_request:
+            account='auto'
         if not isinstance(account,str):raise ValueError('请选择账号或按优先顺序分配。')
         if account!='auto':self.pool.allowed(account,items)
         advanced=model in ADVANCED_MODELS
@@ -768,12 +774,12 @@ class OfficialPool:
                 fallback_intent==FLASH_FAMILY or fallback_intent in MODELS.values()) else fallback_model
         if retry_policy == 'never':payload['retry_policy']='never'
         if image_analysis:payload.update(channel=vision.CHANNEL,attachments=attachments)
-        digest=hashlib.sha256(json.dumps(payload,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
-        legacy_digest=digest
+        legacy_payload=payload.copy()
         if default_model:
             # Bind replay to the request's intent, independent of current account readiness.
             payload.update(model=None,effort=requested_effort)
-            digest=hashlib.sha256(json.dumps(payload,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+        digest=request_digest(payload)
+        matching_digests={digest,request_digest(legacy_payload)}
         now=time.time();available=self.runtime.inventory()
         quota=self.account_quotas(available) if not readiness_probe or quota_recheck is not None else {}
         selection='auto' if account=='auto' else 'manual'
@@ -783,9 +789,21 @@ class OfficialPool:
             try:
                 if db.execute('SELECT 1 FROM flow_requests WHERE request_id=?',(request_id,)).fetchone():
                     raise Conflict('该请求编号属于 Flow，不能在 Gemini 提交或重试。')
-                prior=db.execute('SELECT prompt_digest FROM requests WHERE request_id=?',(request_id,)).fetchone()
+                prior=db.execute("""SELECT prompt_digest,account_key,selection,
+                       EXISTS(SELECT 1 FROM official_public_requests p WHERE p.request_id=r.request_id) AS public_request
+                       FROM requests r WHERE request_id=?""",(request_id,)).fetchone()
                 if prior:
-                    if prior[0] not in (digest,legacy_digest) or not db.execute('SELECT 1 FROM official_jobs WHERE request_id=?',(request_id,)).fetchone():raise Conflict('该请求编号已经使用；不会重新提交。')
+                    if public_request and prior['public_request'] and prior['selection']=='manual':
+                        # Before account hints were ignored, the first assigned account was part
+                        # of the digest. Keep those accepted requests idempotent after a switch.
+                        first=db.execute('SELECT account_key FROM official_attempt_accounts WHERE request_id=? AND ordinal=1',
+                                         (request_id,)).fetchone()
+                        original_account=first['account_key'] if first else prior['account_key']
+                        matching_digests.update(request_digest(dict(form,account=original_account))
+                                                for form in (payload,legacy_payload))
+                    if (prior['prompt_digest'] not in matching_digests
+                            or not db.execute('SELECT 1 FROM official_jobs WHERE request_id=?',(request_id,)).fetchone()):
+                        raise Conflict('该请求编号已经使用；不会重新提交。')
                     db.execute('COMMIT');return self.pool.get(request_id),False
                 if self.pool.maintenance():raise Conflict('工作台正在更新，消息没有发送。')
                 if readiness_probe:

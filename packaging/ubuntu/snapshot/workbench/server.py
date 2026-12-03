@@ -2545,8 +2545,9 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
                     public_gemini = self.headers.get_all('X-StudioWright-Public-Gemini', []) == ['1']
                     if self.path in {'/api/real-pool/image-analysis', '/api/real-pool/image-analysis-validate'}:
                         import gemini_image_input as vision
-                        if not {'account', 'prompt', 'attachments'} <= data.keys() or data.keys() - {'account', 'prompt', 'attachments', 'model', 'retry_policy', 'effort', 'fallback_model'}:
-                            raise ValueError('识图需要账号、问题和图片回执。')
+                        if (not {'prompt', 'attachments'} <= data.keys() or (not public_gemini and 'account' not in data)
+                                or data.keys() - {'account', 'prompt', 'attachments', 'model', 'retry_policy', 'effort', 'fallback_model'}):
+                            raise ValueError('识图请求缺少问题或图片回执，或参数无效。')
                         if data.get('retry_policy') not in (None, 'never'):
                             raise ValueError('Invalid retry policy')
                         retry_kwargs={k:data[k] for k in ('retry_policy','effort','fallback_model') if k in data}
@@ -2557,7 +2558,7 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
                         from gemini_effort import resolve, resolve_hydrogen_fallback
                         resolve(data.get('model'),data.get('effort'))
                         request_id = real_pool.conversation_id(self.headers.get('Idempotency-Key', ''))
-                        account, prompt = data['account'], data['prompt']
+                        account, prompt = ('auto' if public_gemini else data['account']), data['prompt']
                         if not isinstance(account, str):
                             raise ValueError('请选择账号或自动轮询。')
                         if resolve_hydrogen_fallback(data.get('fallback_model')) and account != 'auto':
@@ -2627,25 +2628,27 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
                         if set(data) != {'account', 'enabled'}:
                             raise ValueError('请求内容格式不正确。')
                         return self.json_response(200, real_pool.set_gemini_enabled(data['account'], data['enabled'], account_data['items']))
-                    if set(data) - {"account", "prompt", "attachments", "conversation_id", "model", "retry_policy", "effort", "fallback_model"} or not {'account', 'prompt'} <= set(data):
+                    if (set(data) - {"account", "prompt", "attachments", "conversation_id", "model", "retry_policy", "effort", "fallback_model"}
+                            or 'prompt' not in data or (not public_gemini and 'account' not in data)):
                         raise ValueError("请求内容格式不正确。")
                     if data.get('retry_policy') not in (None, 'never'):
                         raise ValueError('Invalid retry policy')
                     retry_kwargs={k:data[k] for k in ('retry_policy','effort','fallback_model') if k in data}
                     if public_gemini:
                         retry_kwargs['public_request'] = True
+                    account = 'auto' if public_gemini else data['account']
                     from gemini_effort import resolve
                     resolve(data.get('model'),data.get('effort'))
                     if 'attachments' in data and not isinstance(data['attachments'], list):
                         raise ValueError("附件信息不正确。")
                     if data.get('conversation_id'):
-                        record, created = real_pool.generate(data['account'], data['prompt'], self.headers.get('Idempotency-Key', ''), account_data['items'], data.get('attachments', []), data['conversation_id'], data.get('model'), **retry_kwargs)
+                        record, created = real_pool.generate(account, data['prompt'], self.headers.get('Idempotency-Key', ''), account_data['items'], data.get('attachments', []), data['conversation_id'], data.get('model'), **retry_kwargs)
                     elif data.get('model') is not None or data.get('fallback_model') is not None:
                         raise ValueError('模型选择需要在对话中使用。')
                     elif data.get('attachments'):
-                        record, created = real_pool.generate(data['account'], data['prompt'], self.headers.get('Idempotency-Key', ''), account_data['items'], data['attachments'], **retry_kwargs)
+                        record, created = real_pool.generate(account, data['prompt'], self.headers.get('Idempotency-Key', ''), account_data['items'], data['attachments'], **retry_kwargs)
                     else:
-                        record, created = real_pool.generate(data['account'], data['prompt'], self.headers.get('Idempotency-Key', ''), account_data['items'], **retry_kwargs)
+                        record, created = real_pool.generate(account, data['prompt'], self.headers.get('Idempotency-Key', ''), account_data['items'], **retry_kwargs)
                     return self.json_response(201 if created else 200, record)
                 except DispatchBusy as exc:
                     return self.json_response(409, {'error': str(exc), **getattr(exc, 'details', {})})

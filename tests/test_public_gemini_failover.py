@@ -10,12 +10,14 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'packaging/ubuntu/snapshot/workbench'))
 from live_pool import RealPool
+from official_pool import request_digest
 from server import make_handler
 from test_flow_regressions import fixture_directory
 from unified_api import handler_for
@@ -99,12 +101,14 @@ class PublicGeminiFailover(unittest.TestCase):
             {'submitted':True,'status':'completed','response':QUOTA,'first_text_ms':5},
             {'submitted':True,'status':'completed','response':'answer','native':NATIVE_B},
         ]
-        rid, payload = self.submit_text(conversation, 'single input', account=A)
-        self.turn()
+        rid, payload = self.submit_text(conversation, 'single input', account=B)
+        self.assertEqual(self.turn()['account_key'], A)
         while_switching = self.result(rid)
         self.assertEqual((while_switching['status'], while_switching['response']), ('queued', None))
         self.turn()
         self.assert_switch(rid, 'official_antigravity_cli', 'answer')
+        self.assertEqual(self.request('/api/real-pool/chat', dict(payload, account='not-enrolled'), rid)['request_id'], rid)
+        del payload['account']
         self.assertEqual(self.request('/api/real-pool/chat', payload, rid)['request_id'], rid)
         self.assertIsNone(self.official.claim())
         self.assertEqual(self.runtime.run.call_count, 2)
@@ -142,8 +146,10 @@ class PublicGeminiFailover(unittest.TestCase):
         buffer=io.BytesIO()
         Image.new('RGB',(24,24),'red').save(buffer,format='PNG')
         attachment=self.request(f'/api/real-pool/uploads/{rid}/0/png',buffer.getvalue(),rid)
-        payload={'account':'auto','prompt':'what color','attachments':[attachment],
+        payload={'account':{'obsolete':'ignored'},'prompt':'what color','attachments':[attachment],
                  'model':MODEL,'effort':'medium','retry_policy':'never','fallback_model':False}
+        proof=self.request('/api/real-pool/image-analysis-validate',payload,rid)
+        self.assertFalse(proof['submitted'])
         self.assertEqual(self.request('/api/real-pool/image-analysis',payload,rid)['request_id'],rid)
         calls=[]
 
@@ -213,3 +219,21 @@ class PublicGeminiFailover(unittest.TestCase):
         self.assertEqual([attempt['account_key'] for attempt in value['attempts']],list(accounts))
         self.assertEqual(len(set(attempt['ordinal'] for attempt in value['attempts'])),len(accounts))
         self.assertIsNone(self.official.claim())
+
+    def test_old_public_manual_fingerprint_uses_original_attempt_after_switch(self):
+        conversation = self.request('/api/conversations', {'title':'fixture legacy account'})['id']
+        rid,payload = self.submit_text(conversation,'legacy input',account=A)
+        job = self.official.claim()
+        self.official.finish(job,{'submitted':True,'status':'completed','response':QUOTA})
+        self.assertEqual(self.result(rid)['account_key'],B)
+        with self.pool.connection() as db:
+            db.execute("UPDATE requests SET selection='manual',prompt_digest=? WHERE request_id=?",
+                       (request_digest(payload),rid))
+        replay = self.request('/api/real-pool/chat',dict(payload,account='not-enrolled'),rid)
+        self.assertEqual((replay['request_id'],replay['account_key'],len(replay['attempts'])),(rid,B,1))
+        with self.assertRaises(HTTPError) as err:
+            self.request('/api/real-pool/chat',dict(payload,account='not-enrolled',prompt='changed input'),rid)
+        with err.exception as rejected:
+            self.assertEqual(rejected.code,400)
+            self.assertIn('不会重新提交',json.load(rejected)['error'])
+        self.assertEqual(len(self.result(rid)['attempts']),1)

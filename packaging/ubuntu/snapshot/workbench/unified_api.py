@@ -118,7 +118,7 @@ def handler_for(store, upstream_port=18920, flow_port=18888):
                 request_header = 'X-Console-Request' if route == 'flow' else 'X-Workbench-Request'
                 headers.update({'Content-Type': ctype, 'Content-Length': str(size),
                                 'Origin': f'http://127.0.0.1:{target_port}', request_header: '1'})
-                if self.path in ('/api/real-pool/chat', '/api/real-pool/image-analysis'):
+                if self.path in ('/api/real-pool/chat', '/api/real-pool/image-analysis', '/api/real-pool/image-analysis-validate'):
                     headers['X-StudioWright-Public-Gemini'] = '1'
                 request_id = self.headers.get('Idempotency-Key')
                 if request_id:

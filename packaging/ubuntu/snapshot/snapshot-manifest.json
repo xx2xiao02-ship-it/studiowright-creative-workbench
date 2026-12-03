@@ -171,7 +171,7 @@
   "workbench/music_readiness.py": "a38a7bb28c9e7a89671ee94025ecb921eee2e479d3edde4e5b884d8aba2f85a3",
   "workbench/music_recovery.py": "c844e9bd0acddf70009c9cdde939efbf2922af0646ee7147602e1b9da3351066",
   "workbench/music_tag_backfill.py": "afe7016099da6b1b90f2a67533e80c5cde6f6021d4b1f786633c06d86ecee829",
-  "workbench/official_pool.py": "b304e99d8e933ae3dc49c1569c8021a0ce48b43052b76fa6c21c9cb7012243b4",
+  "workbench/official_pool.py": "dcd76907b20b67f9c5c317071e0b8574ccea8dfc95658a01bd40cad238371e20",
   "workbench/official_quota.py": "6ea08544162902260b2d8a2cd3a6443d73f61cfa5d8008ec76674750a0025283",
   "workbench/official_reauth.py": "f0fb424e49b6b31f99fb31ab61c12c8f65595720ba3a6419fcfe5d01b38a10b1",
   "workbench/official_runtime.py": "edf3711802d843937300883e914e572b537bc9858cb7f6b83674a26fbb4b2446",
@@ -182,7 +182,7 @@
   "workbench/project_actions.py": "26205022af5411d364d1d9cb0e4b8ca34b70438b8c5768fcda1d40bade352aa7",
   "workbench/project_name_cache.py": "8d881ba7c332df1a9969df27ff60ad1bad67392ba3ba824f25b9ab5a45abb56d",
   "workbench/provider_paste_hooks.py": "50518787a80d31b43a4c5c8314665bc9a73ef9c1c2597c72aba6a3f373d0743a",
-  "workbench/server.py": "18ec173398ebe16d1b91dd6e433c8f8a1f605eae50f6d9f6b2ab86bdb6aabbb1",
+  "workbench/server.py": "fa0d927f7943137e27fa85086d19b3c3f69b3ce4cf58368a4c5fbaeb0e5ce371",
   "workbench/shared_session_controller.py": "d05a60862c8d0eb02fd920eaad189c3aa4a4f93c80abfc4b7deae5735fb69c01",
   "workbench/simulated_conversations.py": "5de688317438f9cc8c1d6827c7504008c70edc598775f5c2a677501ce1dde478",
   "workbench/style.css": "64752dd0cf59feddaaf682f343220bcb2ff695faadefd5b46a0c46a0b514814e",
@@ -190,7 +190,7 @@
   "workbench/task_feed.py": "08df5c04adbf4e950459894e88b71a476a9fc4b6a9f74e08b9199eea2162dbb0",
   "workbench/task_window_registry.py": "da0b73db6a0160d6f3a8fa20d523cda71551eb38115ce4acceab2b7d69de5f08",
   "workbench/uinput_hid.py": "dd54ed97580b44243e084336f0895c6ae63776916a142dab31521e813f173e81",
-  "workbench/unified_api.py": "488f727c934f113dbf7b020940197b293b3c64a77e67840ead7be4641ab75fbe",
+  "workbench/unified_api.py": "7da6f79285fd9466114674bb4423251f8ed5bd1e84fa63c77ececeeb0b6524d9",
   "workbench/unified_keys.py": "f57ec533b62589b0e3202b2eb259c430f8af0da7a97b8153ea677469d5f2ad99",
   "workbench/wayland_desktop_driver.py": "6b6dab9f5af2771a478b15cdc809b082d3248e178ef56c639ee0a080e400c80c"
 }
