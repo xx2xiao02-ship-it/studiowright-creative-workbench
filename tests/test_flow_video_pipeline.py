@@ -253,6 +253,42 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(retry['state'], 'needs_review')
                         self.assertIsNone(console.store.claim(set()))
 
+    async def test_prompt_prefix_timeout_switches_only_before_submission(self):
+        with flow_modules() as runtime, tempfile.TemporaryDirectory() as directory:
+            from foreground_input import InputNotSubmitted
+
+            for stage in ('preparing', 'submitting'):
+                with self.subTest(stage=stage), patch('task_coordinator.Coordinator',
+                                                       return_value=SimpleNamespace(events=lambda _: [])):
+                    project, backup_project = str(uuid.uuid4()), str(uuid.uuid4())
+                    source = {'id': 'source-job', 'profile': 'primary', 'project_id': project,
+                              'kind': 'image', 'status': 'failed',
+                              'error': 'InputNotSubmitted: prompt_prefix_timeout',
+                              'result': json.dumps({'stage': stage, 'media_ids': [],
+                                                    'retry_evidence': 'not_safe_to_repeat'})}
+                    adapter = SimpleNamespace(discover=lambda: ['primary', 'backup'], source_jobs=lambda _: [],
+                                              source_jobs_for_task=lambda *_: [source],
+                                              run=AsyncMock(side_effect=InputNotSubmitted('prompt_prefix_timeout')))
+                    console = runtime.Console(Path(directory) / stage, adapter, test=True)
+                    for profile, project_id in (('primary', project), ('backup', backup_project)):
+                        console.store.update_account(profile, profile + '@example.test', 'verified')
+                        console.store.project(profile, project_id, 'FLOW+' + profile)
+                        console.insights.record(profile, 100)
+                    task = console.store.create_task('primary', project, 'image', {'count': 1}, str(uuid.uuid4()))
+                    await console.execute(console.store.claim(set()))
+                    accounts = [{'profile': profile, 'state': 'verified', 'generation_state': 'not_cooling_down',
+                                 'risk_paused': False} for profile in ('primary', 'backup')]
+                    with patch.object(runtime, 'account_status', return_value=accounts):
+                        console.schedule_pending_switches()
+                    retry = console.store.retry_detail(task['id'])
+                    attempts = [(a['profile'], a['status']) for a in retry['attempts']]
+                    if stage == 'preparing':
+                        self.assertEqual(retry['root_id'], task['id'])
+                        self.assertEqual(attempts, [('primary', 'failed'), ('backup', 'queued')])
+                    else:
+                        self.assertEqual(retry['state'], 'needs_review')
+                        self.assertEqual(attempts, [('primary', 'failed')])
+
     async def test_submitted_videos_give_slot_to_other_accounts_only(self):
         class ControlledAdapter:
             def __init__(self):
