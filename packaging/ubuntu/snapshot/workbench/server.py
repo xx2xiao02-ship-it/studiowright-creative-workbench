@@ -2542,13 +2542,18 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
                         return self.json_response(503, {"error": "现有账号池暂不可读取。"})
                     if getattr(real_pool, 'maintenance', lambda: False)():
                         return self.json_response(503, {"error": "工作台正在更新，请稍后操作。"})
+                    public_gemini = self.headers.get_all('X-StudioWright-Public-Gemini', []) == ['1']
                     if self.path in {'/api/real-pool/image-analysis', '/api/real-pool/image-analysis-validate'}:
                         import gemini_image_input as vision
-                        if not {'account', 'prompt', 'attachments'} <= data.keys() or data.keys() - {'account', 'prompt', 'attachments', 'retry_policy', 'effort', 'fallback_model'}:
+                        if not {'account', 'prompt', 'attachments'} <= data.keys() or data.keys() - {'account', 'prompt', 'attachments', 'model', 'retry_policy', 'effort', 'fallback_model'}:
                             raise ValueError('识图需要账号、问题和图片回执。')
                         if data.get('retry_policy') not in (None, 'never'):
                             raise ValueError('Invalid retry policy')
                         retry_kwargs={k:data[k] for k in ('retry_policy','effort','fallback_model') if k in data}
+                        if public_gemini:
+                            retry_kwargs['public_request'] = True
+                        if 'model' in data:
+                            retry_kwargs['model'] = data['model']
                         from gemini_effort import resolve, resolve_hydrogen_fallback
                         resolve(data.get('model'),data.get('effort'))
                         request_id = real_pool.conversation_id(self.headers.get('Idempotency-Key', ''))
@@ -2627,6 +2632,8 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
                     if data.get('retry_policy') not in (None, 'never'):
                         raise ValueError('Invalid retry policy')
                     retry_kwargs={k:data[k] for k in ('retry_policy','effort','fallback_model') if k in data}
+                    if public_gemini:
+                        retry_kwargs['public_request'] = True
                     from gemini_effort import resolve
                     resolve(data.get('model'),data.get('effort'))
                     if 'attachments' in data and not isinstance(data['attachments'], list):

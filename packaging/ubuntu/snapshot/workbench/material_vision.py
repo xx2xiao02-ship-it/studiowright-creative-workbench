@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from official_runtime import official_network_env
+from official_runtime import ACCOUNT_QUOTA_ERROR, official_network_env
 from gemini_effort import DEFAULT_TEXT_MODEL, resolve
 from gemini_execution import call_budget
 from material_backfill import IMPORTED_MAX_BYTES
@@ -117,7 +117,7 @@ def analyze(runtime, key, parts, receipt, *, keep_partial=False, model=None):
     started = time.monotonic()
     receipt = Path(receipt)
     receipt.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    chunks = [];capacity_rejected=False
+    chunks = [];capacity_rejected=False;account_quota_refused=False
     try:
         with tempfile.TemporaryDirectory(prefix='sw-material-acp-') as cwd:
             proc = subprocess.Popen([str(account['binary']),'acp'],cwd=cwd,env=env,
@@ -137,7 +137,7 @@ def analyze(runtime, key, parts, receipt, *, keep_partial=False, model=None):
                                 raise ValueError('protocol_write_timeout')
                             data=data[os.write(proc.stdin.fileno(),data):]
                     def call(i,method,params,timeout):
-                        nonlocal buffer,size,capacity_rejected
+                        nonlocal buffer,size,capacity_rejected,account_quota_refused
                         send({'id':i,'method':method,'params':params})
                         deadline=time.monotonic()+timeout if timeout is not None else None
                         budget=call_budget(runtime, 'image') if i==4 else None
@@ -163,7 +163,9 @@ def analyze(runtime, key, parts, receipt, *, keep_partial=False, model=None):
                                         if 'error' in msg:
                                             error=str(msg['error'])
                                             if re.search(r'verify your account|VALIDATION_REQUIRED',error,re.I):raise ValueError('verification_required')
-                                            if re.search(r'quota|rate.limit|RESOURCE_EXHAUSTED|\b429\b',error,re.I):raise ValueError('quota_or_rate_limit')
+                                            if re.search(r'quota|rate.limit|RESOURCE_EXHAUSTED|\b429\b',error,re.I):
+                                                account_quota_refused = i == 4 and not chunks and bool(ACCOUNT_QUOTA_ERROR.search(error))
+                                                raise ValueError('quota_or_rate_limit')
                                             if i==4 and not chunks and re.search(r'\b503\b',error) and 'UNAVAILABLE' in error and 'No capacity available for model ' in error:
                                                 capacity_rejected=True
                                                 raise ValueError('provider_unavailable')
@@ -213,5 +215,7 @@ def analyze(runtime, key, parts, receipt, *, keep_partial=False, model=None):
         result={'status':'unknown' if submitted else 'failed','submitted':submitted,'reason':reason,'total_ms':round((time.monotonic()-started)*1000)}
         if capacity_rejected and not chunks:
             result.update(status='failed',capacity_retry_safe=True)
+        if account_quota_refused:
+            result.update(status='failed',account_quota_refused=True)
         if keep_partial and chunks:result['response']=''.join(chunks)
         return result

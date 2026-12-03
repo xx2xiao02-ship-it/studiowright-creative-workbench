@@ -112,13 +112,14 @@ class SavedRequestReconciliation(unittest.TestCase):
             (audit/'events.jsonl').write_text('\n'.join(json.dumps(dict(channel='stdout', elapsed_ms=i, line=json.dumps(e))) for i, e in enumerate(packets)))
             before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in audit.iterdir()}
             dbpath = root/'state.db'
-            with sqlite3.connect(dbpath) as db:
+            with closing(sqlite3.connect(dbpath)) as db, db:
                 db.executescript('''
                     CREATE TABLE requests(request_id TEXT PRIMARY KEY,account_key TEXT,status TEXT,finished REAL,response TEXT,note TEXT,created REAL);
                     CREATE TABLE official_jobs(request_id TEXT,conversation_id TEXT,native_before TEXT,readiness_probe INTEGER,reason TEXT,model TEXT DEFAULT 'gemini-3.8-flash-medium');
                     CREATE TABLE conversation_turns(request_id TEXT,conversation_id TEXT,attachments TEXT);
                     CREATE TABLE conversations(id TEXT PRIMARY KEY,native_json TEXT,updated REAL,blocked TEXT);
                     CREATE TABLE official_attempts(request_id TEXT,ordinal INTEGER,status TEXT,reason TEXT,submitted INTEGER,started REAL,finished REAL,total_ms REAL,response TEXT);
+                    CREATE TABLE official_public_requests(request_id TEXT PRIMARY KEY);
                     CREATE TABLE request_metrics(request_id TEXT PRIMARY KEY,first_text_ms REAL,total_ms REAL,token_count INTEGER);
                     CREATE TABLE official_account_blocks(account_key TEXT,created REAL);
                 ''')
@@ -137,7 +138,7 @@ class SavedRequestReconciliation(unittest.TestCase):
                 self.assertEqual(pool.reconcile_saved_replies({str(uuid.uuid4())}), 0)
                 self.assertEqual(pool.reconcile_saved_replies({rid}), 1)
                 self.assertEqual(pool.reconcile_saved_replies({rid}), 0)
-            with sqlite3.connect(dbpath) as db:
+            with closing(sqlite3.connect(dbpath)) as db, db:
                 self.assertEqual(db.execute('SELECT status,response FROM requests').fetchone(), ('completed','OK\n'))
                 self.assertEqual(db.execute('SELECT count(*) FROM official_attempts').fetchone()[0], 1)
                 native, blocked = db.execute('SELECT native_json,blocked FROM conversations').fetchone()

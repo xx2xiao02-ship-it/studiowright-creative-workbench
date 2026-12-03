@@ -1,9 +1,9 @@
 """Durable FIFO jobs, round-robin account assignment, and pinned conversations."""
-import hashlib,json,re,sqlite3,threading,time,uuid
-from itertools import chain
+import hashlib,json,os,re,sqlite3,threading,time,uuid
+from itertools import chain,islice
 from pathlib import Path
 from official_runtime import (OfficialRuntime,MODEL,CHANNEL,TEMPORARY_LAUNCH_FAILURE,AUTH_UNSENT,
-                              BAD_REPLY,INCOMPLETE_REPLY,generic_refusal)
+                              BAD_REPLY,INCOMPLETE_REPLY,generic_refusal,individual_quota_notice)
 from official_reauth import Reauthorization,SCHEMA as REAUTH_SCHEMA,private_bytes
 import gemini_image_input as vision
 from gemini_completion import saved_capacity_completion, RECOVERED
@@ -43,6 +43,20 @@ QUOTA_LIMIT_BLOCK='quota_or_rate_limit'
 QUOTA_RECHECK_COOLDOWN=15*60
 QUOTA_RECHECK_PREFIX='quota_recheck:'
 ACCOUNT_BLOCK_REASONS=(AUTH_UNSENT,'authorization_still_required','verification_required',QUOTA_LIMIT_BLOCK)
+
+
+def normalize_provider_quota(result):
+    if (result.get('submitted') is True and result.get('status')=='completed'
+            and individual_quota_notice(result.get('response'))):
+        return {**result, 'status':'failed', 'reason':QUOTA_LIMIT_BLOCK, 'response':None,
+                'first_text_ms':None, 'account_quota_refused':True}
+    return result
+
+
+def image_attempt_receipt(state_dir, request_id, ordinal):
+    suffix=f'.attempt-{ordinal}' if ordinal>1 else ''
+    return state_dir/'official-image-audit'/(request_id+suffix+'.json')
+
 
 def quota_restored(row, checked_after, now):
     checked = row.get('checked_at')
@@ -187,6 +201,8 @@ class OfficialPool:
                 model TEXT NOT NULL,native_before TEXT,started REAL,queue_wait_ms REAL,reason TEXT);
               CREATE TABLE IF NOT EXISTS official_auto_accounts(
                 request_id TEXT PRIMARY KEY REFERENCES official_jobs(request_id), permitted_accounts TEXT NOT NULL);
+              CREATE TABLE IF NOT EXISTS official_public_requests(
+                request_id TEXT PRIMARY KEY REFERENCES official_jobs(request_id));
               CREATE TABLE IF NOT EXISTS official_model_fallbacks(
                 request_id TEXT PRIMARY KEY REFERENCES official_jobs(request_id), requested_model TEXT NOT NULL,
                 fallback_model TEXT NOT NULL, permitted_accounts TEXT NOT NULL, reason TEXT);
@@ -196,6 +212,9 @@ class OfficialPool:
                 ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 1 AND 4), status TEXT NOT NULL,
                 reason TEXT, submitted INTEGER, started REAL NOT NULL, finished REAL, total_ms REAL,
                 PRIMARY KEY(request_id,ordinal));
+              CREATE TABLE IF NOT EXISTS official_attempt_accounts(
+                request_id TEXT NOT NULL REFERENCES requests(request_id), ordinal INTEGER NOT NULL,
+                account_key TEXT NOT NULL, PRIMARY KEY(request_id,ordinal));
             ''')
             if 'response' not in {row['name'] for row in db.execute('PRAGMA table_info(official_attempts)')}:
                 db.execute('ALTER TABLE official_attempts ADD COLUMN response TEXT')
@@ -240,14 +259,15 @@ class OfficialPool:
                               WHERE t.conversation_id=? AND t.request_id<>? AND r.status='completed'
                               ORDER BY r.created DESC,r.rowid DESC""", (conversation_id,request_id))
             blocks=[]; remaining=CONTEXT_BRIDGE_MAX_CHARS-CONTEXT_BRIDGE_DECISION_CHARS
-            recent=history.fetchmany(CONTEXT_BRIDGE_MAX_TURNS)
+            answered=(row for row in history if not individual_quota_notice(row['response']))
+            recent=list(islice(answered,CONTEXT_BRIDGE_MAX_TURNS))
             for row in recent:
                 per_turn=min(remaining-16,640)
                 prompt=context_excerpt(row['prompt'],per_turn//2)
                 response=context_excerpt(row['response'],per_turn-len(prompt))
                 block='用户：'+prompt+'\n助手：'+response
                 blocks.append(block); remaining-=len(block)+2
-            decisions=older_context_decisions(chain(recent,history))
+            decisions=older_context_decisions(chain(recent,answered))
         except (sqlite3.Error,TypeError,ValueError) as exc:
             raise RuntimeError('无法读取原对话上下文，本轮未发送。') from exc
         if not blocks and not decisions:
@@ -269,8 +289,11 @@ class OfficialPool:
         return self.priority_order(candidates)
 
     def switch_unsent_quota_failure(self, job, result):
-        """Queue a quota-refused turn on another account with a text context bridge."""
-        if (job.get('no_retry') or job.get('readiness_probe') or job.get('attachments')!='[]'
+        """Return a proven refusal to the same request queue on an eligible account."""
+        public = job.get('public_request')
+        if (job.get('readiness_probe')
+                or (public and result.get('account_quota_refused') is not True)
+                or (not public and (job.get('no_retry') or job.get('attachments')!='[]'))
                 or result.get('status')!='failed' or result.get('reason')!=QUOTA_LIMIT_BLOCK
                 or result.get('response') or result.get('first_text_ms') is not None):
             return False
@@ -284,15 +307,17 @@ class OfficialPool:
                              FROM requests r JOIN official_jobs j USING(request_id)
                              JOIN conversations c ON c.id=j.conversation_id
                              WHERE r.request_id=?""",(job['request_id'],)).fetchone()
-            if (not row or row['status']!='dispatching' or row['account_key']!=job['account_key']
+            if (self.pool.maintenance() or not row or row['status']!='dispatching' or row['account_key']!=job['account_key']
+                    or row['model']!=job['model'] or row['conversation_id']!=job['conversation_id']
                     or row['native_before'] is None and row['conversation_id'] is None):
                 db.execute('ROLLBACK'); return False
             candidates=self.quota_switch_candidates(db,job,available,models,quota)
             if not candidates:
                 db.execute('ROLLBACK'); return False
-            previous=db.execute("SELECT MAX(ordinal) FROM official_attempts WHERE request_id=?",
-                               (job['request_id'],)).fetchone()[0] or 0
-            if previous>=MAX_TIMEOUT_ATTEMPTS:
+            previous=db.execute("SELECT ordinal,status FROM official_attempts WHERE request_id=? ORDER BY ordinal DESC LIMIT 1",
+                               (job['request_id'],)).fetchone()
+            if (not previous or previous['status']!='running' or previous['ordinal']>=MAX_TIMEOUT_ATTEMPTS
+                    or previous['ordinal']!=job.get('ordinal',previous['ordinal'])):
                 db.execute('ROLLBACK'); return False
             account=candidates[0]; now=time.time()
             self.finish_attempt(db,job['request_id'],result,now)
@@ -306,13 +331,14 @@ class OfficialPool:
             db.execute('UPDATE official_auto_accounts SET permitted_accounts=? WHERE request_id=?',
                        (json.dumps(permitted),job['request_id']))
             db.execute("""UPDATE requests SET account_key=?,status='queued',finished=NULL,
-                        note='原账号额度不足，已切换账号并携带历史上下文继续。' WHERE request_id=?""",
+                        note='原账号已确认额度耗尽，正用同型号账号接续原请求。' WHERE request_id=?""",
                        (account,job['request_id']))
             db.execute("""UPDATE official_jobs SET native_before=NULL,started=NULL,queue_wait_ms=NULL,
                         reason='switch_account' WHERE request_id=?""",(job['request_id'],))
+            text_turn = job.get('attachments','[]')=='[]'
             db.execute("UPDATE conversations SET account_key=?,native_json=?,updated=?,blocked=NULL WHERE id=?",
-                       (account,json.dumps({'channel':CHANNEL,'model':job['model'],
-                                            'official_conversation_id':None,'context_bridge':True}),now,
+                       (account,json.dumps({'channel':CHANNEL if text_turn else vision.CHANNEL,'model':job['model'],
+                                            'official_conversation_id':None,'context_bridge':text_turn}),now,
                         row['conversation_id']))
             db.execute('COMMIT')
         self.wake.set()
@@ -378,11 +404,12 @@ class OfficialPool:
         if self.pool.maintenance():return restored
         with self.pool.connection() as db:
             rows=db.execute("""SELECT r.request_id,r.account_key,r.finished,j.conversation_id,j.native_before,j.readiness_probe,j.model,
-                       a.ordinal,a.started
+                       a.ordinal,a.started,t.attachments
                 FROM requests r JOIN official_jobs j USING(request_id)
                 JOIN conversation_turns t USING(request_id)
                 JOIN official_attempts a USING(request_id)
-                WHERE r.status='unknown' AND t.attachments='[]'
+                WHERE r.status='unknown' AND (t.attachments='[]' OR EXISTS(
+                    SELECT 1 FROM official_public_requests p WHERE p.request_id=r.request_id))
                 AND a.ordinal=(SELECT max(ordinal) FROM official_attempts WHERE request_id=r.request_id)
                 ORDER BY r.created DESC LIMIT 100""").fetchall()
         for row in rows:
@@ -390,22 +417,30 @@ class OfficialPool:
                 rid=row['request_id']
                 if request_ids is not None and rid not in request_ids:continue
                 if str(uuid.UUID(rid))!=rid:continue
-                audit=self.pool.state_dir/'official-audit'/rid
-                if audit.is_symlink():continue
-                if row['ordinal']>1:audit=audit/f"attempt-{row['ordinal']}"
-                if audit.is_symlink():continue
-                proof=json.loads(private_bytes(audit/'submission.json',4096))
-                result=json.loads(private_bytes(audit/'result.json',8*1024*1024))
-                result=saved_capacity_completion(audit,result,row['native_before'],private_bytes)
+                image=row['attachments']!='[]'
+                if image:
+                    receipt=image_attempt_receipt(self.pool.state_dir,rid,row['ordinal'])
+                    if receipt.parent.is_symlink():continue
+                    proof=json.loads(private_bytes(receipt,4096))
+                    result=json.loads(private_bytes(receipt.with_suffix('.result.json'),8*1024*1024))
+                else:
+                    audit=self.pool.state_dir/'official-audit'/rid
+                    if audit.is_symlink():continue
+                    if row['ordinal']>1:audit=audit/f"attempt-{row['ordinal']}"
+                    if audit.is_symlink():continue
+                    proof=json.loads(private_bytes(audit/'submission.json',4096))
+                    result=json.loads(private_bytes(audit/'result.json',8*1024*1024))
+                    result=saved_capacity_completion(audit,result,row['native_before'],private_bytes)
+                result=normalize_provider_quota(result)
                 response=result.get('response');native=result.get('native')
                 if (proof.get('account_key')!=row['account_key'] or proof.get('model')!=row['model']
                     or type(proof.get('created')) not in (int,float) or not row['started']<=proof['created']<=time.time()
                     or result.get('submitted') is not True or result.get('status')!='completed' or result.get('reason')
                     or not isinstance(response,str) or not response.strip() or generic_refusal(response)
                     or (row['readiness_probe'] and response.strip()!=READINESS_REPLY)
-                    or not isinstance(native,str) or not re.fullmatch(r'[0-9a-f-]{36}',native)
-                    or proof.get('native') not in (None,native)
-                    or (row['native_before'] is not None and row['native_before']!=native)):
+                    or (not image and (not isinstance(native,str) or not re.fullmatch(r'[0-9a-f-]{36}',native)
+                        or proof.get('native') not in (None,native)
+                        or (row['native_before'] is not None and row['native_before']!=native)))):
                     continue
                 with self.pool.connection() as db:
                     db.execute('BEGIN IMMEDIATE')
@@ -425,7 +460,8 @@ class OfficialPool:
                     db.execute("""UPDATE conversations SET native_json=?,updated=?,blocked=NULL WHERE id=?
                         AND NOT EXISTS(SELECT 1 FROM conversation_turns t JOIN requests r USING(request_id)
                                        WHERE t.conversation_id=? AND r.rowid>(SELECT rowid FROM requests WHERE request_id=?))""",
-                        (json.dumps({'channel':CHANNEL,'model':row['model'],'official_conversation_id':native}),now,
+                        (json.dumps({'channel':vision.CHANNEL if image else CHANNEL,'model':row['model'],
+                                     'official_conversation_id':native}),now,
                          row['conversation_id'],row['conversation_id'],rid))
                     db.execute('DELETE FROM official_account_blocks WHERE account_key=? AND created=?',
                                (row['account_key'],row['finished']))
@@ -692,7 +728,7 @@ class OfficialPool:
     def account_quotas(self, keys):
         return reader_for(self.runtime).cached_accounts(keys) if keys else {}
 
-    def generate(self,account,prompt,request_id,items,attachments=None,conversation_id=None,model=None,*,image_analysis=False,readiness_probe=False,retry_policy=None,effort=None,fallback_model=None,quota_recheck=None):
+    def generate(self,account,prompt,request_id,items,attachments=None,conversation_id=None,model=None,*,image_analysis=False,readiness_probe=False,retry_policy=None,effort=None,fallback_model=None,quota_recheck=None,public_request=False):
         if retry_policy not in (None, "never"):raise ValueError("Invalid retry policy")
         from live_pool import Conflict
         if not self.ready:raise Conflict('官方调用尚未配置完成，未发送。')
@@ -717,7 +753,9 @@ class OfficialPool:
         if quota_recheck is not None and (not readiness_probe or account=='auto' or image_analysis
                 or conversation_id or prompt!=READINESS_PROMPT or retry_policy!='never'):
             raise ValueError('额度复查需要固定账号的独立测试。')
-        if advanced and (image_analysis or readiness_probe and quota_recheck is None):
+        if image_analysis and not default_model and model_family(model)!=HYDROGEN_FAMILY:
+            raise ValueError('带图请求仅支持 Hydrogen。')
+        if advanced and readiness_probe and quota_recheck is None:
             raise ValueError('高级模型仅用于文字对话。')
         models=self.runtime.text_models() if advanced or default_model or legacy_flash else {}
         if advanced and account!='auto' and model not in models.get(account,()):
@@ -798,7 +836,7 @@ class OfficialPool:
                         if (model in ADVANCED_MODELS or previous_model in ADVANCED_MODELS) and (
                             model_family(previous_model)!=model_family(model)):
                             raise ValueError('切换模型系列需要新建对话。')
-                        if account not in ('auto',conv['account_key']):
+                        if not public_request and account not in ('auto',conv['account_key']):
                             raise Conflict('多轮对话必须使用最初的账号，不能换号。')
                         account=conv['account_key'];native=data.get('official_conversation_id')
                         if not native and not context_bridge:raise Conflict('原生上下文尚未确认，不能重新提交。')
@@ -810,7 +848,7 @@ class OfficialPool:
                 eligible=[k for k in restrictions if restrictions[k] is None]
                 requested_model=model
                 fallback_reason=None
-                can_switch=selection=='auto' and not image_analysis and retry_policy!='never'
+                can_switch=selection=='auto' and (public_request or not image_analysis and retry_policy!='never')
                 if account=='auto' or can_switch:
                     candidates=model_candidates(eligible,model,models,quota,now)
                     if not candidates and fallback_model:
@@ -847,8 +885,10 @@ class OfficialPool:
                 db.execute('INSERT INTO conversation_attempt_models(request_id,model) VALUES(?,?)',(request_id,model))
                 marker = QUOTA_RECHECK_PREFIX+float(quota_recheck[1]).hex() if quota_recheck is not None else None
                 db.execute('INSERT INTO official_jobs(request_id,conversation_id,model,native_before,readiness_probe,no_retry,reason) VALUES(?,?,?,?,?,?,?)',
-                           (request_id,conversation_id,model,native,int(readiness_probe),int(retry_policy=='never'),marker))
-                if selection=='auto' and (not pinned or can_switch):
+                           (request_id,conversation_id,model,native,int(readiness_probe),int(public_request or retry_policy=='never'),marker))
+                if public_request:
+                    db.execute('INSERT INTO official_public_requests VALUES(?)',(request_id,))
+                if public_request or selection=='auto' and (not pinned or can_switch):
                     db.execute('INSERT INTO official_auto_accounts VALUES(?,?)',(request_id,json.dumps(permitted)))
                 if retired_model and not pinned:
                     db.execute('INSERT INTO official_model_fallbacks VALUES(?,?,?,?,?)',
@@ -863,7 +903,9 @@ class OfficialPool:
 
     def reroute_unsent(self, db, row, reason, available, models, quota):
         request_id=row['request_id']
-        if (row['hidden'] or (row['has_history'] and (row['no_retry'] or row['attachments']!='[]'))
+        public = 'public_request' in row.keys() and row['public_request']
+        if (row['hidden'] or (not public and row['has_history'] and (row['no_retry'] or row['attachments']!='[]'))
+                or (public and row['selection']=='manual' and row['job_reason']!='switch_account')
                 or (db.execute('SELECT 1 FROM official_attempts WHERE request_id=?',(request_id,)).fetchone()
                     and row['job_reason']!='switch_account')):
             return None
@@ -878,7 +920,8 @@ class OfficialPool:
         eligible=[key for key in permitted
                   if key!=row['account_key'] and self.model_reason(db,key,available,model,quota,now) is None]
         candidates=model_candidates(eligible,model,models,quota,now)
-        if not candidates and policy and not policy['reason'] and not row['has_history'] and model==policy['requested_model']:
+        if (not candidates and row['job_reason']!='switch_account' and policy and not policy['reason']
+                and not row['has_history'] and model==policy['requested_model']):
             model=policy['fallback_model']
             candidates=model_candidates([key for key in permitted if self.reason(db,key,available) is None],
                                         model,models,quota,now)
@@ -904,7 +947,8 @@ class OfficialPool:
                 if self.pool.maintenance():db.execute('COMMIT');return None
                 if not self.has_concurrency(db):
                     db.execute('COMMIT');return None
-                rows=db.execute("""SELECT r.request_id,r.account_key,r.created,r.finished,j.reason AS job_reason,j.conversation_id,j.native_before,j.readiness_probe,j.no_retry,j.model,t.prompt,t.attachments,
+                rows=db.execute("""SELECT r.request_id,r.account_key,r.created,r.finished,r.selection,j.reason AS job_reason,j.conversation_id,j.native_before,j.readiness_probe,j.no_retry,j.model,t.prompt,t.attachments,
+                                  EXISTS(SELECT 1 FROM official_public_requests p WHERE p.request_id=r.request_id) AS public_request,
                                   f.reason AS fallback_reason,EXISTS(SELECT 1 FROM conversation_turns prior
                                       WHERE prior.conversation_id=j.conversation_id AND prior.request_id<>r.request_id) AS has_history,
                                   a.state AS reauth_state,a.block_reason,a.block_created,a.account_key AS reauth_account,c.hidden
@@ -999,7 +1043,10 @@ class OfficialPool:
                     now=time.time()
                     db.execute("UPDATE requests SET status='dispatching',note='官方调用处理中；固定账号。' WHERE request_id=?",(row['request_id'],))
                     db.execute('UPDATE official_jobs SET started=?,queue_wait_ms=? WHERE request_id=?',(now,round((now-row['created'])*1000),row['request_id']))
-                    db.execute("INSERT INTO official_attempts(request_id,ordinal,status,started) VALUES(?,?,'running',?)",(row['request_id'],ordinal,now))
+                    db.execute("INSERT INTO official_attempts(request_id,ordinal,status,started) VALUES(?,?,'running',?)",
+                               (row['request_id'],ordinal,now))
+                    db.execute("INSERT INTO official_attempt_accounts VALUES(?,?,?)",
+                               (row['request_id'],ordinal,row['account_key']))
                     if resumed:db.execute("UPDATE official_reauth SET state='resending' WHERE request_id=?",(row['request_id'],))
                     job=dict(row)
                     job['context_prompt']=context_prompt
@@ -1142,6 +1189,7 @@ class OfficialPool:
         return result
 
     def finish(self,job,result):
+        result=normalize_provider_quota(result)
         status=result.get('status','unknown');reason=result.get('reason');now=time.time()
         if self.switch_unsent_quota_failure(job,result):
             return
@@ -1216,10 +1264,19 @@ class OfficialPool:
         except (OSError, ValueError):
             return {'submitted':False,'status':'failed','reason':'invalid_image_input'}
         options={'model':job['model']} if job.get('model',MODEL)!=MODEL else {}
-        receipt=self.pool.state_dir/'official-image-audit'/(job['request_id']+'.json')
+        receipt=image_attempt_receipt(self.pool.state_dir,job['request_id'],job.get('ordinal',1))
         result=analyze(self.runtime,job['account_key'],parts,receipt,keep_partial=True,**options)
         if result.get('status')=='completed' and generic_refusal(result.get('response')):
             result={**result,'status':'failed','reason':BAD_REPLY}
+        if job.get('public_request'):
+            # The ACP submission receipt and terminal result are separate and ordinal-scoped.
+            if result.get('submitted') is True and result.get('status') in ('completed','failed'):
+                fd=os.open(receipt.with_suffix('.result.json'),os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                with os.fdopen(fd,'w',encoding='utf-8') as stream:
+                    json.dump(result,stream,ensure_ascii=False)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            return result
         if result.get('capacity_retry_safe') is True:
             result=self.capacity_retries(job,result,lambda n:analyze(self.runtime,job['account_key'],parts,receipt.with_suffix(f'.attempt-{n}.json'),keep_partial=True,**options))
             if result.get('status')=='completed' and generic_refusal(result.get('response')):

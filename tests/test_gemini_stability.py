@@ -205,18 +205,20 @@ class ProbeSlots(unittest.TestCase):
 
 class ProbePriority(unittest.TestCase):
     def make_pool(self, dbpath):
-        with sqlite3.connect(dbpath) as db:
+        with closing(sqlite3.connect(dbpath)) as db, db:
             db.executescript('''
               CREATE TABLE official_dispatch_settings(id INTEGER PRIMARY KEY,maximum INTEGER NOT NULL);
-              CREATE TABLE requests(request_id TEXT PRIMARY KEY, account_key TEXT,created REAL,finished REAL,status TEXT,note TEXT);
+              CREATE TABLE requests(request_id TEXT PRIMARY KEY, account_key TEXT,created REAL,finished REAL,status TEXT,note TEXT,selection TEXT DEFAULT 'auto');
               CREATE TABLE official_jobs(request_id TEXT PRIMARY KEY,reason TEXT,conversation_id TEXT,native_before TEXT,readiness_probe INTEGER,no_retry INTEGER,started REAL,queue_wait_ms REAL,model TEXT DEFAULT 'gemini-4-hydrogen-medium');
               CREATE TABLE official_model_fallbacks(request_id TEXT PRIMARY KEY, requested_model TEXT, fallback_model TEXT, permitted_accounts TEXT, reason TEXT);
               CREATE TABLE conversation_turns(request_id TEXT, prompt TEXT, attachments TEXT, conversation_id TEXT);
               CREATE TABLE conversations(id TEXT PRIMARY KEY,hidden INTEGER,native_json TEXT);
               CREATE TABLE official_reauth(request_id TEXT,state TEXT,block_reason TEXT,block_created REAL,account_key TEXT);
               CREATE TABLE official_attempts(request_id TEXT,ordinal INTEGER,status TEXT,started REAL);
-              INSERT INTO requests VALUES('probe','a',1,NULL,'queued',NULL);
-              INSERT INTO requests VALUES('business','b',2,NULL,'queued',NULL);
+              CREATE TABLE official_public_requests(request_id TEXT PRIMARY KEY);
+              CREATE TABLE official_attempt_accounts(request_id TEXT,ordinal INTEGER,account_key TEXT);
+              INSERT INTO requests(request_id,account_key,created,finished,status,note) VALUES('probe','a',1,NULL,'queued',NULL);
+              INSERT INTO requests(request_id,account_key,created,finished,status,note) VALUES('business','b',2,NULL,'queued',NULL);
               INSERT INTO official_jobs(request_id,reason,conversation_id,native_before,readiness_probe,no_retry,started,queue_wait_ms) VALUES('probe',NULL,'p',NULL,1,1,NULL,NULL);
               INSERT INTO official_jobs(request_id,reason,conversation_id,native_before,readiness_probe,no_retry,started,queue_wait_ms) VALUES('business',NULL,'b',NULL,0,1,NULL,NULL);
               INSERT INTO conversation_turns VALUES('probe','ready','[]','p');
@@ -246,7 +248,7 @@ class ProbePriority(unittest.TestCase):
             claimed = pool.claim(probe_only=False)
             self.assertEqual(claimed['request_id'], 'business')
             self.assertIsNone(pool.claim(probe_only=True))
-            with sqlite3.connect(dbpath) as db:
+            with closing(sqlite3.connect(dbpath)) as db, db:
                 db.execute("UPDATE requests SET status='completed',finished=3 WHERE request_id='business'")
             self.assertEqual(pool.claim(probe_only=True)['request_id'], 'probe')
 
@@ -255,7 +257,7 @@ class ProbePriority(unittest.TestCase):
             dbpath = Path(d) / 'queue.db'
             pool = self.make_pool(dbpath)
             import time
-            with sqlite3.connect(dbpath) as db:
+            with closing(sqlite3.connect(dbpath)) as db, db:
                 db.execute("UPDATE requests SET status='completed',finished=? WHERE request_id='probe'", (time.time(),))
                 db.execute("DELETE FROM requests WHERE request_id='business'")
             pool.runtime.inventory = lambda: {'a': True}
@@ -275,13 +277,13 @@ class ProbePriority(unittest.TestCase):
             limit=DispatchLimit(root/'dispatch');limit.set_limit(2)
             slots=[limit.try_acquire(),limit.try_acquire()]
             try:
-                with sqlite3.connect(root/'queue.db') as db:
+                with closing(sqlite3.connect(root/'queue.db')) as db, db:
                     db.execute("DELETE FROM requests")
                     db.execute("DELETE FROM official_jobs")
                     db.execute("DELETE FROM conversation_turns")
                     for i in range(55):
                         rid='job-'+str(i)
-                        db.execute("INSERT INTO requests VALUES(?,'a',?,NULL,'queued',NULL)",(rid,i))
+                        db.execute("INSERT INTO requests(request_id,account_key,created,finished,status,note) VALUES(?,'a',?,NULL,'queued',NULL)",(rid,i))
                         db.execute("INSERT INTO official_jobs(request_id,reason,conversation_id,native_before,readiness_probe,no_retry,started,queue_wait_ms) VALUES(?,NULL,?,NULL,0,1,NULL,NULL)",(rid,rid))
                         db.execute("INSERT INTO conversation_turns VALUES(?,'question','[]',?)",(rid,rid))
                         db.execute("INSERT INTO conversations VALUES(?,0,NULL)",(rid,))
@@ -298,7 +300,7 @@ class ProbePriority(unittest.TestCase):
                     self.assertFalse(pool.has_concurrency(db))
                 self.assertEqual(limit.status()['active'],2)
                 pool.set_concurrency(50)
-                with sqlite3.connect(root/'queue.db') as db:
+                with closing(sqlite3.connect(root/'queue.db')) as db, db:
                     db.execute("UPDATE requests SET status='completed' WHERE request_id=?",(next(r['request_id'] for r in claims if r),))
                 self.assertIsNotNone(pool.claim())
             finally:
@@ -307,7 +309,7 @@ class ProbePriority(unittest.TestCase):
     def test_same_conversation_never_runs_twice(self):
         with tempfile.TemporaryDirectory() as d:
             pool=self.make_pool(Path(d)/'queue.db')
-            with sqlite3.connect(Path(d)/'queue.db') as db:
+            with closing(sqlite3.connect(Path(d)/'queue.db')) as db, db:
                 db.execute("UPDATE official_jobs SET conversation_id='b',readiness_probe=0")
             self.assertIsNotNone(pool.claim())
             self.assertIsNone(pool.claim())

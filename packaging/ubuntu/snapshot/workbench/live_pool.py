@@ -617,16 +617,19 @@ class RealPool:
                                   LEFT JOIN official_account_blocks b ON b.account_key=(SELECT account_key FROM requests WHERE request_id=j.request_id)
                                   WHERE j.request_id=?""",(request_id,)).fetchone()
             metric=db.execute('SELECT first_text_ms,total_ms,token_count FROM request_metrics WHERE request_id=?',(request_id,)).fetchone()
-            attempts=[dict(a) for a in db.execute("""SELECT ordinal,status,reason,submitted,started,finished,total_ms,
-                         CASE WHEN status!='completed' THEN response END AS response
-                         FROM official_attempts WHERE request_id=? ORDER BY ordinal""",(request_id,))]
+            attempts=[dict(a) for a in db.execute("""SELECT a.ordinal,p.account_key,a.status,a.reason,a.submitted,a.started,a.finished,a.total_ms,
+                         CASE WHEN a.status!='completed' THEN a.response END AS response
+                         FROM official_attempts a LEFT JOIN official_attempt_accounts p USING(request_id,ordinal)
+                         WHERE a.request_id=? ORDER BY a.ordinal""",(request_id,))]
         result = dict(row)
         result['diagnostic'] = dict(diagnostic) if diagnostic else None
         if official:
+            from official_runtime import individual_quota_notice
             from gemini_image_input import CHANNEL as image_channel
             from gemini_effort import ADVANCED_MODELS
             result.update({name:official[name] for name in ('conversation_id','queue_wait_ms','model')})
             result['channel']=image_channel if official['channel']==image_channel else 'official_antigravity_cli'
+            result['attempts']=attempts
             if official['model'] in ADVANCED_MODELS:
                 result['reason']=official['reason']
             if official['requested_model']:
@@ -636,11 +639,15 @@ class RealPool:
                                         'reason':official['fallback_reason']})
             if result['channel']==image_channel:result['reason']=official['reason']
             else:
-                result['attempts']=attempts
                 result['reauthorization']=self.official.reauth.view(
                     {**result,'official_reason':official['reason'],'attachments':official['attachments'],
                      'block_reason':official['block_reason'],'block_created':official['block_created'],
                      'first_text_ms':metric['first_text_ms'] if metric else None},attempts,official['reauth_state'])
+            if result['status']=='completed' and individual_quota_notice(result['response']):
+                result.update(status='failed',reason='quota_or_rate_limit',response=None,
+                              note='原账号返回额度耗尽提示，未取得模型答案。原请求未重发。')
+                if attempts and attempts[-1]['status']=='completed':
+                    attempts[-1].update(status='failed',reason='quota_or_rate_limit')
         if metric:result.update(dict(metric))
         result['images'] = ['/api/gemini-images/'+request_id+'/'+str(image['position']) for image in images]
         result['image_status'] = dict(image_status) if image_status else None
@@ -1676,6 +1683,6 @@ class RealPool:
             raise Conflict('没有同时满足登录、浏览器和用量条件的 Gemini 账号，请先核对账号。')
         return min(candidates)[2]
 
-    def generate(self, account, prompt, request_id, items, attachments=None, conversation_id=None, model=None, *, retry_policy=None, effort=None, fallback_model=None):
+    def generate(self, account, prompt, request_id, items, attachments=None, conversation_id=None, model=None, *, retry_policy=None, effort=None, fallback_model=None, public_request=False):
         return self.official.generate(account,prompt,request_id,items,attachments,conversation_id,model,
-                                      retry_policy=retry_policy,effort=effort,fallback_model=fallback_model)
+                                      retry_policy=retry_policy,effort=effort,fallback_model=fallback_model,public_request=public_request)

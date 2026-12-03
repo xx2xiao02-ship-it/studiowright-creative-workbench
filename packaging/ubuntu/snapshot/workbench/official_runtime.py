@@ -12,6 +12,16 @@ TEMPORARY_LAUNCH_FAILURE='temporary_cli_launch_failure'
 AUTH_UNSENT='authorization_required_unsent'
 BAD_REPLY='confirmed_bad_reply'
 INCOMPLETE_REPLY='confirmed_incomplete_reply'
+INDIVIDUAL_QUOTA_NOTICE = re.compile(
+    r"(?:⚠\ufe0f?\s*)?Individual quota reached\. Please upgrade your subscription to increase your limits\."
+    r"(?:\s+Resets in (?:[0-9]+[dhms]\s*)+\.)?", re.I)
+ACCOUNT_QUOTA_ERROR = re.compile(
+    r"\bindividual quota (?:reached|exhausted)\b|\b(?:per[- ](?:user|account)|user|account) quota (?:is |has been )?(?:reached|exceeded|exhausted)\b", re.I)
+
+
+def individual_quota_notice(response):
+    return isinstance(response, str) and INDIVIDUAL_QUOTA_NOTICE.fullmatch(response.strip()) is not None
+
 _REFUSALS=frozenset({
     '身为一个语言模型我没办法提供这方面的帮助',
     '我只是一个语言模型不具备这方面的信息或能力因此没法帮到你',
@@ -322,6 +332,8 @@ class OfficialRuntime:
             and reason=='provider_unavailable' and 'No capacity available for model ' in provider_error
             and 'UNAVAILABLE' in provider_error and re.search(r'\b503\b',provider_error))
         result['returncode']=rc
+        if explicit_failure and reason=='quota_or_rate_limit' and not chunks and ACCOUNT_QUOTA_ERROR.search(provider_error):
+            result['account_quota_refused']=True
         if recovered and success:
             result.update(completion_source=RECOVERED,provider_warning='recovered_capacity_503')
         # Set only for a terminal CLI receipt, after that process has exited.

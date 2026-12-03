@@ -33,7 +33,7 @@
 
 错误响应都含 `error`。Gemini 无法按指定型号派发时，回执还包含可供程序读取的 `code` 和 `availability`。收到连接超时、`502`、`503` 或 `unknown` 时，不能根据结果不明重发生成。
 
-提交前读取账号池如果遇到临时连接故障、超时或后端暂时不可用，StudioWright 会自动重新读取一次。两次都失败时会返回「现有账号池暂不可读取」，这次提交不会入队。这个读取与模型重试独立，`retry_policy: never` 仍会禁止模型重试。
+提交前读取账号池如果遇到临时连接故障、超时或后端暂时不可用，StudioWright 会自动重新读取一次。两次都失败时会返回「现有账号池暂不可读取」，这次提交不会入队。账号池读取与后续模型调度独立。
 
 **Python 公共准备 · 先设置 STUDIOWRIGHT_API_KEY**
 
@@ -82,7 +82,7 @@ print(submission["request_id"], submission["model"], submission.get("fallback"))
 识图沿用图片上传回执。识图接口和只校验接口都接受 `effort` 与 `fallback_model`。
 
 
-容量不足的受控重试：文字和识图收到明确的容量不足 503 结束回执且没有任何回复时，可沿用原账号和原请求编号有限重试。文字续聊传 `account: "auto"` 时，优先使用当前账号。发送前确认它不可用，或本轮明确收到额度拒绝且没有开始回复，工作台可用同一对话和请求编号改派开通同一型号及档位的账号。接续时优先保留最近完成的问答，并摘录较早明确的要求及确认过的方案。固定账号、`retry_policy: "never"` 及附件任务沿用各自的派发规则。多轮文字已开始回复或结果待确认时保留原回执，禁止重复发送。
+公共 Gemini 接口的文字、续聊和识图遇到明确的单账号额度耗尽时，会用同一请求编号改派给开通相同型号和档位的可用账号，最多追加三次尝试。显式账号用于选择首个账号，续聊优先使用当前会话账号。文字接续沿用同一会话，带上最近完成的问答和较早确认的要求及方案。识图复用已经登记的原附件。查询原编号始终返回这一条业务请求，`attempts` 可区分各次账号尝试。
 
 若 CLI 曾报告容量不足 503，但后续在同一原生对话中给出明确的完整回复结束标记，且流式文字与最终全文逐字一致，后台确认 `completed`，并在说明及原始调用回执保留“早期容量503已恢复”的记录。仅有文字、没有完整结束证据，或出现后续错误、对话不符、进程中止时，不据此确认成功。历史记录的核对恢复不会创建新请求或增加尝试次数。
 
@@ -92,7 +92,7 @@ Gemini CLI 账号池默认总并发 50，可在操作台 Gemini 卡下设置 1�
 
 管理员可在工作台状态目录的 `gemini-execution.json` 配置 `text_total_seconds`、`image_total_seconds`、`idle_seconds`、`probe_total_seconds`、`probe_idle_seconds`，数值须为 1～3600 秒。业务默认 600/600/240 秒；验活默认总计 180 秒、无进展 120 秒。配置仅对下一次调用生效。
 
-需要关闭某条 Gemini 文字或识图请求的自动重试时，可在请求体传 `"retry_policy": "never"`。两条通道均不再预留或发起额外尝试；该字段省略时沿用原有策略。同一请求编号重查时保持参数一致。
+公共 Gemini 接口继续接受 `"retry_policy": "never"`。它不会关闭算力中心内部对明确单号额度拒绝的同型号接续。公共接口遇到结果未知时按原编号查回，保留部分答案。单号额度耗尽提示会作为拒绝处理；如果没有可用账号，最终返回失败。
 
 **`POST /api/conversations`** · 传 title，返回对话 id。
 
@@ -155,7 +155,7 @@ Google Antigravity 于 2026 年 11 月 30 日移除 Gemini 3.8 Flash。算力中
 
 接着问时沿用 `conversation_id`，为新消息生成新的请求编号。需要允许同档换号时传 `account: "auto"`。查回复用下方「结果与下载」中的 Gemini 查询接口。
 
-确认未发送时，临时启动故障可在原账号和原请求编号下重试一次。识图或视频抽帧在建立 Gemini 会话时超时（`protocol_timeout_2`），且图片尚未发送，也适用这条规则。`retry_policy: "never"` 会关闭这次重试。收到部分回复或结果不明时，按原请求编号查询。`attempts` 记录每次尝试的状态、原因和耗时。
+收到部分回复、会话启动超时或结果不明时，查询原请求编号。`attempts` 记录每次尝试的账号、状态、原因和耗时。
 
 **复制文字请求 · 实际发送**
 
@@ -329,7 +329,7 @@ print(result["request_id"], result["model"])
 
 **`POST /api/real-pool/uploads/{请求编号}/{序号}/{扩展名}`** · 传图片原始字节。序号从 0 开始；返回 index、extension、sha256。
 
-**`POST /api/real-pool/image-analysis`** · 传 account: "auto"、prompt、attachments（上传回执数组），请求头沿用上传路径中的编号。返回 request_id、status 和 conversation_id。
+**`POST /api/real-pool/image-analysis`** · 传 account: "auto"、prompt、attachments（上传回执数组），可选 Hydrogen 的完整 `model` 和匹配的 `effort`。请求头沿用上传路径中的编号。返回 request_id、status 和 conversation_id。
 
 可传 1～4 张 JPG、PNG、WebP，单张最多 8 MiB、合计 16 MiB、单张不超过 2400 万像素。只校验时用 `POST /api/real-pool/image-analysis-validate`，参数相同，返回 `valid`、`submitted: false` 和 `image_count`。
 
