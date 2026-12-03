@@ -233,16 +233,21 @@ async def candidate(account):
             native = [win for win in windows if win['id'] == known.get('window_id')
                       and win['workspace'] == known.get('workspace')]
             if len(fixed) == len(native) == 1:
-                if len(tabs) == 2 and len(windows) == 1 and gemini_tab(fixed[0].get('url', '')):
-                    replacement = [tab for tab in pages if tab_is_project(tab, known.get('project_url'))]
-                    if len(replacement) == 1:
-                        fixed = [dict(replacement[0], recovery_alongside=True)]
                 pages, windows = fixed, native
         if len(windows) != 1:
             raise ValueError('unique')
-        if len(pages) > 1 and all(tab.get('url') in FLOW_HOME_URLS for tab in tabs):
+        if len(pages) > 1 and len(pages) == len(tabs):
+            homes = [tab for tab in tabs if tab.get('url') in FLOW_HOME_URLS]
+            if len(homes) == len(tabs):
+                selected = min(homes, key=lambda tab: tab['id'])
+            elif len(homes) == len(tabs) - 1 and known and known.get('binding_state') == 'verified':
+                selected = next(tab for tab in tabs if tab not in homes)
+                if not tab_is_project(selected, known.get('project_url')):
+                    raise ValueError('unique')
+            else:
+                raise ValueError('unique')
             # Recover in one home and keep the others until the project is verified.
-            pages = [dict(min(pages, key=lambda tab: tab['id']), recovery_home=True)]
+            pages = [dict(selected, recovery_home=True)]
         if len(pages) != 1:
             raise ValueError('unique')
     page,win = pages[0],windows[0]
@@ -544,25 +549,64 @@ async def reopen_alongside_gemini(account, current, page, endpoint, binding, act
             raise ValueError('binding')
         windows = await asyncio.to_thread(focus_call, 'List', pid)
         tabs = await asyncio.to_thread(_pages, key, pid, port, include_non_flow=True)
-        if (len(windows) != 1 or windows[0].get('id') != current['window_id']
-                or windows[0].get('workspace') != current['workspace']
-                or [(tab['id'], tab['url']) for tab in tabs] != [(page['id'], page['url'])]):
+        original = [win for win in windows if (win['id'], win['workspace']) ==
+                    (current['window_id'], current['workspace'])]
+        if len(original) != 1 or not any((tab['id'], tab['url']) == (page['id'], page['url']) for tab in tabs):
             raise ValueError('unique')
-        created = await command(ws, 'Target.createTarget', {'url': binding['project_url'], 'background': True})
-        target_id = created['targetId']
-        actions.append('reopen_project_in_new_tab')
-        chrome = await command(ws, 'Browser.getWindowForTarget', {'targetId': target_id})
-        if chrome.get('windowId') != binding['chrome_window']:
-            raise ValueError('binding')
+        project = binding['project_url']
+        destination = original[0]
+        if len(tabs) == len(windows) == 1:
+            created = await command(ws, 'Target.createTarget', {'url': project, 'background': True})
+            target_id = created['targetId']
+            actions.append('reopen_project_in_new_tab')
+            chrome = await command(ws, 'Browser.getWindowForTarget', {'targetId': target_id})
+            chrome_id = chrome.get('windowId')
+            if chrome_id != binding['chrome_window']:
+                raise ValueError('binding')
+        elif len(tabs) == 2 and len(windows) <= 2:
+            spare = next(tab for tab in tabs if tab['id'] != page['id'])
+            target_id = spare['id']
+            chrome = await command(ws, 'Browser.getWindowForTarget', {'targetId': target_id})
+            chrome_id = chrome.get('windowId')
+            if type(chrome_id) is not int or (chrome_id == binding['chrome_window']) != (len(windows) == 1):
+                raise ValueError('binding')
+            if len(windows) == 2:
+                destination = next(win for win in windows if win != original[0])
+            if spare['url'] == 'about:blank':
+                await open_project_in_blank_tab(account, current, spare, project, actions)
+            elif not (tab_is_project(spare, project) or flow_project_redirect(spare['url'], project)
+                      or google_login_page(spare['url'])):
+                raise ValueError('unique')
+        else:
+            raise ValueError('unique')
 
+    current = dict(current, page_target=target_id, window_id=destination['id'], workspace=destination['workspace'])
     for _ in range(16):
-        await asyncio.sleep(.5)
         tabs = await asyncio.to_thread(_pages, key, pid, port, include_non_flow=True)
         opened = next((tab for tab in tabs if tab['id'] == target_id), None)
-        if opened and (tab_is_project(opened, binding['project_url'])
-                       or google_login_page(opened['url']) or flow_project_redirect(opened['url'], binding['project_url'])):
-            return dict(current, page_target=target_id), dict(opened, recovery_alongside=True), page_endpoint(opened, port)
+        if opened and (tab_is_project(opened, project)
+                       or google_login_page(opened['url']) or flow_project_redirect(opened['url'], project)):
+            return current, dict(opened, recovery_chrome_window=chrome_id), page_endpoint(opened, port)
+        await asyncio.sleep(.5)
     raise ValueError('project')
+
+
+async def open_project_in_blank_tab(account, current, page, project, actions):
+    import websockets
+
+    endpoint = page_endpoint(page, current['port'])
+    async with websockets.connect(endpoint, open_timeout=2, close_timeout=1, max_size=65536) as ws:
+        frame = (await command(ws, 'Page.getFrameTree'))['frameTree']['frame']
+        empty = await evaluate(ws, "location.href === 'about:blank' && document.body?.innerHTML.trim() === ''")
+        projects, _ = await asyncio.to_thread(guard_live, account)
+        latest = (await command(ws, 'Page.getFrameTree'))['frameTree']['frame']
+        if (empty is not True or frame['url'] != 'about:blank' or latest != frame
+                or project.rsplit('/', 1)[-1] not in projects):
+            raise ValueError('unique')
+        result = await command(ws, 'Page.navigate', {'url': project, 'frameId': frame['id']})
+        actions.append('reopen_project_in_blank_tab')
+        if result.get('errorText'):
+            raise ValueError('project')
 
 
 async def repair(account, initial, actions, safe_only=False, reset_draft=False, auto_reset_draft=False,
@@ -593,7 +637,7 @@ async def repair(account, initial, actions, safe_only=False, reset_draft=False, 
         project = None
     home_url = page['url'] if page['url'] in FLOW_HOME_URLS else None
     redirected = bool(owned_binding and flow_project_redirect(page['url'], old['project_url']))
-    if redirected and 'reopen_project_in_new_tab' in actions:
+    if redirected and 'recovery_chrome_window' in page:
         return 'flow_landing', None
     if redirected or (home_url and owned_binding):
         project = old['project_url']
@@ -606,7 +650,7 @@ async def repair(account, initial, actions, safe_only=False, reset_draft=False, 
     try:
         async with websockets.connect(endpoint,open_timeout=2,close_timeout=1,max_size=65536) as ws:
             current['chrome_window'] = (await command(ws,'Browser.getWindowForTarget',{'targetId':current['page_target']}))['windowId']
-            if page.get('recovery_alongside') and (not owned_binding or current['chrome_window'] != old['chrome_window']):
+            if 'recovery_chrome_window' in page and current['chrome_window'] != page['recovery_chrome_window']:
                 return 'binding', None
             if redirected or home_url:
                 if redirected and any(old.get(key) != value for key, value in current.items()):
