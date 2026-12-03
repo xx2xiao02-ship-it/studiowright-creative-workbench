@@ -171,7 +171,7 @@
   "workbench/music_readiness.py": "a38a7bb28c9e7a89671ee94025ecb921eee2e479d3edde4e5b884d8aba2f85a3",
   "workbench/music_recovery.py": "c844e9bd0acddf70009c9cdde939efbf2922af0646ee7147602e1b9da3351066",
   "workbench/music_tag_backfill.py": "afe7016099da6b1b90f2a67533e80c5cde6f6021d4b1f786633c06d86ecee829",
-  "workbench/official_pool.py": "79331f48dd4fc1662087a8c94ceb1ffd37aa57604e0a5fdf2750e796f84e085e",
+  "workbench/official_pool.py": "b304e99d8e933ae3dc49c1569c8021a0ce48b43052b76fa6c21c9cb7012243b4",
   "workbench/official_quota.py": "6ea08544162902260b2d8a2cd3a6443d73f61cfa5d8008ec76674750a0025283",
   "workbench/official_reauth.py": "f0fb424e49b6b31f99fb31ab61c12c8f65595720ba3a6419fcfe5d01b38a10b1",
   "workbench/official_runtime.py": "edf3711802d843937300883e914e572b537bc9858cb7f6b83674a26fbb4b2446",

@@ -209,7 +209,7 @@ class OfficialPool:
               CREATE TABLE IF NOT EXISTS official_account_blocks(account_key TEXT PRIMARY KEY,reason TEXT NOT NULL,created REAL NOT NULL);
               CREATE TABLE IF NOT EXISTS official_attempts(
                 request_id TEXT NOT NULL REFERENCES requests(request_id),
-                ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 1 AND 4), status TEXT NOT NULL,
+                ordinal INTEGER NOT NULL CHECK(ordinal >= 1), status TEXT NOT NULL,
                 reason TEXT, submitted INTEGER, started REAL NOT NULL, finished REAL, total_ms REAL,
                 PRIMARY KEY(request_id,ordinal));
               CREATE TABLE IF NOT EXISTS official_attempt_accounts(
@@ -219,11 +219,11 @@ class OfficialPool:
             if 'response' not in {row['name'] for row in db.execute('PRAGMA table_info(official_attempts)')}:
                 db.execute('ALTER TABLE official_attempts ADD COLUMN response TEXT')
             schema=db.execute("SELECT sql FROM sqlite_master WHERE name='official_attempts'").fetchone()[0]
-            if 'ordinal IN (1,2)' in schema:
+            if re.search(r'ordinal\s+(?:IN\s*\(\s*1\s*,\s*2\s*\)|BETWEEN\s+1\s+AND\s+4)',schema,re.I):
                 db.executescript('''BEGIN IMMEDIATE;
                     CREATE TABLE official_attempts_v2(
                         request_id TEXT NOT NULL REFERENCES requests(request_id),
-                        ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 1 AND 4),status TEXT NOT NULL,
+                        ordinal INTEGER NOT NULL CHECK(ordinal >= 1),status TEXT NOT NULL,
                         reason TEXT,submitted INTEGER,started REAL NOT NULL,finished REAL,total_ms REAL,response TEXT,
                         PRIMARY KEY(request_id,ordinal));
                     INSERT INTO official_attempts_v2 SELECT request_id,ordinal,status,reason,submitted,started,finished,total_ms,response FROM official_attempts;
@@ -316,7 +316,7 @@ class OfficialPool:
                 db.execute('ROLLBACK'); return False
             previous=db.execute("SELECT ordinal,status FROM official_attempts WHERE request_id=? ORDER BY ordinal DESC LIMIT 1",
                                (job['request_id'],)).fetchone()
-            if (not previous or previous['status']!='running' or previous['ordinal']>=MAX_TIMEOUT_ATTEMPTS
+            if (not previous or previous['status']!='running' or (not public and previous['ordinal']>=MAX_TIMEOUT_ATTEMPTS)
                     or previous['ordinal']!=job.get('ordinal',previous['ordinal'])):
                 db.execute('ROLLBACK'); return False
             account=candidates[0]; now=time.time()
@@ -982,7 +982,7 @@ class OfficialPool:
                     if switched:
                         previous=db.execute("SELECT MAX(ordinal) FROM official_attempts WHERE request_id=?",
                                             (row['request_id'],)).fetchone()[0]
-                        if not previous or previous>=MAX_TIMEOUT_ATTEMPTS:
+                        if not previous or (not row['public_request'] and previous>=MAX_TIMEOUT_ATTEMPTS):
                             db.execute("UPDATE requests SET status='failed',finished=?,note='额度切换次数已达上限，未继续重试。' WHERE request_id=?",
                                        (time.time(),row['request_id']))
                             db.execute('UPDATE official_jobs SET reason=? WHERE request_id=?',('switch_limit',row['request_id']))

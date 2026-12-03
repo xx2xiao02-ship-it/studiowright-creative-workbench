@@ -38,10 +38,10 @@ class PublicGeminiFailover(unittest.TestCase):
         self.official.runtime = self.runtime
         self.official.account_quotas = lambda keys: {}
         self.official.priority_order = list
-        sources = Mock()
-        sources.snapshot.return_value = {'real_accounts': {'available': True,
+        self.sources = Mock()
+        self.sources.snapshot.return_value = {'real_accounts': {'available': True,
             'items': [{'key': 'flow-account-' + key} for key in (A, B)]}}
-        upstream = self.serve(make_handler(sources, real_pool=self.pool))
+        upstream = self.serve(make_handler(self.sources, real_pool=self.pool))
         self.gateway = self.serve(handler_for(SimpleNamespace(allows=lambda key: key=='fixture-key'),
                                              upstream_port=upstream.server_port))
 
@@ -192,4 +192,24 @@ class PublicGeminiFailover(unittest.TestCase):
         self.assertEqual((value['status'],value['reason'],value['response']),
                          ('failed','quota_or_rate_limit',None))
         self.assertEqual(len(value['attempts']),1)
+        self.assertIsNone(self.official.claim())
+
+    def test_public_quota_switch_uses_remaining_accounts_after_four_attempts(self):
+        accounts = tuple(char * 64 for char in 'abcdef')
+        self.sources.snapshot.return_value['real_accounts']['items'] = [
+            {'key': 'flow-account-' + key} for key in accounts]
+        self.runtime.inventory = lambda: dict.fromkeys(accounts,True)
+        self.runtime.text_models = lambda: {key:{MODEL} for key in accounts}
+        self.runtime.run.side_effect = [
+            *({'submitted':True,'status':'completed','response':QUOTA} for _ in accounts[:-1]),
+            {'submitted':True,'status':'completed','response':'answer','native':NATIVE_B},
+        ]
+        conversation = self.request('/api/conversations', {'title':'fixture full pool'})['id']
+        rid,_ = self.submit_text(conversation,'six eligible accounts')
+        for _ in accounts:
+            self.turn()
+        value = self.result(rid)
+        self.assertEqual((value['status'],value['response']),('completed','answer'))
+        self.assertEqual([attempt['account_key'] for attempt in value['attempts']],list(accounts))
+        self.assertEqual(len(set(attempt['ordinal'] for attempt in value['attempts'])),len(accounts))
         self.assertIsNone(self.official.claim())
