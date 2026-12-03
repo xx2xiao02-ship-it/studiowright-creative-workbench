@@ -194,7 +194,8 @@ function renderGeminiAttempts(attempts) {
     const previousAccount = attempts[index - 1]?.account_key;
     const switched = previousAccount && attempt.account_key && attempt.account_key !== previousAccount;
     const label = attempt.ordinal > 1 ? `第 ${attempt.ordinal} 次尝试` : '首次尝试';
-    const account = accounts.get(attempt.account_key) || (attempt.account_key ? '账号名称未找到' : '账号未记录');
+    const account = attempt.account_label || accounts.get(attempt.account_key) ||
+      (attempt.account_key ? '账号名称未找到' : '账号未记录');
     const reason = attempt.reason ? reasons[attempt.reason] || '调用未完成' : attempt.status === 'failed' || attempt.status === 'unknown' ? '未收到可核对的结果' : '';
     const detail = [label, account, switched ? '已换号' : '', statuses[attempt.status] || '状态待核对', reason,
       attempt.submitted === 0 ? '未发送' : '', typeof attempt.total_ms === 'number' ? (attempt.total_ms / 1000).toFixed(2) + ' 秒' : ''].filter(Boolean).join(' · ');

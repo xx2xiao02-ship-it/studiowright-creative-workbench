@@ -40,6 +40,9 @@ test('Gemini attempt history shows the actual switch and preserves missing accou
   assert.match(html, /第 2 次尝试 · b@example\.com · 已换号 · 失败 · 需要 Google 额外核验 · 未发送/);
   assert.match(html, /第 3 次尝试 · b@example\.com · 成功/);
   assert.match(html, /第 4 次尝试 · 账号未记录/);
+  context.state.snapshot = null;
+  const early = context.renderGeminiAttempts([{ordinal:1,account_key:'a',account_label:'a@example.com',status:'completed'}]);
+  assert.match(early, /首次尝试 · a@example\.com · 成功/);
 });
 
 test('automatic Gemini chats only offer models with an eligible account', () => {

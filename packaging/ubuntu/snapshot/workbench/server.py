@@ -1934,10 +1934,20 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
                     return self.json_response(404, {"error":"没有找到该请求。"})
                 with real_pool.connection() as db:
                     turn = db.execute("SELECT prompt FROM conversation_turns WHERE request_id=?", (request_id,)).fetchone()
+                attempts = record.get('attempts', [])
+                if attempts:
+                    try:
+                        accounts = (real_pool.official.runtime.settings() or {}).get('accounts', {})
+                    except (OSError, ValueError, TypeError):
+                        accounts = {}
+                    for attempt in attempts:
+                        account = accounts.get(attempt['account_key'])
+                        if isinstance(account, dict) and isinstance(account.get('email'), str):
+                            attempt['account_label'] = account['email']
                 return self.json_response(200, {
                     **{field: record.get(field) for field in ('request_id', 'status', 'response', 'note', 'model')},
                     'prompt': turn['prompt'] if turn else None,
-                    'attempts': record.get('attempts', []),
+                    'attempts': attempts,
                 })
             elif real_pool and self.path in ('/api/real-pool/activity','/api/real-pool/activity?include_checks=0'):
                 result = real_pool.request_history(include_checks=not self.path.endswith('?include_checks=0'))

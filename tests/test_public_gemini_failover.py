@@ -36,6 +36,8 @@ class PublicGeminiFailover(unittest.TestCase):
         self.addCleanup(self.pool.close)
         self.official = self.pool.official
         self.runtime = SimpleNamespace(inventory=lambda: {A: True, B: True},
+                                       settings=lambda: {'accounts': {A: {'email': 'a@example.com'},
+                                                                      B: {'email': 'b@example.com'}}},
                                        text_models=lambda: {A: {MODEL}, B: {MODEL}}, run=Mock())
         self.official.runtime = self.runtime
         self.official.account_quotas = lambda keys: {}
@@ -169,6 +171,8 @@ class PublicGeminiFailover(unittest.TestCase):
         self.assertEqual((detail['prompt'], detail['response']), ('what color', 'red'))
         self.assertEqual([(a['account_key'], a['reason']) for a in detail['attempts']],
                          [(A, 'quota_or_rate_limit'), (B, None)])
+        self.assertEqual([a['account_label'] for a in detail['attempts']], ['a@example.com', 'b@example.com'])
+        self.assertNotIn('account_label', self.result(rid)['attempts'][0])
         self.assertEqual([c[0] for c in calls],[A,B])
         self.assertEqual(calls[0][1],calls[1][1])
         self.assertEqual([c[2].name for c in calls],[rid+'.json',rid+'.attempt-2.json'])
