@@ -12,6 +12,17 @@ function load(name, context) {
   vm.runInContext(match[0], context);
 }
 
+test('Gemini account heading shows its verified membership separately from availability', () => {
+  const context = vm.createContext({});
+  for (const name of ['esc', 'geminiAccountHeading']) load(name, context);
+  const heading = context.geminiAccountHeading;
+  assert.equal(heading({gemini:'verified',gemini_subscription_tier:'Google AI Pro'}),
+    '<span>Gemini <small>· Google AI Pro</small></span>');
+  assert.equal(heading({gemini:'verified'}), '<span>Gemini</span>');
+  assert.equal(heading({gemini:'unlinked',gemini_subscription_tier:'Google AI Pro'}), '<span>Gemini</span>');
+  assert.equal(heading({gemini:'verified',gemini_removed:true,gemini_subscription_tier:'Google AI Pro'}), '<span>Gemini</span>');
+});
+
 test('Gemini history names stored models and thinking tiers without guessing missing models', () => {
   const context = vm.createContext({chatEffortLabels:{low:'低',medium:'中',high:'高',xhigh:'超高'}});
   load('geminiRecordModelLabel', context);

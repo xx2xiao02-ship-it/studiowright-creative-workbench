@@ -31,6 +31,7 @@ class GeminiPoolRemovalTest(unittest.TestCase):
             config['accounts'][other] = {'root': str(other_root), 'email': other_email}
             for item in config['accounts'].values():
                 item['advanced_text_models'] = ['gemini-4-hydrogen-medium']
+            config['accounts'][KEY]['subscription_tier'] = 'g1-pro-tier'
             runtime.config.write_text(json.dumps(config))
             original_config = runtime.config.read_bytes()
             items = [{'email': email, 'key': 'flow-account-' + key, 'flow_login': 'verified'}
@@ -46,6 +47,9 @@ class GeminiPoolRemovalTest(unittest.TestCase):
                     return {'real_accounts': accounts}
 
                 handler = make_handler(SimpleNamespace(snapshot=snapshot), real_pool=pool, coordinator=object())
+                verified, unknown_tier = snapshot()['real_accounts']['items']
+                self.assertEqual(verified['gemini_subscription_tier'], 'Google AI Pro')
+                self.assertNotIn('gemini_subscription_tier', unknown_tier)
                 with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
                     thread = threading.Thread(target=server.serve_forever, daemon=True)
                     thread.start()
@@ -88,6 +92,7 @@ class GeminiPoolRemovalTest(unittest.TestCase):
                         self.assertEqual([row['account_key'] for row in channel['accounts']], [other])
                         self.assertEqual(channel['account_order'], [other])
                         self.assertTrue(snapshot()['real_accounts']['items'][0]['gemini_removed'])
+                        self.assertNotIn('gemini_subscription_tier', snapshot()['real_accounts']['items'][0])
                         self.assertEqual(snapshot()['real_accounts']['items'][0]['flow_login'], 'verified')
                         self.assertEqual(pool.conversation(saved['conversation_id'])['turns'][0]['response'], 'saved reply')
                         self.assertEqual((cli / 'antigravity-oauth-token').read_text(), credential)

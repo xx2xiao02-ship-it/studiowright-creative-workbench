@@ -20,6 +20,11 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 
 ACCOUNT = re.compile(r'[0-9a-f]{64}\Z')
+OFFICIAL_GEMINI_SUBSCRIPTIONS = {
+    'g1-plus-tier': 'Google AI Plus',
+    'g1-pro-tier': 'Google AI Pro',
+    'g1-ultra-tier': 'Google AI Ultra',
+}
 UPLOAD_LIMIT = 100 * 1024 * 1024
 UPLOAD_TYPES = {'jpg', 'jpeg', 'png', 'webp', 'mp4', 'mov', 'webm', 'pdf'}
 NETWORK_ERRORS = frozenset(('SSLError', 'Timeout', 'TimeoutError', 'ConnectTimeout', 'ReadTimeout',
@@ -349,6 +354,10 @@ class RealPool:
                             gemini_channel=status['channel'], gemini_auto_state='eligible' if official.get('dispatch_eligible') else official.get('restriction', 'authorization_not_ready'),
                             gemini_model_options=text_model_options(official.get('advanced_text_models',())),
                             keepalive_state='not_required', keepalive_note='官方调用不使用网页保活；手动暂停和官方通道未确认限制保留。')
+                enrolled = registered.get(account)
+                tier = enrolled.get('subscription_tier') if isinstance(enrolled, dict) else None
+                if item['gemini'] == 'verified' and isinstance(tier, str) and tier in OFFICIAL_GEMINI_SUBSCRIPTIONS:
+                    item['gemini_subscription_tier'] = OFFICIAL_GEMINI_SUBSCRIPTIONS[tier]
                 with self.connection() as db:
                     pref=db.execute('SELECT gemini_enabled FROM account_preferences WHERE account_key=?',(account,)).fetchone()
                     item['gemini_enabled']=not pref or pref[0] != 0
