@@ -102,12 +102,12 @@ class SelectiveReadiness(unittest.TestCase):
                 self.assertEqual(state, expected)
                 self.assertEqual(read.call_count, attempts)
 
-    def test_auto_recovery_refreshes_stale_credits_for_ready_idle_accounts(self):
+    def test_auto_recovery_refreshes_credits_for_ready_idle_accounts_after_rebind_or_stale_read(self):
         common=dict(email='fixture@example.invalid',flow_login='verified',
                     flow_page_incident=None,flow_risk_known=True,flow_risk_paused=False,
                     flow_pacing_known=True,flow_cooling=False,flow_balance_fresh=False)
         profiles = ('cleaned', 'returned', 'partial', 'untouched', 'fresh', 'busy', 'paused', 'remote', 'review')
-        accounts=[dict(common,profile=p,key='flow-account-'+p,flow_balance_fresh=p=='fresh',
+        accounts=[dict(common,profile=p,key='flow-account-'+p,flow_balance_fresh=p in ('fresh', 'returned'),
                        flow_risk_paused=p=='paused') for p in profiles]
         state = {'tasks': [], 'remote_logins': [{'profile': 'remote'}],
                  'coordination': {'windows': [{'profile': 'review', 'state': 'needs_verification'}]}}
@@ -129,8 +129,8 @@ class SelectiveReadiness(unittest.TestCase):
                  response(before),
                  response(before),
                  response({'cleaned':{'page':'ok','actions':['close_duplicate']},
-                           'returned':{'page':'ok','actions':['return_to_project']},
-                           'partial':{'page':'binding','actions':['open_browser'],'attempts':3}}),
+                           'returned':{'page':'ok','actions':['return_to_project','rebind']},
+                           'partial':{'page':'binding','actions':['open_browser','rebind'],'attempts':3}}),
                  response(after), response(after), response(after), response(after),
              ]) as run:
             pending = source.flow_readiness()
