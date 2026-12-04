@@ -3,12 +3,14 @@ import io
 import json
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 import uuid
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'packaging/ubuntu/snapshot/workbench'))
 from flow_browser_state import registered_authorization_window
@@ -16,6 +18,53 @@ from gemini_authorization import GeminiAuthorization
 from live_pool import RealPool
 from official_reauth import PROBE_AUTH, authorization_window, close_authorization_tab
 from official_pool import AUTH_UNSENT, OfficialPool, READINESS_PROMPT, READINESS_REPLY
+from gemini_quota_verification import start, status
+
+
+class QuotaVerificationTest(unittest.TestCase):
+    def test_selected_account_uses_its_own_link_and_rechecks_after_callback(self):
+        selected, other = 'a' * 64, 'b' * 64
+        reader = SimpleNamespace(lock=threading.Lock(), verification={'state': 'idle'},
+            runtime=SimpleNamespace(settings=lambda: {'accounts': {selected: {}, other: {}}},
+                                    account=lambda key: {'email': key + '@example.com'}),
+            rows={selected: {'status': 'verification_required'}, other: {'status': 'verification_required'}},
+            verification_links={other: ('other verification link', time.time())})
+
+        def check(key):
+            self.assertEqual(key, selected)
+            if key not in reader.verification_links:
+                reader.verification_links[key] = ('selected verification link', time.time())
+                return {'status': 'verification_required'}
+            return {'status': 'ok'}
+
+        reader.check = Mock(side_effect=check)
+        page = {'id': 'tab', 'url': 'https://developers.google.com/gemini-code-assist/auth/auth_success_gemini'}
+        browser = Mock()
+        browser.pages.return_value = [page]
+        with patch('gemini_quota_verification.threading.Thread') as worker, \
+                patch('gemini_quota_verification.open_tab', return_value=(browser, 'tab')) as opened:
+            result = start(reader, selected)
+            self.assertEqual((result['state'], result['total'], result['account_key']), ('starting', 1, selected))
+            kwargs = worker.call_args.kwargs
+            kwargs['target'](*kwargs['args'])
+        opened.assert_called_once_with(selected, 'selected verification link')
+        self.assertEqual(reader.check.call_count, 2)
+        self.assertEqual((status(reader)['state'], status(reader)['completed']), ('completed', 1))
+
+    def test_google_verification_without_a_link_reports_the_reason(self):
+        selected = 'a' * 64
+        reader = SimpleNamespace(lock=threading.Lock(), verification={'state': 'idle'},
+            runtime=SimpleNamespace(settings=lambda: {'accounts': {selected: {}}},
+                                    account=lambda key: {'email': 'a@example.com'}),
+            rows={selected: {'status': 'verification_required'}}, verification_links={},
+            check=Mock(return_value={'status': 'verification_required'}))
+        with patch('gemini_quota_verification.threading.Thread') as worker, \
+                patch('gemini_quota_verification.open_tab') as opened:
+            start(reader, selected)
+            kwargs = worker.call_args.kwargs
+            kwargs['target'](*kwargs['args'])
+        opened.assert_not_called()
+        self.assertEqual((status(reader)['state'], status(reader)['reason']), ('stopped', 'verification_entry_missing'))
 
 
 class GeminiAuthorizationTest(unittest.TestCase):
@@ -207,7 +256,7 @@ class GeminiAuthorizationTest(unittest.TestCase):
     def test_initial_authorization_uses_verified_browser_without_a_fixed_project(self):
         with tempfile.TemporaryDirectory() as folder:
             registry = Path(folder) / 'desktops.sqlite3'
-            with sqlite3.connect(registry) as db:
+            with closing(sqlite3.connect(registry)) as db, db:
                 db.execute('CREATE TABLE flow_windows(account_key,pid,port,window_id)')
                 db.execute('INSERT INTO flow_windows VALUES(?,?,?,?)', ('account-key', 42, 9300, 13))
             pages = [{'id':'FLOW', 'url':'https://flow.google.com/'}]

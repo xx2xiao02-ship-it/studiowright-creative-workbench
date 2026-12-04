@@ -54,6 +54,8 @@ let projectMaterialLoading = false;
 let projectActions = new Map();
 let projectActionsPending = new Map();
 const retryProjectDrafts = new Map(), accountActionsInFlight = new Set();
+const geminiVerificationFeedback = new Map();
+const geminiVerificationInFlight = new Set();
 let lastProjectCountsRead = 0;
 const viewReads = new Map();
 let officialQuotaData = null;
@@ -2769,8 +2771,13 @@ function renderAccounts() {
     const flowBalanceTitle = `积分余额${hasBalance && !item.flow_balance_fresh ? '（上次读取）' : ''}${flowNextCredit ? ' · 下次积分到账 ' + flowNextCredit : ''}`;
     const winRow = (state.snapshot?.flow_coordination?.windows || []).find(w => w.profile === item.profile && w.state === 'result_unknown' && w.task_id);
     const govRelease = winRow ? `<button type="button" class="button button-primary" style="margin-top:6px" data-govern-review="${esc(winRow.task_id)}" data-review-account="${esc(item.key)}">已核对，放行账号</button>` : '';
-    const geminiVerify = (geminiRow && geminiRow.status !== 'ready' && geminiRow.status !== 'queue' && !geminiCard.automaticQuotaRecovery)
-      ? `<button type="button" class="button button-light" style="margin-top:6px" data-gemini-verify>开始 Gemini 验证</button>` : '';
+    const verificationRequired = officialQuotaData?.accounts?.[quotaKey]?.status === 'verification_required' ||
+      callState.data?.block_reason === 'verification_required' || callState.data?.advanced_quota_restriction === 'verification_required';
+    const geminiVerify = verificationRequired
+      ? `<button type="button" class="button button-light" data-gemini-verify="${accountKey}" ${geminiVerificationInFlight.has(quotaKey) ? 'disabled' : ''}>开始 Gemini 验证</button>`
+      : geminiRow && !['ready', 'queue'].includes(geminiRow.status) && !geminiCard.automaticQuotaRecovery
+        ? '<button type="button" class="button button-light" data-gemini-check-ready>检查 Gemini 就绪</button>' : '';
+    const verificationFeedback = flow ? '' : geminiVerificationFeedback.get(quotaKey);
     const removeGemini = item.gemini_registered && !item.gemini_removed
       ? `<button class="button button-light" type="button" data-remove-gemini="${accountKey}" aria-label="从 Gemini 号池删除 ${esc(identity)}"${item.gemini_busy ? ' disabled title="该账号正在处理 Gemini 请求"' : ''}>删除 Gemini 账号</button>` : '';
     const activeFlowTask = ownFlow.some(task => ['queued','running'].includes(task.status)
@@ -2797,6 +2804,7 @@ function renderAccounts() {
       ${flow ? flowNetworkSlot(item.exit_info) : ''}
       ${flow && flowReason?.showOnCard ? flowNotice : ''}
       ${!flow && geminiRow?.checking ? `<p class="account-check-status">Gemini · ${esc(geminiRow.note || '正在检查云端响应')}</p>` : ''}
+      ${verificationFeedback ? `<p class="account-check-status" role="status" data-gemini-verify-feedback="${accountKey}">${esc(verificationFeedback)}</p>` : ''}
       ${diagnostics ? `<details class="account-alert" data-account-fold="alert-${accountKey}"><summary><strong>${needsAttention || flow && flowPaused ? '异常详情' : '状态说明'}</strong><span>${flow ? 'Flow' : 'Gemini'}</span></summary><div class="account-alert-body">${diagnostics}</div></details>` : ''}
       <div class="account-card-toolbar">${flow ? `<div class="account-card-footer"><details class="account-retry" data-account-fold="retry-${accountKey}"><summary>切号备用项目</summary><p class="subtle">切号重试将在此账号选定的项目生成，可能消耗积分。未指定时不会用此账号切号。</p><select aria-label="切号备用项目" data-retry-project="${accountKey}"><option value="">不指定</option>${accountProjects.map(p => `<option value="${esc(p.key)}" ${p.key === selectedRetryProject ? 'selected' : ''}>${esc(p.title)} · ${esc(shortId(p.source_id))}</option>`).join('')}</select><button class="text-link" type="button" data-save-retry-project="${accountKey}">保存备用项目</button></details>${removeFlow ? `<details class="account-preferences" data-account-fold="flow-actions-${accountKey}"><summary>账号操作</summary><div class="account-card-actions">${pauseFlow}${removeFlow}</div><p class="account-check-status account-pause-feedback" data-flow-pause-feedback="${accountKey}" role="status"></p></details>` : ''}</div>` : removeGemini ? `<div class="account-card-footer"><details class="account-preferences" data-account-fold="actions-${accountKey}"><summary>账号操作</summary><div class="account-card-actions">${removeGemini}</div></details></div>` : ''}
       <div class="account-card-actions">${flow ? remoteFlow+govRelease : authControl+geminiVerify}${flow && flowRiskReview ? `<button class="button button-light" type="button" data-resume-flow="${accountKey}"${pageIncident ? ` data-incident="${esc(pageIncident.id)}"` : ''}>已核查，恢复 Flow</button>` : ''}</div></div></article>`;
@@ -3239,6 +3247,61 @@ $('realAccountTable').addEventListener('change', event => {
   const select = event.target.closest('select[data-retry-project]');
   if (select) retryProjectDrafts.set(select.dataset.retryProject, select.value);
 });
+
+function geminiVerificationMessage(result) {
+  switch (result.state) {
+    case 'starting': return '正在核对这个账号的验证入口…';
+    case 'waiting': return '验证页已在 Ubuntu 浏览器打开。请完成 Google 本人验证。';
+    case 'rechecking': return '正在重读这个账号的 Gemini 额度…';
+    case 'completed': return result.completed ? '已读到 Gemini 额度。' : '验证后仍未读到 Gemini 额度，请确认 Google 页面是否已完成。';
+    default: return {
+      verification_entry_missing: 'Google 要求验证，但本次没有返回可打开的验证链接。',
+      verification_browser_unavailable: '未找到这个账号已核验的 Ubuntu 浏览器窗口。打开该账号浏览器后可再试。',
+      verification_wait_timeout: '等待 Google 本人验证超时，可再次发起。',
+      verification_account_unavailable: '这个账号的 Gemini 授权暂不可用。',
+      verification_status_unavailable: '暂时无法重新读取这个账号的验证状态。',
+    }[result.reason] || '未能打开验证页，请稍后再试。';
+  }
+}
+
+async function startGeminiVerification(account) {
+  if (geminiVerificationInFlight.has(account)) return;
+  const path = '/api/official-quota/verify';
+  const active = ['starting', 'waiting', 'rechecking'];
+  const show = message => {
+    geminiVerificationFeedback.set(account, message);
+    if (state.view === 'accounts') renderAccounts();
+  };
+  geminiVerificationInFlight.add(account);
+  show('正在核对这个账号的验证入口…');
+  try {
+    let result = await postJson(path, {account});
+    const deadline = Date.now() + 7 * 60 * 1000;
+    while (true) {
+      if (result.account_key !== account) {
+        show('正在验证另一个账号，请等当前验证结束。');
+        break;
+      }
+      show(geminiVerificationMessage(result));
+      if (!active.includes(result.state)) {
+        await refreshOfficialQuota();
+        break;
+      }
+      if (Date.now() >= deadline) {
+        show('验证状态暂未确认，请查看 Ubuntu 浏览器。');
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      result = await getJson(path, {timeoutMs:8000});
+    }
+  } catch (error) {
+    show(error.message || '验证状态暂不可读取，请稍后再试。');
+  } finally {
+    geminiVerificationInFlight.delete(account);
+    if (state.view === 'accounts') renderAccounts();
+  }
+}
+
 $("realAccountTable").addEventListener("click", async (event) => {
   if (event.target.closest('[data-govern-reauth]')) return handleGovernanceClick(event);
   const govReleaseButton = event.target.closest('[data-govern-review]');
@@ -3256,12 +3319,11 @@ $("realAccountTable").addEventListener("click", async (event) => {
   }
   const geminiVerifyButton = event.target.closest('[data-gemini-verify]');
   if (geminiVerifyButton) {
-    geminiVerifyButton.disabled = true;
-    try {
-      $("accountActionMessage").textContent = '正在核对 Gemini 授权和额度。';
-      openGovernance('gemini');
-    } catch (error) { $("accountActionMessage").textContent = error.message || '检查未完成。'; }
-    finally { geminiVerifyButton.disabled = false; }
+    await startGeminiVerification(geminiVerifyButton.dataset.geminiVerify);
+    return;
+  }
+  if (event.target.closest('[data-gemini-check-ready]')) {
+    openGovernance('gemini');
     return;
   }
   const pauseFlowButton = event.target.closest('[data-flow-operator-pause]');

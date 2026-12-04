@@ -394,6 +394,23 @@ test('Gemini quota blocks show automatic recovery while Google verification stay
   assert.equal(render(null, null, false).label, '可调用');
 });
 
+test('Gemini verification posts the clicked account and shows a missing Google link on that card', async () => {
+  const feedback = new Map(), calls = [];
+  const context = vm.createContext({
+    state:{view:'accounts'}, geminiVerificationFeedback:feedback, geminiVerificationInFlight:new Set(),
+    renderAccounts(){}, refreshOfficialQuota:async()=>{},
+    async postJson(path, body) {
+      calls.push([path, body.account]);
+      return {state:'stopped', account_key:'account-a', reason:'verification_entry_missing'};
+    }
+  });
+  for (const name of ['geminiVerificationMessage','startGeminiVerification']) load(name, context);
+  await context.startGeminiVerification('account-a');
+  assert.deepEqual(calls, [['/api/official-quota/verify','account-a']]);
+  assert.equal(feedback.get('account-a'), 'Google 要求验证，但本次没有返回可打开的验证链接。');
+  assert.equal(context.geminiVerificationInFlight.size,0);
+});
+
 test('usage bars preserve zero, exact usage, and unknown values', () => {
   const context = vm.createContext({Intl});
   load('esc', context);

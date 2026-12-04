@@ -2214,11 +2214,24 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
             if self.path == '/api/official-quota/verify':
                 if not real_pool or not self.valid(mutation=True):
                     return self.json_response(403, {'error':'请从工作台发起验证。'})
-                if self.headers.get('Transfer-Encoding') or self.headers.get_all('Content-Length',[]) != ['2'] or self.rfile.read(2) != b'{}':
+                length = self.headers.get_all('Content-Length', [])
+                if self.headers.get('Transfer-Encoding') or len(length) != 1 or not re.fullmatch(r'[0-9]{1,3}', length[0]) or not 0 < int(length[0]) <= 128:
                     return self.json_response(400, {'error':'请求格式不正确。'})
                 from official_quota import reader_for
                 from gemini_quota_verification import start
-                return self.json_response(202,start(reader_for(real_pool.official.runtime)))
+                try:
+                    self.connection.settimeout(4)
+                    data = json.loads(self.rfile.read(int(length[0])))
+                    self.connection.settimeout(None)
+                    if data != {} and (not isinstance(data, dict) or set(data) != {'account'}
+                            or not isinstance(data['account'], str) or not re.fullmatch(r'[0-9a-f]{64}', data['account'])):
+                        raise ValueError('请求格式不正确。')
+                except (OSError, ValueError):
+                    return self.json_response(400, {'error':'请求格式不正确。'})
+                try:
+                    return self.json_response(202,start(reader_for(real_pool.official.runtime),data.get('account')))
+                except ValueError as exc:
+                    return self.json_response(400, {'error':str(exc)})
             if self.path in ('/api/official-quota/refresh','/api/gemini-readiness','/api/gemini-readiness?scope=recoverable'):
                 if not self.valid(mutation=True):
                     return self.json_response(403, {'error':'请从工作台刷新额度。'})
