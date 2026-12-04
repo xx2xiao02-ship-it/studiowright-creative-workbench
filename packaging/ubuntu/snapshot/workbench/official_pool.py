@@ -196,6 +196,7 @@ class OfficialPool:
         self.runtime=runtime or OfficialRuntime(pool.state_dir/'official-runtime.json',
                                                 excluded_accounts=pool.removed_gemini_accounts)
         self.stop=threading.Event();self.wake=threading.Event();self.threads=[]
+        self.claim_lock = threading.Lock()
         with pool.connection() as db:
             db.executescript('''
               CREATE TABLE IF NOT EXISTS official_dispatch_settings(
@@ -959,6 +960,8 @@ class OfficialPool:
 
     def claim(self, *, probe_only=None):
         available=self.runtime.inventory()
+        models=self.runtime.text_models()
+        quota=self.account_quotas(available)
         with self.pool.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             try:
@@ -974,8 +977,6 @@ class OfficialPool:
                                   JOIN conversation_turns t USING(request_id) JOIN conversations c ON c.id=j.conversation_id
                                   LEFT JOIN official_reauth a USING(request_id) LEFT JOIN official_model_fallbacks f USING(request_id)
                                   WHERE r.status='queued' ORDER BY j.readiness_probe,r.created,r.rowid""").fetchall()
-                models=self.runtime.text_models() if rows else {}
-                quota=self.account_quotas(available) if rows else {}
                 for row in rows:
                     if probe_only is not None and bool(row['readiness_probe']) != probe_only:continue
                     quota_probe = bool(row['readiness_probe'] and (row['job_reason'] or '').startswith(QUOTA_RECHECK_PREFIX))
@@ -1071,6 +1072,20 @@ class OfficialPool:
                     db.execute('COMMIT');return {**job,'readiness_recovery':recovery,'timeout_block':timeout_block,'ordinal':ordinal}
                 db.execute('COMMIT');return None
             except BaseException:db.execute('ROLLBACK');raise
+
+    def claim_queued_job(self):
+        # A running readiness check excludes other probes. Avoid reserving the
+        # SQLite write lock from every worker while that probe is saving its reply.
+        with self.claim_lock:
+            if self.stop.is_set() or self.pool.maintenance():
+                return None
+            with self.pool.connection() as db:
+                pending = db.execute("""SELECT 1 FROM requests r JOIN official_jobs j USING(request_id)
+                    WHERE r.status='queued' AND (j.readiness_probe=0 OR NOT EXISTS (
+                        SELECT 1 FROM requests live JOIN official_jobs active USING(request_id)
+                        WHERE live.status='dispatching' AND active.readiness_probe=1))
+                    LIMIT 1""").fetchone()
+            return self.claim() if pending else None
 
     @staticmethod
     def finish_attempt(db,request_id,result,now):
@@ -1308,15 +1323,9 @@ class OfficialPool:
 
     def worker(self):
         while not self.stop.is_set():
-            with self.pool.connection() as db:
-                pending=db.execute("SELECT 1 FROM requests r JOIN official_jobs j USING(request_id) WHERE r.status='queued' LIMIT 1").fetchone()
-            if not pending:
-                self.wake.wait(.5);self.wake.clear();continue
             job=None
             try:
-                # The transaction in claim serializes each account, independent
-                # of Flow slots; probes remain single-file and behind business.
-                job=self.claim()
+                job=self.claim_queued_job()
                 if job:
                     try:
                         if job['attachments']!='[]':result=self.run_image(job)

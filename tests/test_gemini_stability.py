@@ -232,7 +232,9 @@ class ProbePriority(unittest.TestCase):
             return closing(db)
         pool = OfficialPool.__new__(OfficialPool)
         pool.pool = S(connection=connect, maintenance=lambda: False)
+        pool.stop = threading.Event()
         pool.wake = threading.Event()
+        pool.claim_lock = threading.Lock()
         pool.runtime = S(inventory=lambda: {'a': True, 'b': True},
                          text_models=lambda: {k:{'gemini-4-hydrogen-medium'} for k in ('a','b')})
         pool.account_quotas = lambda _: {}
@@ -264,6 +266,23 @@ class ProbePriority(unittest.TestCase):
             pool.generate = Mock()
             self.assertEqual(pool.queue_readiness_probes([], {}), [])
             pool.generate.assert_not_called()
+
+    def test_workers_leave_the_write_lock_free_for_a_running_probe_to_finish(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with tempfile.TemporaryDirectory() as d:
+            dbpath = Path(d) / 'queue.db'
+            pool = self.make_pool(dbpath)
+            pool.claim = Mock(wraps=pool.claim)
+            with pool.pool.connection() as db:
+                db.execute("UPDATE requests SET status='dispatching' WHERE request_id='probe'")
+                db.execute("UPDATE official_jobs SET readiness_probe=1 WHERE request_id='business'")
+            with ThreadPoolExecutor(max_workers=DEFAULT_MAX_CONCURRENCY) as workers:
+                replies = list(workers.map(lambda _: pool.claim_queued_job(), range(DEFAULT_MAX_CONCURRENCY)))
+            self.assertEqual(replies, [None] * DEFAULT_MAX_CONCURRENCY)
+            pool.claim.assert_not_called()
+            with pool.pool.connection() as db:
+                db.execute("UPDATE requests SET status='completed' WHERE request_id='probe'")
+            self.assertEqual(pool.claim_queued_job()['request_id'], 'business')
 
     def test_fifty_concurrent_claims_use_saved_limit_and_are_independent_of_flow(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -326,7 +345,7 @@ class ProbePriority(unittest.TestCase):
         def claim():
             pool.stop.set()
             return job
-        pool.claim=claim
+        pool.claim_queued_job=claim
         pool.run_text=Mock(return_value={'status':'completed'})
         pool.finish=Mock()
         pool.worker()
