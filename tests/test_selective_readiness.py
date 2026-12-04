@@ -18,6 +18,7 @@ class SelectiveReadiness(unittest.TestCase):
         self.db.executescript("""
         CREATE TABLE requests(request_id TEXT,account_key TEXT,status TEXT,finished REAL);
         CREATE TABLE official_jobs(request_id TEXT,reason TEXT,readiness_probe INTEGER);
+        CREATE TABLE official_public_requests(request_id TEXT PRIMARY KEY REFERENCES official_jobs(request_id));
         CREATE TABLE official_account_blocks(account_key TEXT,reason TEXT,created REAL);
         CREATE TABLE account_preferences(account_key TEXT,gemini_enabled INTEGER);
         CREATE TABLE official_reauth(request_id TEXT,account_key TEXT,state TEXT);
@@ -64,6 +65,7 @@ class SelectiveReadiness(unittest.TestCase):
         from live_pool import Conflict
         self.db.execute('CREATE TABLE flow_requests(request_id TEXT)')
         self.db.execute('ALTER TABLE requests ADD COLUMN prompt_digest TEXT')
+        self.db.execute('ALTER TABLE requests ADD COLUMN selection TEXT')
         self.db.commit()
         self.pool.pool.conversation_id=Mock()
         self.pool.pool.allowed=Mock()

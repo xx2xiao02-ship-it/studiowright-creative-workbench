@@ -19,8 +19,10 @@ test('installer shuts down the exact old client and protects replacement', () =>
   assert.match(setup, /taskkill/);
   assert.match(setup, /\/T \/F/);
   assert.match(setup, /app-upgrade-backup-/);
-  assert.match(setup, /Directory\.Move\(AppDir, backup\)/);
-  assert.match(setup, /Directory\.Move\(backup, AppDir\)/);
+  assert.match(setup, /MoveDirectoryWithRetry\(AppDir, backup\)/);
+  assert.match(setup, /MoveDirectoryWithRetry\(backup, AppDir\)/);
+  assert.match(setup, /Directory\.Move\(source, destination\)/);
+  assert.match(setup, /MoveFileEx\(backup, null, MoveFileDelayUntilReboot\)/);
 });
 
 test('Ubuntu credentials are encrypted per Windows user and can be cleared', () => {

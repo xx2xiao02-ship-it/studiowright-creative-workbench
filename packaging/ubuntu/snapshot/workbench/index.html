@@ -470,7 +470,7 @@ print(call("/api/real-pool/chat", {
             <section class="api-panel" aria-labelledby="api-same-model-handoff">
               <div class="api-heading"><h2 id="api-same-model-handoff" tabindex="-1">Gemini · 多轮同档换号</h2></div>
               <p>续聊沿用 <code>conversation_id</code>，并为每条新消息生成新的 <code>Idempotency-Key</code>。传 <code>account: "auto"</code> 时优先使用当前账号。省略 <code>model</code> 和 <code>effort</code> 会沿用已绑定的完整型号和档位。</p>
-              <p>发送前确认当前账号不可用，或上游明确返回额度拒绝且本轮尚未开始回复时，工作台可在同一对话及请求编号下切换到支持同一型号和档位的账号。接续优先保留最近已完成的问答，并摘录较早明确的要求及确认过的方案。</p>
+              <p>发送前确认当前账号不可用，或上游明确返回额度拒绝且本轮尚未开始回复时，算力中心可在同一对话及请求编号下切换到支持同一型号和档位的账号。接续优先保留最近已完成的问答，并摘录较早明确的要求及确认过的方案。</p>
               <p>固定账号或传 <code>retry_policy: "never"</code> 会关闭这条续聊切换路径。多轮文字已开始回复或结果待确认时，保留原请求与回执。客户端应按原编号查询，避免重复发送。</p>
               <div class="api-code-head"><span>Python · 原对话同档续聊</span><button type="button" data-copy-code="api-code-gemini-handoff">复制代码</button></div><pre class="api-code" tabindex="0"><code id="api-code-gemini-handoff"># chat 是首轮保存的对话，首轮已完成。
 rid = str(uuid4())
@@ -484,7 +484,7 @@ print(record["status"], record["model"])</code></pre>
             </section>
             <section class="api-panel" aria-labelledby="api-quota-reset">
               <div class="api-heading"><h2 id="api-quota-reset" tabindex="-1">账号额度与重置</h2></div>
-              <div class="api-endpoint"><b class="api-method-get">GET</b><code>/api/official-quota</code><span>工作台端口 18920 读取已保存的各账号官方额度。</span></div>
+              <div class="api-endpoint"><b class="api-method-get">GET</b><code>/api/official-quota</code><span>通过算力中心的 18920 端口读取已保存的各账号官方额度。</span></div>
               <p><code>accounts</code> 按账号标识索引。每个账号的 <code>five_hour</code> 和 <code>weekly</code> 分别表示 Gemini 的 5 小时和每周共享额度。窗口的 <code>remaining_percent</code> 为剩余百分比，<code>reset_at</code> 为官方重置时间（Unix 秒）。Claude / GPT 共享额度（含 Opus 5.5）在账号的 <code>partner_quota</code> 中。</p>
               <p>「账号 → Gemini 账号池」的卡片会显示两个窗口的重置日期和时间。<code>reset_at</code> 为 <code>null</code> 或窗口缺失时，卡片显示「重置时间待官方更新」。已确认额度耗尽时显示「额度冷却中」，到点后以新的额度读数确认是否恢复。</p>
             </section>

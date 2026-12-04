@@ -355,7 +355,7 @@ namespace StudioWrightDesktop
         readonly CheckBox remember = new CheckBox { Left=410, Top=65, Width=155, Text="记住密码" };
         readonly Button clearSaved = new Button { Left=410, Top=91, Width=155, Height=26, Text="清除已保存密码" };
         readonly Label state = new Label { Left=25, Top=412, Width=590, Height=42, Text="正在查找同一局域网内的 Ubuntu 算力中心……" };
-        readonly Button connect = new Button { Left=385, Top=465, Width=140, Height=35, Text="连接工作台" };
+        readonly Button connect = new Button { Left=385, Top=465, Width=140, Height=35, Text="连接算力中心" };
         readonly Button cancel = new Button { Left=535, Top=465, Width=80, Height=35, Text="取消" };
         SavedConnection saved;
         bool applyingSaved;
@@ -365,14 +365,14 @@ namespace StudioWrightDesktop
 
         public ConnectDialog()
         {
-            Text="连接 Ubuntu 工作台"; Width=640; Height=550; StartPosition=FormStartPosition.CenterParent;
+            Text="连接 Ubuntu 算力中心"; Width=640; Height=550; StartPosition=FormStartPosition.CenterParent;
             ClientSize = new Size(640, 520); FormBorderStyle=FormBorderStyle.FixedDialog;
             MaximizeBox=false; MinimizeBox=false; ShowInTaskbar=false; BackColor=Color.FromArgb(247,249,252);
             Font=new Font("Segoe UI",9F); AutoScaleMode=AutoScaleMode.Dpi;
             AcceptButton=connect; CancelButton=cancel;
             var header=new Panel { Left=0, Top=0, Width=640, Height=76, BackColor=Color.FromArgb(31,54,92) };
             header.Controls.Add(new Label { Left=24, Top=14, Width=580, Height=28, ForeColor=Color.White,
-                Font=new Font("Segoe UI Semibold",14F), Text="连接 Ubuntu 工作台" });
+                Font=new Font("Segoe UI Semibold",14F), Text="连接 Ubuntu 算力中心" });
             header.Controls.Add(new Label { Left=25, Top=44, Width=580, Height=22, ForeColor=Color.FromArgb(220,230,243),
                 Text="自动发现服务器，确认指纹后建立安全 SSH 转发" });
             Controls.Add(header);

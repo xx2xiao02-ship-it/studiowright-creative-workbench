@@ -377,7 +377,7 @@ class LocalTransport(unittest.TestCase):
     def setup_runtime(self, directory, body):
         root = Path(directory)
         binary = root / 'fake-cli'
-        binary.write_text('#!/usr/bin/python3\n' + textwrap.dedent(body), encoding='utf-8')
+        binary.write_text(f'#!{sys.executable}\n' + textwrap.dedent(body), encoding='utf-8')
         binary.chmod(0o700)
         (root / 'workspace').mkdir()
         runtime = OfficialRuntime(root / 'official-runtime.json')
