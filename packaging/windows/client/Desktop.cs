@@ -473,6 +473,7 @@ namespace StudioWrightDesktop
             { state.Text="本机连接端口正在使用，请先确认现有算力中心连接。"; return; }
             h=address.ToString();
             string secret=password.Text;
+            string secretForSave=secret;
             password.Clear();
             string ssh=Path.Combine(Environment.SystemDirectory,@"OpenSSH\ssh.exe");
             if (secret.Length==0 && !File.Exists(ssh)) { state.Text="密钥连接需要 Windows OpenSSH；也可在此填写 Ubuntu 密码连接。"; return; }
@@ -510,8 +511,9 @@ namespace StudioWrightDesktop
                 });
                 if (IsDisposed) { if(ready!=null) ready.Dispose(); return; }
                 if (ready!=null) {
-                    if (remember.Checked && secret.Length!=0) CredentialStore.Save(h,u,sshPort,secret);
+                    if (remember.Checked && secretForSave.Length!=0) CredentialStore.Save(h,u,sshPort,secretForSave);
                     else if (!remember.Checked) CredentialStore.Clear();
+                    secretForSave=null;
                     NewTunnel=ready; Connection.StartManager(); DialogResult=DialogResult.OK; Close();
                 }
             } catch (Renci.SshNet.Common.SshAuthenticationException) {
@@ -521,6 +523,7 @@ namespace StudioWrightDesktop
             } catch {
                 if (!IsDisposed) state.Text="无法建立连接，请核对 Ubuntu 地址、端口及本机网络。";
             } finally {
+                secretForSave=null;
                 connecting=false;
                 if (!IsDisposed) {
                     connect.Enabled=scan.Enabled=true;
