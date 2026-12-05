@@ -13,7 +13,7 @@ from pathlib import Path
 
 from official_runtime import ACCOUNT_QUOTA_ERROR, official_network_env
 from gemini_effort import DEFAULT_TEXT_MODEL, model_family, resolve
-from gemini_execution import call_budget
+from gemini_execution import call_budget, cli_identity_matches, isolated_cli_home
 from material_backfill import IMPORTED_MAX_BYTES
 
 MAX_MEDIA = 100 * 1024 * 1024
@@ -153,8 +153,7 @@ def analyze(runtime, key, parts, receipt, *, keep_partial=False, model=None):
     if not account:
         return {'status':'failed','submitted':False,'reason':'authorization_not_ready'}
     home = account['root']/'home'
-    env = {'HOME':str(home),'XDG_CONFIG_HOME':str(home/'.config'),
-           'XDG_CACHE_HOME':str(home/'.cache'),'XDG_DATA_HOME':str(home/'.local/share'),
+    env = {**isolated_cli_home(home),
            'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','AGY_CLI_DISABLE_AUTO_UPDATE':'true'}
     env.update(official_network_env())
     submitted = False
@@ -229,21 +228,14 @@ def analyze(runtime, key, parts, receipt, *, keep_partial=False, model=None):
                         raise ValueError('image_input_unavailable')
                     session=call(2,'session/new',{'cwd':cwd,'mcpServers':[]},15)
                     _select_session_model(call,session,selected)
+                    if not cli_identity_matches(home,account['email']):
+                        raise ValueError('authorization_identity_changed')
                     fd=os.open(receipt,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
                     with os.fdopen(fd,'w') as f:
                         json.dump({'account_key':key,'model':selected,'created':time.time()},f)
                         f.flush();os.fsync(f.fileno())
                     submitted=True
                     result=call(4,'session/prompt',{'sessionId':session['sessionId'],'prompt':parts},None)
-                    text=''.join(chunks).strip()
-                    if keep_partial and (result.get('stopReason')=='max_tokens' or
-                                         result.get('stopReason')=='end_turn' and not text):
-                        return {'status':'failed','submitted':True,'reason':'confirmed_incomplete_reply',
-                                'response':text or None,'total_ms':round((time.monotonic()-started)*1000)}
-                    if result.get('stopReason')!='end_turn' or not text:
-                        raise ValueError('incomplete_model_reply')
-                    return {'status':'completed','submitted':True,'response':text,
-                            'total_ms':round((time.monotonic()-started)*1000)}
                 finally:
                     if proc.poll() is None:
                         try:os.killpg(proc.pid,signal.SIGTERM)
@@ -252,8 +244,22 @@ def analyze(runtime, key, parts, receipt, *, keep_partial=False, model=None):
                     except subprocess.TimeoutExpired:
                         os.killpg(proc.pid,signal.SIGKILL);proc.wait(timeout=3)
                     for f in (proc.stdin,proc.stdout,proc.stderr):f.close()
+        if not cli_identity_matches(home,account['email']):
+            raise ValueError('authorization_identity_changed')
+        text=''.join(chunks).strip()
+        if keep_partial and (result.get('stopReason')=='max_tokens' or
+                             result.get('stopReason')=='end_turn' and not text):
+            return {'status':'failed','submitted':True,'reason':'confirmed_incomplete_reply',
+                    'response':text or None,'total_ms':round((time.monotonic()-started)*1000)}
+        if result.get('stopReason')!='end_turn' or not text:
+            raise ValueError('incomplete_model_reply')
+        return {'status':'completed','submitted':True,'response':text,
+                'total_ms':round((time.monotonic()-started)*1000)}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         reason=str(exc) if type(exc) is ValueError and re.fullmatch(r'[a-z0-9_]{1,60}',str(exc)) else 'material_transport_error'
+        if reason=='authorization_identity_changed' or (submitted and not cli_identity_matches(home,account['email'])):
+            return {'status':'unknown' if submitted else 'failed','submitted':submitted,
+                    'reason':'authorization_identity_changed','total_ms':round((time.monotonic()-started)*1000)}
         result={'status':'unknown' if submitted else 'failed','submitted':submitted,'reason':reason,'total_ms':round((time.monotonic()-started)*1000)}
         if capacity_rejected and not chunks:
             result.update(status='failed',capacity_retry_safe=True)

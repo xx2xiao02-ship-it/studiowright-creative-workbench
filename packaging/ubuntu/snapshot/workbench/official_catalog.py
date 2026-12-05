@@ -10,6 +10,7 @@ import tempfile
 import time
 
 from gemini_effort import ADVANCED_FAMILIES, ADVANCED_MODELS
+from gemini_execution import cli_identity_matches, isolated_cli_home
 
 OFFICIAL_GEMINI_SUBSCRIPTIONS = {
     'g1-plus-tier': 'Google AI Plus',
@@ -104,11 +105,13 @@ def read_catalog(account, network_env):
             with target.open('xb') as f:
                 os.fchmod(f.fileno(),0o600)
                 f.write(data)
-        env = {'HOME':str(profile), 'XDG_CONFIG_HOME':str(profile/'.config'),
-               'XDG_CACHE_HOME':str(profile/'.cache'), 'XDG_DATA_HOME':str(profile/'.local/share'),
+        env = {**isolated_cli_home(profile),
                'PATH':'/usr/bin:/bin', 'LANG':'C.UTF-8', 'SSH_TTY':'catalog',
                'SSH_CONNECTION':'catalog', 'AGY_CLI_DISABLE_AUTO_UPDATE':'true', **network_env}
-        return read_acp_catalog(account['binary'], workspace, env)
+        result = read_acp_catalog(account['binary'], workspace, env)
+        if not cli_identity_matches(profile,account['email']):
+            raise ValueError('authorization_not_ready')
+        return result
 
 
 def read_acp_catalog(binary, workspace, env):

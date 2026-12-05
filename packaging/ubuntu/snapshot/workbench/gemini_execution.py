@@ -12,6 +12,24 @@ DEFAULTS = {
 }
 
 
+def isolated_cli_home(home):
+    return {'HOME':str(home), 'XDG_CONFIG_HOME':str(home/'.config'),
+            'XDG_CACHE_HOME':str(home/'.cache'), 'XDG_DATA_HOME':str(home/'.local/share'),
+            # Without an explicit address, the CLI can discover the desktop keyring.
+            'DBUS_SESSION_BUS_ADDRESS':'unix:path='+str(home/'no-shared-keyring')}
+
+
+def cli_identity_matches(home, email):
+    token = home/'.gemini/antigravity-cli/antigravity-oauth-token'
+    try:
+        if token.is_symlink() or not token.is_file() or token.stat().st_size>100000:
+            return False
+        identity = json.loads(token.read_text(encoding='utf-8')).get('id_token_email')
+        return isinstance(identity,str) and bool(identity) and identity.casefold()==email.casefold()
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def execution_limits(runtime):
     limits = dict(DEFAULTS)
     path = runtime.config.parent / 'gemini-execution.json'

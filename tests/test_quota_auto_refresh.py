@@ -121,7 +121,8 @@ class AutoRefreshTickTest(unittest.TestCase):
             for name in ('antigravity-oauth-token', 'settings.json', 'jetski_state.pbtxt', 'cache/onboarding.json'):
                 path = config / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text('{}')
+                path.write_text(json.dumps({'id_token_email':'test@example.invalid'})
+                                if name=='antigravity-oauth-token' else '{}')
             runtime = types.SimpleNamespace(account=lambda _: {
                 'root':root, 'binary':root/'cli', 'email':'test@example.invalid',
             }, text_models=lambda: {'advanced': {'gemini-4-hydrogen-medium'}})
@@ -135,6 +136,7 @@ class AutoRefreshTickTest(unittest.TestCase):
                     self.assertEqual('SSH_TTY' in env, key == 'advanced')
                     self.assertEqual('SSH_CONNECTION' in env, key == 'advanced')
                     self.assertNotEqual(env['HOME'], str(root/'home'))
+                    self.assertEqual(env['DBUS_SESSION_BUS_ADDRESS'], 'unix:path='+env['HOME']+'/no-shared-keyring')
                     self.assertEqual(row['five_hour']['remaining_percent'], 80)
                     self.assertEqual(row['weekly']['remaining_percent'], 96)
 

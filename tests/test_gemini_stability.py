@@ -380,6 +380,9 @@ class LocalTransport(unittest.TestCase):
         binary.write_text(f'#!{sys.executable}\n' + textwrap.dedent(body), encoding='utf-8')
         binary.chmod(0o700)
         (root / 'workspace').mkdir()
+        token = root/'home/.gemini/antigravity-cli/antigravity-oauth-token'
+        token.parent.mkdir(parents=True)
+        token.write_text(json.dumps({'id_token_email':'fixture@example.test'}))
         runtime = OfficialRuntime(root / 'official-runtime.json')
         runtime.account = lambda _: dict(root=root,binary=binary,email='fixture@example.test',
                                          advanced_text_models={'gemini-4-hydrogen-medium'})
@@ -390,7 +393,8 @@ class LocalTransport(unittest.TestCase):
     @patch('official_runtime.official_network_env', return_value={})
     def test_text_stream_keeps_waiting_and_no_progress_times_out_once(self, _):
         body = '''
-            import json,sys,time
+            import json,os,sys,time
+            assert os.environ['DBUS_SESSION_BUS_ADDRESS']=='unix:path='+os.environ['HOME']+'/no-shared-keyring'
             assert sys.argv[sys.argv.index('--print-timeout')+1]=='0'
             prompt=sys.argv[sys.argv.index('--print')+1]
             def emit(d):print(json.dumps(d),flush=True)
@@ -465,6 +469,46 @@ class LocalTransport(unittest.TestCase):
                     self.assertEqual((result['status'],result['reason']),('failed','model_selection_unconfirmed'))
                 else:
                     self.assertEqual((result['status'],result['response']),('completed','answer'))
+
+    @patch('material_vision.official_network_env', return_value={})
+    def test_acp_identity_change_blocks_submission_or_quarantines_the_reply(self, _):
+        body = '''
+            import json,os,sys
+            from pathlib import Path
+            home=Path(os.environ['HOME'])
+            assert os.environ['DBUS_SESSION_BUS_ADDRESS']=='unix:path='+str(home/'no-shared-keyring')
+            token=home/'.gemini/antigravity-cli/antigravity-oauth-token'
+            def change_identity():
+                token.write_text(json.dumps({'id_token_email':'another@example.test'}))
+            for line in sys.stdin:
+                req=json.loads(line); method=req['method']
+                if method=='initialize':
+                    result={'agentCapabilities':{'promptCapabilities':{'image':True}}}
+                elif method=='session/new':
+                    if CHANGE_BEFORE_PROMPT:
+                        change_identity()
+                    result={'sessionId':'fixture','models':{'currentModelId':'gemini-4-hydrogen-medium'}}
+                elif method=='session/prompt':
+                    assert not CHANGE_BEFORE_PROMPT
+                    change_identity()
+                    update={'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'other account reply'}}
+                    print(json.dumps({'params':{'update':update}}),flush=True)
+                    result={'stopReason':'end_turn'}
+                else:
+                    raise AssertionError(method)
+                print(json.dumps({'id':req['id'],'result':result}),flush=True)
+        '''
+        for before in (True, False):
+            with self.subTest(before=before), tempfile.TemporaryDirectory() as directory:
+                runtime, root = self.setup_runtime(directory, body.replace('CHANGE_BEFORE_PROMPT',repr(before)))
+                receipt = root/'receipt.json'
+                result = material_vision.analyze(runtime,'a',[],receipt,keep_partial=True)
+                self.assertEqual(result['status'],'failed' if before else 'unknown')
+                self.assertEqual(result['reason'],'authorization_identity_changed')
+                self.assertEqual(result['submitted'],not before)
+                self.assertEqual(receipt.is_file(),not before)
+                self.assertNotIn('response',result)
+                self.assertNotIn('capacity_retry_safe',result)
 
     @patch('material_vision.official_network_env', return_value={})
     def test_acp_stream_is_not_cut_off_while_text_arrives(self, _):

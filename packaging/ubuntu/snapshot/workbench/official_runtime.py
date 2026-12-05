@@ -3,7 +3,7 @@ import ast,errno,http.client,json,os,re,selectors,signal,sqlite3,subprocess,thre
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from gemini_execution import call_budget
+from gemini_execution import call_budget, cli_identity_matches, isolated_cli_home
 from gemini_effort import ADVANCED_MODELS,DEFAULT_TEXT_MODEL,NEON_FAMILY,resolve
 from gemini_completion import completed_after_capacity_error, RECOVERED
 from official_catalog import tier_display_name
@@ -254,8 +254,7 @@ class OfficialRuntime:
         if not account:return {'submitted':False,'status':'failed','reason':'authorization_not_ready'}
         root=account['root'];home=root/'home'
         budget=call_budget(self, 'probe' if probe else 'text')
-        env={'HOME':str(home),'XDG_CONFIG_HOME':str(home/'.config'),'XDG_CACHE_HOME':str(home/'.cache'),
-             'XDG_DATA_HOME':str(home/'.local/share'),'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','TERM':'xterm-256color'}
+        env={**isolated_cli_home(home),'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','TERM':'xterm-256color'}
         env.update(official_network_env())
         if selected in ADVANCED_MODELS:
             discovered = probe and discovery_probe and selected in account.get('discovered_text_models',())
@@ -379,6 +378,9 @@ class OfficialRuntime:
         # Set only for a terminal CLI receipt, after that process has exited.
         if print_timeout and not error and submitted:
             result['cli_print_timeout']=True
+        if submitted and not cli_identity_matches(home,account['email']):
+            result={'submitted':True,'status':'unknown','reason':'authorization_identity_changed',
+                    'total_ms':elapsed}
         with (audit/'result.json').open('x',encoding='utf-8') as f:
             os.fchmod(f.fileno(),0o600);json.dump(result,f,ensure_ascii=False);f.flush();os.fsync(f.fileno())
         return result

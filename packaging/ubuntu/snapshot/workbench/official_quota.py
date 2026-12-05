@@ -13,6 +13,7 @@ import threading
 import time
 
 from official_runtime import official_network_env
+from gemini_execution import cli_identity_matches, isolated_cli_home
 
 ANSI = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))')
 KEY = re.compile(r'[0-9a-f]{64}\Z')
@@ -191,8 +192,9 @@ def read_account(runtime, key, *, save_renewal=False):
             with target.open('xb') as stream:
                 os.fchmod(stream.fileno(), 0o600); stream.write(data)
         workspace = root/'workspace'; workspace.mkdir(mode=0o700)
-        env = {'HOME':str(home), 'XDG_CONFIG_HOME':str(home/'.config'), 'XDG_CACHE_HOME':str(home/'.cache'),
-               'XDG_DATA_HOME':str(home/'.local/share'), 'PATH':'/usr/bin:/bin', 'LANG':'C.UTF-8',
+        if not cli_identity_matches(home,account['email']):
+            return {'status':'authorization_unavailable','checked_at':time.time()}
+        env = {**isolated_cli_home(home), 'PATH':'/usr/bin:/bin', 'LANG':'C.UTF-8',
                'TERM':'xterm-256color'}
         # Match the account's production login mode. Ordinary accounts can
         # otherwise wait for an SSH authorization code instead of reading quotas.
@@ -201,6 +203,8 @@ def read_account(runtime, key, *, save_renewal=False):
         env.update(official_network_env())
         if not save_renewal:
             headless=read_headless_usage(account,workspace,env)
+            if not cli_identity_matches(home,account['email']):
+                return {'status':'authorization_unavailable','checked_at':time.time()}
             if headless:
                 return headless
         master, slave = pty.openpty()
@@ -238,6 +242,8 @@ def read_account(runtime, key, *, save_renewal=False):
                     os.write(master,b'/usage\r'); sent = True; output = b''
                 if sent:
                     parsed = parse_usage(output.decode('utf-8',errors='replace'),time.time())
+                    if parsed and not cli_identity_matches(home,account['email']):
+                        return {'status':'authorization_unavailable','checked_at':time.time()}
                     if (parsed and all(window in parsed for window in QUOTA_WINDOWS)
                             and (save_renewal or not partner
                                  or all(window in parsed.get('partner_quota',{}) for window in QUOTA_WINDOWS))):

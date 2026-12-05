@@ -13,6 +13,7 @@ import tempfile
 import time
 
 from official_runtime import desktop_authorization_proxy, official_network_env
+from gemini_execution import isolated_cli_home
 
 from official_runtime import AUTH_MESSAGES, AUTH_UNSENT, auth_failure_proven
 
@@ -381,9 +382,7 @@ class Reauthorization:
 def authorize(stage,binary,email):
     print('请打开下方 Google 链接，选择 '+email+'。',flush=True)
     print('如果 Google 显示授权码，请粘贴回此窗口。此窗口只办理授权。',flush=True)
-    home=str(stage/'home')
-    env={'HOME':home,'XDG_CONFIG_HOME':home+'/.config','XDG_CACHE_HOME':home+'/.cache',
-         'XDG_DATA_HOME':home+'/.local/share','PATH':'/usr/bin:/bin','TERM':'xterm-256color',
+    env={**isolated_cli_home(stage/'home'),'PATH':'/usr/bin:/bin','TERM':'xterm-256color',
          'LANG':'C.UTF-8','SSH_TTY':'official-login','SSH_CONNECTION':'official-login'}
     env.update(official_network_env())
     stopped=False
@@ -481,10 +480,7 @@ def browser_authorize(stage,binary,account_key,email):
         return (process_identity(pid,account_key,port)==(binding['profile'],binding['process_start'])
                 and any(p['id']==binding['page_target'] for p in _pages(account_key,pid,port)))
     if not checked_window():return
-    home=str(stage/'home')
-    cli_env=dict(HOME=home,XDG_CONFIG_HOME=home+'/.config',XDG_CACHE_HOME=home+'/.cache',
-                 XDG_DATA_HOME=home+'/.local/share',LANG='C.UTF-8',PATH='/usr/bin:/bin',
-                 DBUS_SESSION_BUS_ADDRESS='unix:path='+str(stage/'no-shared-keyring'))
+    cli_env={**isolated_cli_home(stage/'home'),'LANG':'C.UTF-8','PATH':'/usr/bin:/bin'}
     upstream=desktop_authorization_proxy()
     proxy=token_proxy(upstream) if upstream else None
     if proxy:
