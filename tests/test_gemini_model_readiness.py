@@ -129,7 +129,7 @@ class OfficialModelDiscovery(unittest.TestCase):
             family=params.get('value','gemini-4-hydrogen')
             levels=['low','medium'] if family.endswith('hydrogen') else ['high']
             return {'sessionId':'in-memory',
-                    '_meta':{'antigravity':{'tier':{'id':'g1-pro-tier','name':'Google AI Pro','upgradeUri':'private'}}},
+                    '_meta':{'antigravity':{'tier':{'id':'g1-pro-tier','upgradeUri':'private'}}},
                     'configOptions':[
                         {'category':'model','id':'model','currentValue':family,
                          'options':[{'value':'gemini-4-hydrogen'},{'value':'gemini-4-neon'},
@@ -156,6 +156,10 @@ class OfficialModelDiscovery(unittest.TestCase):
             [reported]=official.refresh_model_catalogs(items)
         self.assertEqual(reported['tier_name'],'Google AI Pro')
         self.assertEqual(scan.call_args.args[0]['root'],profile)
+        with pool.connection() as db:
+            db.execute('UPDATE official_model_catalog SET tier_name=NULL WHERE account_key=?',(ACCOUNT,))
+        official.runtime.invalidate_catalog()
+        self.assertEqual(official.runtime.catalog_accounts()[ACCOUNT]['tier_name'],'Google AI Pro')
         self.assertNotIn(NEON,official.runtime.text_models()[ACCOUNT])
         self.assertNotIn(ACCOUNT,official.runtime.catalog_accounts({ACCOUNT:{'email':'different@example.com'}}))
         with self.assertRaisesRegex(ValueError,'未开通'):

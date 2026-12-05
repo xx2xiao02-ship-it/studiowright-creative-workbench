@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import threading
 from dispatch_limit import DispatchLimit
+from official_catalog import tier_display_name
 import time
 import uuid
 from urllib.parse import urlparse
@@ -20,11 +21,6 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 
 ACCOUNT = re.compile(r'[0-9a-f]{64}\Z')
-OFFICIAL_GEMINI_SUBSCRIPTIONS = {
-    'g1-plus-tier': 'Google AI Plus',
-    'g1-pro-tier': 'Google AI Pro',
-    'g1-ultra-tier': 'Google AI Ultra',
-}
 UPLOAD_LIMIT = 100 * 1024 * 1024
 UPLOAD_TYPES = {'jpg', 'jpeg', 'png', 'webp', 'mp4', 'mov', 'webm', 'pdf'}
 NETWORK_ERRORS = frozenset(('SSLError', 'Timeout', 'TimeoutError', 'ConnectTimeout', 'ReadTimeout',
@@ -359,7 +355,7 @@ class RealPool:
                 tier = enrolled.get('subscription_tier') if isinstance(enrolled, dict) else None
                 if item['gemini'] == 'verified':
                     discovered = catalog.get(account,{})
-                    label = discovered.get('tier_name') or (OFFICIAL_GEMINI_SUBSCRIPTIONS.get(tier) if isinstance(tier, str) else None)
+                    label = discovered.get('tier_name') or tier_display_name(tier)
                     if label:
                         item['gemini_subscription_tier'] = label
                 with self.connection() as db:

@@ -6,6 +6,7 @@ from pathlib import Path
 from gemini_execution import call_budget
 from gemini_effort import ADVANCED_MODELS,DEFAULT_TEXT_MODEL,NEON_FAMILY,resolve
 from gemini_completion import completed_after_capacity_error, RECOVERED
+from official_catalog import tier_display_name
 
 CHANNEL='official_antigravity_cli'
 MODEL='gemini-3.8-flash-medium'
@@ -119,7 +120,8 @@ class OfficialRuntime:
                         db.row_factory=sqlite3.Row
                         for row in db.execute('SELECT * FROM official_model_catalog'):
                             models={model for model in json.loads(row['models']) if isinstance(model,str) and model in ADVANCED_MODELS}
-                            catalog[row['account_key']]={**dict(row),'models':models,'verified':set()}
+                            catalog[row['account_key']]={**dict(row),'models':models,'verified':set(),
+                                'tier_name':tier_display_name(row['tier_id'],row['tier_name'])}
                         for row in db.execute('SELECT account_key,email,model FROM official_verified_models'):
                             item=catalog.get(row['account_key'])
                             if item and item['email']==row['email'] and row['model'] in item['models']:

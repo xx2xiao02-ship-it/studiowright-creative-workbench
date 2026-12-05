@@ -11,6 +11,18 @@ import time
 
 from gemini_effort import ADVANCED_FAMILIES, ADVANCED_MODELS
 
+OFFICIAL_GEMINI_SUBSCRIPTIONS = {
+    'g1-plus-tier': 'Google AI Plus',
+    'g1-pro-tier': 'Google AI Pro',
+    'g1-ultra-tier': 'Google AI Ultra',
+}
+
+
+def tier_display_name(tier_id, name=None):
+    if isinstance(name, str) and re.fullmatch(r'[\w .()\-]{1,64}', name):
+        return name
+    return OFFICIAL_GEMINI_SUBSCRIPTIONS.get(tier_id) if isinstance(tier_id, str) else None
+
 
 CATALOG_SCHEMA = """
 CREATE TABLE IF NOT EXISTS official_model_catalog(
@@ -66,7 +78,7 @@ def collect_catalog(call, cwd):
     name, ident = tier.get('name'), tier.get('id')
     return {'models': sorted(models), 'incomplete': incomplete or not models,
             'tier_id': ident if isinstance(ident, str) and re.fullmatch(r'[a-zA-Z0-9._-]{1,64}', ident) else None,
-            'tier_name': name if isinstance(name, str) and re.fullmatch(r'[\w .()\-]{1,64}', name) else None}
+            'tier_name': tier_display_name(ident,name)}
 
 
 def read_catalog(account, network_env):
