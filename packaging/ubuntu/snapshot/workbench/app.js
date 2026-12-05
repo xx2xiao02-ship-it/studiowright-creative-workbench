@@ -1822,6 +1822,23 @@ async function refreshGovernanceCases() {
   return governanceRead;
 }
 
+async function watchGeminiModelChecks(audit) {
+  const deadline=Date.now()+30*60*1000;
+  const pending=()=>audit.modelChecks.some(row=>['queued','dispatching'].includes(row.status));
+  while (governanceAudits.gemini===audit && pending() && Date.now()<deadline) {
+    await new Promise(resolve=>setTimeout(resolve,3500));
+    if (governanceAudits.gemini!==audit) return;
+    const result=await getJson('/api/gemini-readiness/models',{timeoutMs:8000}).catch(()=>null);
+    if (Array.isArray(result?.items)) {
+      const deferred=new Map(audit.modelChecks.filter(row=>row.status==='deferred')
+        .map(row=>[row.account_key+'/'+row.model,row]));
+      audit.modelChecks=result.items.map(row=>row.status==='unchecked'
+        ? deferred.get(row.account_key+'/'+row.model) || row : row);
+      renderGovernance();
+    }
+  }
+}
+
 async function startGovernanceAudit(service, repair = true) {
   if (!['flow','gemini'].includes(service) || governanceAudits[service]?.running) return;
   const audit=governanceAudits[service]={running:true,repair,startedAt:Date.now(),rows:[],checkedAt:null,error:''};
@@ -1906,6 +1923,16 @@ async function startGovernanceAudit(service, repair = true) {
       audit.rows=auditGeminiAccounts(currentSnapshot,currentChannel,officialQuotaData || quota,expected);
       state.channelStatus=currentChannel;
       channelReadFailed=false;
+      if (repair) {
+        try {
+          const modelCheck=await postJson('/api/gemini-readiness/models',{});
+          if (!Array.isArray(modelCheck?.items)) throw new Error('未读到型号验活结果。');
+          audit.modelChecks=modelCheck.items;
+          void watchGeminiModelChecks(audit);
+        } catch (error) {
+          audit.error=[audit.error,error.message || '未能安排型号验活。'].filter(Boolean).join(' ');
+        }
+      }
     }
     audit.checkedAt=Date.now()/1000;
   } catch (error) {
@@ -1936,6 +1963,24 @@ function openGovernance(service) {
 
 function governanceAccountName(account) {
   return account?.email || account?.label || '账号名称暂不可读';
+}
+
+function renderGeminiModelChecks(rows, account) {
+  if (!rows?.length) return '';
+  const labels={unchecked:'未验活',queued:'排队中',dispatching:'验活中',completed:'通过',
+    failed:'未通过',unknown:'结果待核对',blocked:'调用受限',deferred:'等待下一次排队'};
+  const passed=rows.filter(row=>row.status==='completed' && !row.stale).length;
+  const waiting=rows.filter(row=>['queued','dispatching'].includes(row.status)).length;
+  const details=rows.map(row=>{
+    const result=row.stale ? '上次通过 · 待复查' : labels[row.status] || '待确认';
+    const reason=geminiProbeReasons[row.reason] || ({quota_exhausted:'官方额度已用尽',
+      authorization_not_ready:'官方授权未就绪',dispatch_paused:'已暂停派发',
+      model_check_state_changed:'排队时账号状态变化',model_check_queue_full:'型号验活队列已满'})[row.reason];
+    const timestamp=Number.isFinite(row.finished) ? ' · '+dateTime(row.finished) : '';
+    const previous=row.source==='existing_call' && row.status==='completed' ? ' · 复用真实调用' : '';
+    return `<li>${esc(geminiRecordModelLabel(row.model))} · ${esc(result+(reason ? ' · '+reason : '')+previous+timestamp)}</li>`;
+  }).join('');
+  return `<details data-govern-models="${esc(account)}"><summary>型号验活 ${passed}/${rows.length} 通过${waiting ? ` · ${waiting} 个进行中` : ''}</summary><ul>${details}</ul></details>`;
 }
 
 function governanceReauthFor(account) {
@@ -2044,13 +2089,20 @@ function renderGovernance() {
   const status = governanceError || verificationProgress || authProgress+(audit?.running ? runningStatus : audit?.checkedAt ? dateTime(audit.checkedAt)+' · '+summary+
     (audit.probes ? ` · 云端验活 ${audit.probes} 个账号` : '') : '') + quotaSummary + (audit?.error ? ' '+audit.error : '');
   if ($('governanceStatus').textContent !== status) $('governanceStatus').textContent = status;
+  const modelChecks=new Map();
+  if (isGemini) for (const result of (audit?.modelChecks || [])) {
+    if (!modelChecks.has(result.account_key)) modelChecks.set(result.account_key,[]);
+    modelChecks.get(result.account_key).push(result);
+  }
   const detailRows=rows.map(({account,status,issues,note})=>{
     const visibleIssues=isGemini && audit?.running ? issues.filter(issue=>!['confirmed_verification','confirmed_reauth'].includes(issue.key)) : issues;
     const reasons=[...new Set(visibleIssues.map(issue=>issue.title.replace(/^固定任务窗口绑定待核对$/,'任务窗口绑定待核对')))];
     const nextStep=isGemini && !audit?.running && visibleIssues.some(issue=>issue.key==='confirmed_verification')
       ? '<p>请在账号页打开该账号的 Google 验证，完成后再重新检查。</p>' : '';
+    const key=account.key?.replace(/^flow-account-/,'');
+    const modelDetails=isGemini ? renderGeminiModelChecks(modelChecks.get(key),key) : '';
     return `<article class="governance-row"><div><strong>${esc(governanceAccountName(account))}</strong><span class="governance-result" data-state="${status}">${esc(!isGemini && status==='ready' ? '就绪' : governanceAuditLabels[status])}</span>
-      ${note ? '<p>'+esc(note)+'</p>' : ''}${reasons.map(reason=>'<p>'+esc(reason)+'</p>').join('')}${nextStep}</div></article>`;
+      ${note ? '<p>'+esc(note)+'</p>' : ''}${reasons.map(reason=>'<p>'+esc(reason)+'</p>').join('')}${nextStep}${modelDetails}</div></article>`;
   }).join('');
   let body;
   if (audit?.running && !rows.length) body='<p class="governance-empty">正在检查账号、授权和队列，你不用操作。</p>';
@@ -2062,8 +2114,10 @@ function renderGovernance() {
     const focused = list.contains(document.activeElement) ? document.activeElement : null;
     const oldRequest = focused?.dataset.governReauth;
     const expanded=list.querySelector('[data-govern-details]')?.open;
+    const expandedModels=new Set(Array.from(list.querySelectorAll('[data-govern-models][open]'),node=>node.dataset.governModels));
     list.innerHTML = body;
     if (expanded && list.querySelector('[data-govern-details]')) list.querySelector('[data-govern-details]').open=true;
+    for (const node of list.querySelectorAll('[data-govern-models]')) node.open=expandedModels.has(node.dataset.governModels);
     list.dataset.rendered = body;
     if (focused) (oldRequest && list.querySelector(`[data-govern-reauth="${CSS.escape(oldRequest)}"]:not(:disabled)`) || $('governanceCheck')).focus({preventScroll:true});
   }

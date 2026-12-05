@@ -28,6 +28,8 @@ READINESS_RECOVERABLE_BLOCKS=('provider_error','provider_connection_failed','pro
                              AUTH_UNSENT,'authorization_still_required')
 READINESS_REPLY='GEMINI_READY'
 READINESS_PROMPT='这是创作工作台的云端连通性检查。请只回复 GEMINI_READY，不要添加其他文字。'
+MODEL_READINESS_RECENT_SECONDS=30*60
+MAX_WAITING_MODEL_CHECKS=100
 MAX_TIMEOUT_ATTEMPTS=4
 IMAGE_SESSION_START_TIMEOUT='protocol_timeout_2'
 CONTEXT_BRIDGE_MAX_TURNS=12
@@ -239,6 +241,14 @@ class OfficialPool:
                 db.execute('ALTER TABLE official_jobs ADD COLUMN readiness_probe INTEGER NOT NULL DEFAULT 0')
             if 'no_retry' not in {r['name'] for r in db.execute('PRAGMA table_info(official_jobs)')}:
                 db.execute('ALTER TABLE official_jobs ADD COLUMN no_retry INTEGER NOT NULL DEFAULT 0')
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                if 'model_readiness' not in {r['name'] for r in db.execute('PRAGMA table_info(official_jobs)')}:
+                    db.execute('ALTER TABLE official_jobs ADD COLUMN model_readiness INTEGER NOT NULL DEFAULT 0')
+                db.execute('COMMIT')
+            except BaseException:
+                db.execute('ROLLBACK')
+                raise
             db.executescript(REAUTH_SCHEMA)
             # Interrupted submitted jobs stay unknown; queued jobs were never sent and are not replayed after restart.
             db.executescript("""BEGIN IMMEDIATE;
@@ -524,7 +534,7 @@ class OfficialPool:
     def quota_recheck_due(db, key, block, quota, now):
         last = db.execute("""SELECT MAX(COALESCE(r.finished,r.created))
             FROM requests r JOIN official_jobs j USING(request_id)
-            WHERE r.account_key=? AND j.readiness_probe=1 AND r.created>=?
+            WHERE r.account_key=? AND j.readiness_probe=1 AND j.model_readiness=0 AND r.created>=?
               AND EXISTS(SELECT 1 FROM official_attempts a WHERE a.request_id=r.request_id)""",
                           (key,block[1])).fetchone()[0]
         return quota_restored(quota, max(block[1],last or 0)+QUOTA_RECHECK_COOLDOWN, now)
@@ -660,7 +670,7 @@ class OfficialPool:
     def recent_readiness_probe(db,key):
         return db.execute("""SELECT r.request_id FROM requests r JOIN official_jobs j USING(request_id)
             LEFT JOIN official_reauth a USING(request_id)
-            WHERE r.account_key=? AND j.readiness_probe=1
+            WHERE r.account_key=? AND j.readiness_probe=1 AND j.model_readiness=0
             AND (r.status IN ('queued','dispatching') OR r.created>=?)
             AND NOT (r.status='failed' AND COALESCE(a.state,'')='completed')
             ORDER BY r.created DESC LIMIT 1""",(key,time.time()-30)).fetchone()
@@ -730,10 +740,77 @@ class OfficialPool:
             queued.append({'request_id':record['request_id'],'account_key':key,'new':new})
         return queued
 
+    @staticmethod
+    def model_check_receipt(db, key, model, now):
+        """Prefer an in-flight check, then the latest genuine result for this exact pair."""
+        rows = db.execute("""SELECT r.request_id,r.status,r.finished,r.created,r.response,
+                j.reason,j.model_readiness,m.total_ms
+            FROM requests r JOIN official_jobs j USING(request_id)
+            LEFT JOIN request_metrics m USING(request_id)
+            WHERE r.account_key=? AND j.model=?
+              AND (j.model_readiness=1 OR (r.status='completed' AND r.finished>=?
+                   AND EXISTS (SELECT 1 FROM conversation_turns t WHERE t.request_id=r.request_id AND t.attachments='[]')
+                   AND EXISTS (SELECT 1 FROM official_attempts a WHERE a.request_id=r.request_id
+                               AND a.submitted=1 AND a.status='completed')))
+            ORDER BY (j.model_readiness=1 AND r.status IN ('queued','dispatching')) DESC,
+                     COALESCE(r.finished,r.created) DESC, r.rowid DESC""",
+            (key, model, now-MODEL_READINESS_RECENT_SECONDS))
+        for row in rows:
+            if row['status']=='completed' and (not (row['response'] or '').strip()
+                                              or individual_quota_notice(row['response'])):
+                continue
+            return row
+        return None
+
+    @staticmethod
+    def reuse_model_check(receipt, now):
+        if not receipt:
+            return False
+        if receipt['status'] in ('queued','dispatching'):
+            return True
+        age = now - (receipt['finished'] or receipt['created'])
+        return 0 <= age <= (MODEL_READINESS_RECENT_SECONDS if receipt['status']=='completed' else 30)
+
+    def check_registered_models(self, items, *, enqueue=False):
+        """Report and optionally queue low-priority checks for registered models."""
+        from live_pool import Conflict
+
+        available = self.runtime.inventory()
+        models = self.runtime.text_models()
+        quota = self.account_quotas(models)
+        now = time.time()
+        rows = []
+        for key in self.priority_order([key for key in permitted_account_keys(items) if key in models]):
+            for model in sorted(models[key]):
+                result = {'account_key':key, 'model':model, 'status':'unchecked'}
+                with self.pool.connection() as db:
+                    receipt = self.model_check_receipt(db,key,model,now)
+                    reason = (self.model_reason(db,key,available,model,quota,now)
+                              or account_quota_restriction(model,quota.get(key,{}),now))
+                if enqueue and not reason and not self.reuse_model_check(receipt,now):
+                    try:
+                        self.generate(key,READINESS_PROMPT,str(uuid.uuid4()),items,model=model,
+                                      readiness_probe=True,model_readiness=True,retry_policy='never')
+                    except DispatchBusy:
+                        result.update(status='deferred',reason='model_check_queue_full')
+                    except (Conflict,ValueError):
+                        result.update(status='blocked',reason='model_check_state_changed')
+                    else:
+                        with self.pool.connection() as db:
+                            receipt = self.model_check_receipt(db,key,model,time.time())
+                if reason:
+                    result.update(status='blocked',reason=reason)
+                elif receipt and result['status']=='unchecked':
+                    result.update({name:receipt[name] for name in ('request_id','status','finished','reason','total_ms')},
+                                  source='model_check' if receipt['model_readiness'] else 'existing_call',
+                                  stale=receipt['status']=='completed' and not self.reuse_model_check(receipt,time.time()))
+                rows.append(result)
+        return rows
+
     def account_quotas(self, keys):
         return reader_for(self.runtime).cached_accounts(keys) if keys else {}
 
-    def generate(self,account,prompt,request_id,items,attachments=None,conversation_id=None,model=None,*,image_analysis=False,readiness_probe=False,retry_policy=None,effort=None,fallback_model=None,quota_recheck=None,public_request=False):
+    def generate(self,account,prompt,request_id,items,attachments=None,conversation_id=None,model=None,*,image_analysis=False,readiness_probe=False,retry_policy=None,effort=None,fallback_model=None,quota_recheck=None,public_request=False,model_readiness=False):
         if retry_policy not in (None, "never"):raise ValueError("Invalid retry policy")
         from live_pool import Conflict
         if not self.ready:raise Conflict('官方调用尚未配置完成，未发送。')
@@ -762,7 +839,11 @@ class OfficialPool:
             raise ValueError('额度复查需要固定账号的独立测试。')
         if image_analysis and not default_model and model_family(model)!=HYDROGEN_FAMILY:
             raise ValueError('带图请求仅支持 Hydrogen。')
-        if advanced and readiness_probe and quota_recheck is None:
+        if model_readiness and (not readiness_probe or not advanced or account=='auto' or image_analysis
+                                or conversation_id or prompt!=READINESS_PROMPT or retry_policy!='never'
+                                or quota_recheck is not None or public_request):
+            raise ValueError('型号验活需要固定账号及已登记的型号和档位。')
+        if advanced and readiness_probe and quota_recheck is None and not model_readiness:
             raise ValueError('高级模型仅用于文字对话。')
         models=self.runtime.text_models() if advanced or default_model or legacy_flash else {}
         if advanced and account!='auto' and model not in models.get(account,()):
@@ -774,6 +855,7 @@ class OfficialPool:
             payload['fallback_model']=resolve(fallback_intent) if (
                 fallback_intent==FLASH_FAMILY or fallback_intent in MODELS.values()) else fallback_model
         if retry_policy == 'never':payload['retry_policy']='never'
+        if model_readiness:payload['model_readiness']=True
         if image_analysis:payload.update(channel=vision.CHANNEL,attachments=attachments)
         legacy_payload=payload.copy()
         if default_model:
@@ -782,7 +864,7 @@ class OfficialPool:
         digest=request_digest(payload)
         matching_digests={digest,request_digest(legacy_payload)}
         now=time.time();available=self.runtime.inventory()
-        quota=self.account_quotas(available) if not readiness_probe or quota_recheck is not None else {}
+        quota=self.account_quotas(available) if not readiness_probe or quota_recheck is not None or model_readiness else {}
         selection='auto' if account=='auto' else 'manual'
         permitted=permitted_account_keys(items)
         with self.pool.connection() as db:
@@ -807,7 +889,14 @@ class OfficialPool:
                         raise Conflict('该请求编号已经使用；不会重新提交。')
                     db.execute('COMMIT');return self.pool.get(request_id),False
                 if self.pool.maintenance():raise Conflict('工作台正在更新，消息没有发送。')
-                if readiness_probe:
+                if model_readiness:
+                    receipt=self.model_check_receipt(db,account,model,now)
+                    if self.reuse_model_check(receipt,now):
+                        db.execute('COMMIT');return self.pool.get(receipt['request_id']),False
+                    if db.execute("""SELECT count(*) FROM requests r JOIN official_jobs j USING(request_id)
+                                     WHERE r.status='queued' AND j.model_readiness=1""").fetchone()[0]>=MAX_WAITING_MODEL_CHECKS:
+                        raise DispatchBusy('型号验活排队已满，等正在检查的型号完成后再试。')
+                elif readiness_probe:
                     if self.reason(db,account,available) is None or busy_official(db,account):
                         raise Conflict('账号已经就绪或正在运行任务，跳过验活。')
                     if quota_recheck is not None and (self.quota_limit_block(db,account)!=quota_recheck
@@ -817,7 +906,7 @@ class OfficialPool:
                     if recent:
                         db.execute('COMMIT');return self.pool.get(recent[0]),False
                 if image_analysis:vision.files_for(self.pool,request_id,attachments)
-                if db.execute("SELECT count(*) FROM requests r JOIN official_jobs j USING(request_id) WHERE r.status IN ('queued','dispatching')").fetchone()[0]>=100:raise Conflict('等待队列已满，消息未发送。')
+                if not model_readiness and db.execute("SELECT count(*) FROM requests r JOIN official_jobs j USING(request_id) WHERE r.status IN ('queued','dispatching') AND j.model_readiness=0").fetchone()[0]>=100:raise Conflict('等待队列已满，消息未发送。')
                 conv=db.execute('SELECT * FROM conversations WHERE id=?',(conversation_id,)).fetchone() if conversation_id else None
                 if conversation_id and (not conv or conv['hidden']):raise Conflict('请选择一个未隐藏的对话。')
                 pinned=bool(conv and conv['account_key'])
@@ -862,8 +951,8 @@ class OfficialPool:
                     if db.execute("SELECT 1 FROM conversation_turns t JOIN requests r USING(request_id) WHERE t.conversation_id=? AND r.status IN ('queued','dispatching')",(conversation_id,)).fetchone():raise Conflict('该对话还有一轮正在等待或执行，请等待完成。')
                 advanced=model in ADVANCED_MODELS
                 restrictions={k:self.model_reason(
-                    db,k,available,model,quota,now,(quota_recheck or self.readiness_block(db,k)) if readiness_probe and k==account else None,
-                    readiness_probe=readiness_probe and k==account) for k in permitted if k in available}
+                    db,k,available,model,quota,now,(quota_recheck or self.readiness_block(db,k)) if readiness_probe and not model_readiness and k==account else None,
+                    readiness_probe=readiness_probe and not model_readiness and k==account) for k in permitted if k in available}
                 eligible=[k for k in restrictions if restrictions[k] is None]
                 requested_model=model
                 fallback_reason=None
@@ -903,8 +992,8 @@ class OfficialPool:
                 db.execute('INSERT INTO conversation_turns VALUES(?,?,?,?)',(request_id,conversation_id,prompt,json.dumps(attachments if image_analysis else [])))
                 db.execute('INSERT INTO conversation_attempt_models(request_id,model) VALUES(?,?)',(request_id,model))
                 marker = QUOTA_RECHECK_PREFIX+float(quota_recheck[1]).hex() if quota_recheck is not None else None
-                db.execute('INSERT INTO official_jobs(request_id,conversation_id,model,native_before,readiness_probe,no_retry,reason) VALUES(?,?,?,?,?,?,?)',
-                           (request_id,conversation_id,model,native,int(readiness_probe),int(public_request or retry_policy=='never'),marker))
+                db.execute('INSERT INTO official_jobs(request_id,conversation_id,model,native_before,readiness_probe,no_retry,reason,model_readiness) VALUES(?,?,?,?,?,?,?,?)',
+                           (request_id,conversation_id,model,native,int(readiness_probe),int(public_request or retry_policy=='never'),marker,int(model_readiness)))
                 if public_request:
                     db.execute('INSERT INTO official_public_requests VALUES(?)',(request_id,))
                 if public_request or selection=='auto' and (not pinned or can_switch):
@@ -968,7 +1057,7 @@ class OfficialPool:
                 if self.pool.maintenance():db.execute('COMMIT');return None
                 if not self.has_concurrency(db):
                     db.execute('COMMIT');return None
-                rows=db.execute("""SELECT r.request_id,r.account_key,r.created,r.finished,r.selection,j.reason AS job_reason,j.conversation_id,j.native_before,j.readiness_probe,j.no_retry,j.model,t.prompt,t.attachments,
+                rows=db.execute("""SELECT r.request_id,r.account_key,r.created,r.finished,r.selection,j.reason AS job_reason,j.conversation_id,j.native_before,j.readiness_probe,j.model_readiness,j.no_retry,j.model,t.prompt,t.attachments,
                                   EXISTS(SELECT 1 FROM official_public_requests p WHERE p.request_id=r.request_id) AS public_request,
                                   f.reason AS fallback_reason,EXISTS(SELECT 1 FROM conversation_turns prior
                                       WHERE prior.conversation_id=j.conversation_id AND prior.request_id<>r.request_id) AS has_history,
@@ -976,7 +1065,7 @@ class OfficialPool:
                                   FROM requests r JOIN official_jobs j USING(request_id)
                                   JOIN conversation_turns t USING(request_id) JOIN conversations c ON c.id=j.conversation_id
                                   LEFT JOIN official_reauth a USING(request_id) LEFT JOIN official_model_fallbacks f USING(request_id)
-                                  WHERE r.status='queued' ORDER BY j.readiness_probe,r.created,r.rowid""").fetchall()
+                                  WHERE r.status='queued' ORDER BY j.readiness_probe,j.model_readiness,r.created,r.rowid""").fetchall()
                 for row in rows:
                     if probe_only is not None and bool(row['readiness_probe']) != probe_only:continue
                     quota_probe = bool(row['readiness_probe'] and (row['job_reason'] or '').startswith(QUOTA_RECHECK_PREFIX))
@@ -994,7 +1083,7 @@ class OfficialPool:
                         current=self.quota_limit_block(db,row['account_key'])
                         if current and row['job_reason']==QUOTA_RECHECK_PREFIX+float(current[1]).hex():
                             recovery=current
-                    elif row['readiness_probe']:
+                    elif row['readiness_probe'] and not row['model_readiness']:
                         recovery=self.readiness_block(db,row['account_key'])
                     timeout_block=('timeout_unconfirmed',row['finished']) if timed_out else None
                     ordinal=2 if resumed else 1
@@ -1009,7 +1098,7 @@ class OfficialPool:
                         ordinal=previous+1
                     reason=self.model_reason(db,row['account_key'],available,row['model'],quota,time.time(),
                                        (row['block_reason'],row['block_created']) if resumed else timeout_block or recovery,
-                                       readiness_probe=bool(row['readiness_probe']))
+                                       readiness_probe=bool(row['readiness_probe'] and not row['model_readiness']))
                     if row['model'] in MODELS.values():
                         reason='model_retired'
                     if not reason and quota_probe:
@@ -1018,7 +1107,7 @@ class OfficialPool:
                             reason='quota_recheck_deferred'
                         elif row['model'] in ADVANCED_MODELS and row['model'] not in models.get(row['account_key'],()):
                             reason='model_account_unavailable'
-                    if not reason and not row['readiness_probe']:
+                    if not reason and (not row['readiness_probe'] or row['model_readiness']):
                         if row['model'] in ADVANCED_MODELS and row['model'] not in models.get(row['account_key'],()):
                             reason='model_account_unavailable'
                         else:
@@ -1249,7 +1338,7 @@ class OfficialPool:
                                (job['account_key'],*job['timeout_block']))
                 recovered=job.get('readiness_recovery')
                 quota_probe = bool(recovered and recovered[0]==QUOTA_LIMIT_BLOCK)
-                verified = (job.get('readiness_probe') and status=='completed'
+                verified = (job.get('readiness_probe') and not job.get('model_readiness') and status=='completed'
                             and (result.get('response') or '').strip()==READINESS_REPLY
                             and (not quota_probe or result.get('submitted') is True))
                 if verified and recovered:

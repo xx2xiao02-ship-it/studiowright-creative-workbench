@@ -604,21 +604,38 @@ test('Gemini readiness requests quota recovery and still finishes when quota is 
     async getJson(path) { return path === '/api/snapshot' ? snapshot : channel; },
     async postJson(path) {
       requests.push(path);
+      if (path === '/api/gemini-readiness/models') return {items: []};
       return path === '/api/gemini-readiness' ? {readiness_probes: []} : {state: 'completed', completed: 0};
     },
     async refreshOfficialQuota(force) { quotaReads.push(force); return null; },
     auditGeminiAccounts: () => [{status: 'ready'}],
     renderGovernance() {}, renderAccountQuotas() {}, refreshGovernanceCases: async () => {},
   });
+  load('watchGeminiModelChecks', context);
   load('startGovernanceAudit', context);
   await vm.runInContext("startGovernanceAudit('gemini')", context);
   assert.deepEqual(quotaReads, [true]);
-  assert.deepEqual(requests, ['/api/gemini-readiness', '/api/official-reauth/activate']);
+  assert.deepEqual(requests, ['/api/gemini-readiness', '/api/official-reauth/activate', '/api/gemini-readiness/models']);
   const audit = context.governanceAudits.gemini;
   assert.equal(audit.rows[0].status, 'ready');
   assert.equal(audit.error, '');
   assert.equal(audit.running, false);
   assert.ok(audit.checkedAt);
+});
+
+test('Gemini readiness shows each model independently with provenance and timing', () => {
+  const context = vm.createContext({chatEffortLabels:{high:'高'}, geminiProbeReasons:{provider_unavailable:'上游暂不可用'},
+    dateTime: ()=>'07:25'});
+  for (const name of ['esc','geminiRecordModelLabel','renderGeminiModelChecks']) load(name, context);
+  const html=context.renderGeminiModelChecks([
+    {model:'gemini-4-carbon-high',status:'completed',source:'existing_call',finished:1000},
+    {model:'gemini-4-neon-high',status:'failed',reason:'provider_unavailable'},
+    {model:'gemini-4-hydrogen-high',status:'queued'},
+  ],'account');
+  assert.match(html,/型号验活 1\/3 通过 · 1 个进行中/);
+  assert.match(html,/Gemini 4 Carbon · 高档 · 通过 · 复用真实调用 · 07:25/);
+  assert.match(html,/Gemini 4 Neon · 高档 · 未通过 · 上游暂不可用/);
+  assert.match(html,/Gemini 4 Hydrogen · 高档 · 排队中/);
 });
 
 test('Gemini readiness panel opens and its recheck does not ask Flow to run', async () => {
@@ -665,6 +682,7 @@ test('Gemini readiness rechecks after login and keeps the authorization result v
         channel.accounts = [{account_key: 'account', latest_probe: {request_id: 'followup', status: 'completed'}}];
         return {readiness_probes: [{account_key: 'account', request_id: 'followup'}]};
       }
+      if (path === '/api/gemini-readiness/models') return {items: []};
       return {readiness_probes: []};
     },
     async refreshOfficialQuota() { return null; },
@@ -676,9 +694,10 @@ test('Gemini readiness rechecks after login and keeps the authorization result v
     renderAccountQuotas() {},
     async refreshGovernanceCases() {},
   });
+  load('watchGeminiModelChecks', context);
   load('startGovernanceAudit', context);
   await vm.runInContext("startGovernanceAudit('gemini')", context);
-  assert.deepEqual(requests, ['/api/gemini-readiness', '/api/official-reauth/activate', '/api/gemini-readiness?scope=recoverable']);
+  assert.deepEqual(requests, ['/api/gemini-readiness', '/api/official-reauth/activate', '/api/gemini-readiness?scope=recoverable', '/api/gemini-readiness/models']);
   assert.ok(renders.some(([state]) => state === 'waiting'));
   assert.ok(renders.some(([, checking]) => checking === true));
   const audit = context.governanceAudits.gemini;

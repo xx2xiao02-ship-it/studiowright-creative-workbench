@@ -75,8 +75,10 @@ def read_status(database, runtime=None):
             # Deleting the conversation list does not remove the separate official
             # execution ledger. Keep its proof, without returning a deleted link.
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='official_jobs'").fetchone():
-                probe='j.readiness_probe' if any(row['name']=='readiness_probe' for row in db.execute('PRAGMA table_info(official_jobs)')) else '0'
-                for row in db.execute(f"""SELECT r.request_id,r.account_key,r.status,r.created,r.finished,r.response,r.note,j.reason,{probe} AS readiness_probe,
+                columns={row['name'] for row in db.execute('PRAGMA table_info(official_jobs)')}
+                probe='j.readiness_probe' if 'readiness_probe' in columns else '0'
+                model_check='j.model_readiness' if 'model_readiness' in columns else '0'
+                for row in db.execute(f"""SELECT r.request_id,r.account_key,r.status,r.created,r.finished,r.response,r.note,j.reason,{probe} AS readiness_probe,{model_check} AS model_readiness,
                     j.model,t.conversation_id,c.blocked,m.first_text_ms,m.total_ms
                     FROM official_jobs j JOIN requests r USING(request_id)
                     LEFT JOIN conversation_turns t USING(request_id)
@@ -85,7 +87,7 @@ def read_status(database, runtime=None):
                     ORDER BY r.created DESC,r.request_id DESC"""):
                     key=row['account_key'];created=number(row['created'])
                     if not KEY.fullmatch(key or '') or created is None:continue
-                    if row['readiness_probe'] and key not in latest_probes:
+                    if row['readiness_probe'] and not row['model_readiness'] and key not in latest_probes:
                         latest_probes[key]={'request_id':row['request_id'],'status':row['status'],'reason':row['reason'],
                                            'finished':number(row['finished']),'total_ms':number(row['total_ms'])}
                     finished=number(row['finished'])

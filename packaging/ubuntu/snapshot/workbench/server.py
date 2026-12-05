@@ -1693,6 +1693,13 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
                 except (OSError, ValueError, sqlite3.Error):
                     return self.json_response(503, {'error': '警告截图暂不可读取。'})
                 return self.respond(200, body, 'image/png')
+            if self.path == '/api/gemini-readiness/models':
+                if not real_pool:
+                    return self.json_response(503, {'error':'Gemini 检查暂不可用。'})
+                accounts = sources.snapshot(submission=True).get('real_accounts', {})
+                if accounts.get('available') is not True:
+                    return self.json_response(503, {'error':'本轮账号列表暂不可读取。'})
+                return self.json_response(200, {'items':real_pool.official.check_registered_models(accounts['items'])})
             if self.path == '/api/flow-readiness' and deployment == 'ubuntu':
                 try:
                     return self.json_response(200,sources.flow_readiness())
@@ -2234,10 +2241,28 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
                     return self.json_response(202,start(reader_for(real_pool.official.runtime),data.get('account')))
                 except ValueError as exc:
                     return self.json_response(400, {'error':str(exc)})
-            if self.path in ('/api/official-quota/refresh','/api/gemini-readiness','/api/gemini-readiness?scope=recoverable'):
+            if self.path in ('/api/official-quota/refresh','/api/gemini-readiness','/api/gemini-readiness?scope=recoverable',
+                             '/api/gemini-readiness/models'):
                 if not self.valid(mutation=True):
                     return self.json_response(403, {'error':'请从工作台刷新额度。'})
-                if self.headers.get('Transfer-Encoding') or self.headers.get_all('Content-Length',[]) != ['2'] or self.rfile.read(2) != b'{}':
+                model_readiness = self.path=='/api/gemini-readiness/models'
+                lengths = self.headers.get_all('Content-Length',[])
+                if (self.headers.get('Transfer-Encoding') or len(lengths)!=1
+                        or not re.fullmatch(r'[1-9]\d?', lengths[0]) or (not model_readiness and lengths != ['2'])):
+                    return self.json_response(400, {'error':'请求格式不正确。'})
+                request = self.rfile.read(int(lengths[0]))
+                account = None
+                if model_readiness:
+                    try:
+                        body = json.loads(request)
+                    except (ValueError,TypeError):
+                        return self.json_response(400, {'error':'请求格式不正确。'})
+                    if isinstance(body,dict) and set(body)=={'account'} and isinstance(body['account'],str) \
+                            and re.fullmatch(r'flow-account-[0-9a-f]{64}',body['account']):
+                        account = body['account']
+                    elif body != {}:
+                        return self.json_response(400, {'error':'请选择一个已登记的 Gemini 账号。'})
+                elif request != b'{}':
                     return self.json_response(400, {'error':'请求格式不正确。'})
                 from official_quota import snapshot,reader_for
                 if self.path!='/api/official-quota/refresh':
@@ -2247,6 +2272,16 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
                     if not check_official_network():
                         return self.json_response(503, {'error':'Ubuntu 暂时连不上 Google 的授权或 Gemini 服务。本轮没有发送验活消息，请检查 Ubuntu 的代理连接。','code':'gemini_network_unavailable'})
                     official=real_pool.official
+                    if model_readiness:
+                        accounts = sources.snapshot(submission=True).get('real_accounts', {})
+                        if accounts.get('available') is not True:
+                            return self.json_response(503, {'error':'本轮账号列表暂不可读取。'})
+                        items = accounts['items']
+                        if account:
+                            items = [item for item in items if item.get('key')==account]
+                            if not items:
+                                return self.json_response(404, {'error':'未找到该 Gemini 账号。'})
+                        return self.json_response(200, {'items':official.check_registered_models(items, enqueue=True)})
                     quota=reader_for(official.runtime).snapshot(refresh=False)
                     snapshot_accounts=sources.snapshot().get('real_accounts',{})
                     probes=official.queue_readiness_probes(snapshot_accounts.get('items',[]),quota['accounts'],
