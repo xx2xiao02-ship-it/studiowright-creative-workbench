@@ -986,14 +986,19 @@ test('a running account is queued rather than marked failed, while real blockers
   assert.equal(vm.runInContext("auditFlowAccounts(snapshot,{available:true},{accounts:{a:'busy'}},0)[0].status",context),'blocked');
 });
 
-test('a finished no-image lookup is failed while an active attempt remains active', () => {
+test('Flow distinguishes results awaiting review from exhausted retry failures', () => {
   const context=vm.createContext({statusBadge:value=>value});
   load('flowTaskStatusBadge',context);
   context.item={kind:'image',status:'interrupted',retry:{state:'needs_review',attempts:[{
     failure_reason:'no image reply within 240 s, and no new image is in the project'}]}};
-  assert.equal(vm.runInContext('flowTaskStatusBadge(item)',context),'failed');
+  assert.equal(vm.runInContext('flowTaskStatusBadge(item)',context),'review');
+  context.item.status='queued';context.item.retry.state='pending_switch';
+  assert.equal(vm.runInContext('flowTaskStatusBadge(item)',context),'waiting_retry');
   context.item.status='running';context.item.retry.state='active';
   assert.equal(vm.runInContext('flowTaskStatusBadge(item)',context),'running');
+  context.item.status='failed';context.item.retry.state='exhausted';
+  context.item.retry.attempts=[1,2,3].map(ordinal=>({ordinal,status:'failed',finished:1}));
+  assert.equal(vm.runInContext('flowTaskStatusBadge(item)',context),'failed');
 });
 
 

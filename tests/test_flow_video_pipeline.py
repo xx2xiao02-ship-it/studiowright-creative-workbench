@@ -289,6 +289,66 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(retry['state'], 'needs_review')
                         self.assertEqual(attempts, [('primary', 'failed')])
 
+    async def test_missing_account_model_switches_three_times_under_the_original_task(self):
+        with flow_modules() as runtime, tempfile.TemporaryDirectory() as directory:
+            from browser_rendering import FlowModelUnavailable
+
+            model = 'nano-banana-2.1'
+            message = "the model 'Nano Banana 2.1' is not offered on this account"
+            profiles = ('primary', 'backup-a', 'backup-b', 'backup-c')
+            projects = {profile: str(uuid.uuid4()) for profile in profiles}
+            source = {}
+            adapter = SimpleNamespace(discover=lambda: profiles, source_jobs=lambda _: [],
+                                      source_jobs_for_task=lambda *_: [source],
+                                      models={'image':[{'id': model, 'label':'Nano Banana 2.1'}]},
+                                      run=AsyncMock(side_effect=FlowModelUnavailable(message)))
+            console = runtime.Console(Path(directory), adapter, test=True)
+            for profile, project in projects.items():
+                console.store.update_account(profile, profile + '@example.test', 'verified')
+                console.store.project(profile, project, 'FLOW+' + profile)
+                console.insights.record(profile, 100)
+            task = console.store.create_task('primary', projects['primary'], 'image',
+                                             {'count': 1, 'model': model}, str(uuid.uuid4()))
+            accounts = [{'profile': p, 'state': 'verified', 'generation_state': 'not_cooling_down',
+                         'risk_paused': False} for p in profiles]
+            with patch.object(runtime, 'account_status', return_value=accounts), \
+                 patch('task_coordinator.Coordinator', return_value=SimpleNamespace(events=lambda _: [])):
+                for expected in profiles:
+                    attempt = console.store.claim(set())
+                    self.assertEqual((attempt['id'],attempt['profile'],attempt['params']['model']),
+                                     (task['id'],expected,model))
+                    source.update(id='source-job',profile=expected,project_id=projects[expected],kind='image',
+                                  status='failed',error=f'FlowModelUnavailable: {message}',
+                                  result=json.dumps({'stage':'preparing','media_ids':[],'files':[]}))
+                    await console.execute(attempt)
+                    console.schedule_pending_switches()
+            retry = console.store.retry_detail(task['id'])
+            self.assertEqual(retry['state'], 'exhausted')
+            self.assertEqual([a['profile'] for a in retry['attempts']], list(profiles))
+            self.assertEqual(console.public_task(console.store.task(task['id']))['status'], 'failed')
+            self.assertIsNone(console.store.claim(set()))
+
+    async def test_old_missing_model_receipt_can_resume_once_and_requires_no_submit_checkpoint(self):
+        with flow_modules() as runtime, tempfile.TemporaryDirectory() as directory:
+            project = str(uuid.uuid4())
+            source = {'profile':'primary','project_id':project,'kind':'image','status':'failed',
+                      'error':"FlowError: the model 'Nano Banana 2.1' is not offered on this account (screenshot: incident.png)"}
+            adapter = SimpleNamespace(discover=lambda: ['primary'],
+                                      models={'image':[{'id':'nano-banana-2.1','label':'Nano Banana 2.1'}]},
+                                      source_jobs_for_task=lambda *_: [source])
+            console = runtime.Console(Path(directory), adapter, test=True)
+            task = console.store.create_task('primary',project,'image',{'count':1,'model':'nano-banana-2.1'},str(uuid.uuid4()))
+            console.store.claim(set())
+            console.store.finish(task['id'],error='legacy model error')
+            for proof in ({'stage':'submitting'},{'stage':'preparing','submit_checkpoint_at':1},
+                          {'stage':'preparing','media_ids':['possible output']}):
+                source['result'] = json.dumps(proof)
+                self.assertFalse(console.resume_unsubmitted_model_selection(task['id']))
+            source['result'] = json.dumps({'stage':'preparing','media_ids':[]})
+            self.assertTrue(console.resume_unsubmitted_model_selection(task['id']))
+            self.assertFalse(console.resume_unsubmitted_model_selection(task['id']))
+            self.assertEqual(console.store.retry_detail(task['id'])['state'], 'pending_switch')
+
     async def test_submitted_videos_give_slot_to_other_accounts_only(self):
         class ControlledAdapter:
             def __init__(self):

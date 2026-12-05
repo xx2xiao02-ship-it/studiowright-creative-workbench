@@ -379,6 +379,22 @@ class Store:
         return self.execute("UPDATE flow_retry_roots SET state=?,updated=? WHERE root_id=? AND state='pending_switch'",
                             (state,time.time(),root))
 
+    def resume_unsubmitted_original(self, ident, finished):
+        """Move only the same original receipt, once, into the normal switch queue."""
+        if not finished:
+            return False
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            changed = db.execute("""UPDATE flow_retry_roots SET state='pending_switch',updated=?
+                WHERE root_id=? AND state='needs_review'
+                  AND EXISTS (SELECT 1 FROM tasks t JOIN flow_retry_attempts a ON a.task_id=t.id
+                              WHERE t.id=? AND t.status='failed' AND t.finished=?
+                              AND a.root_id=t.id AND a.ordinal=0 AND a.reason='original')
+                  AND (SELECT count(*) FROM flow_task_execution_rows WHERE root_id=?)=1
+                  AND NOT EXISTS (SELECT 1 FROM flow_retry_manual_roots WHERE root_id=?)""",
+                (time.time(),ident,ident,finished,ident,ident))
+            return changed.rowcount==1
+
     def retry_detail(self, ident):
         with closing(self.connect()) as db, db:
             db.execute('BEGIN')

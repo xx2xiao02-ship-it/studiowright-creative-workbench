@@ -7,6 +7,7 @@ import time
 from filelock import FileLock, Timeout
 
 from studiowright.browser import ChromeSession
+from studiowright.flow.page import FlowError
 from studiowright.studio import Studio
 from studiowright import paths
 from studiowright.store import Store
@@ -242,9 +243,13 @@ def offered_model_pattern(label):
     return re.compile(re.escape(label) + r"(?=\s*(?:$|将于|將於|Retir|Discontinu|Deprecat))",re.I)
 
 
+class FlowModelUnavailable(FlowError):
+    """The requested model was absent from this account's model menu before submission."""
+
+
 async def select_offered_model(self, pane, label):
+    from playwright.async_api import TimeoutError as PlaywrightTimeout
     from studiowright.flow import selectors as selectors
-    from studiowright.flow.page import FlowError
     button=pane.locator(selectors.MODEL_MENU_BUTTON).first
     current=" ".join((await button.inner_text()).replace("arrow_drop_down", "").split())
     if current.endswith(label):return
@@ -252,9 +257,9 @@ async def select_offered_model(self, pane, label):
     item=self.page.locator(selectors.MENU_ITEM).filter(has_text=offered_model_pattern(label))
     try:
         await item.first.wait_for(state="visible",timeout=5000)
-    except Exception as exc:
+    except PlaywrightTimeout as exc:
         await self.page.keyboard.press("Escape")
-        raise FlowError(f"the model {label!r} is not offered on this account") from exc
+        raise FlowModelUnavailable(f"the model {label!r} is not offered on this account") from exc
     await item.first.click()
     await self.page.wait_for_timeout(200)
 

@@ -249,13 +249,14 @@ class Console:
                             and type(exc).__module__ == 'foreground_input'
                             and (source_error == f'InputNotSubmitted: {stop}'
                                  or source_error.startswith(f'InputNotSubmitted: {stop} ('))):
-                        if stop in TERMINAL_INPUT_STOPS:
-                            evidence = 'confirmed_before_submit'
-                        elif stop in RETRYABLE_INPUT_STOPS:
+                        if stop in RETRYABLE_INPUT_STOPS or stop in TERMINAL_INPUT_STOPS:
                             evidence = 'transient_before_submit'
+                    if self.model_selection_failed_before_submit(task, source, raw):
+                        evidence = 'transient_before_submit'
                     if (source['status'] == 'failed' and source['project_id'] == task['project']
                             and source['profile'] == task['profile'] and source['kind'] == task['kind'] and not raw.get('media_ids') and not raw.get('files')
-                            and ((evidence in ('transient_before_submit', 'confirmed_before_submit') and stage == 'preparing')
+                            and ((evidence in ('transient_before_submit', 'confirmed_before_submit') and stage == 'preparing'
+                                  and raw.get('submit_checkpoint_at') is None)
                                  or (evidence in PROVIDER_REFUSALS and stage == 'submitting'
                                      and task['params'].get('count') == 1))):
                         retry_evidence = evidence
@@ -276,6 +277,8 @@ class Console:
             if isinstance(exc, PreSubmissionFailure) and not provenance:
                 result["submission"] = {"status":"not_submitted","stage":"preparing"}
                 retry_evidence = "confirmed_before_submit"
+            elif retry_evidence == 'transient_before_submit':
+                result['submission'] = {'status':'not_submitted','stage':'preparing'}
             if task['kind'] in ('image','video'):
                 from task_coordinator import Coordinator
                 result['self_recovery'] = [e for e in Coordinator().events(task['id']) if e['created'] >= (task.get('started') or 0)]
@@ -318,6 +321,37 @@ class Console:
         get = self.adapter.source_jobs_for_task
         ordinal = task.get('attempt_ordinal', 0)
         return list(get(task['profile'], task['id'], ordinal) if ordinal else get(task['profile'], task['id']))
+
+    def model_selection_failed_before_submit(self, task, source, result):
+        if (source['status'] != 'failed' or source['profile'] != task['profile']
+                or source['kind'] != task['kind'] or source['project_id'] != task['project']
+                or result.get('stage') != 'preparing' or result.get('submit_checkpoint_at') is not None
+                or result.get('media_ids') or result.get('files') or result.get('provider_rejection')):
+            return False
+        model = task['params'].get('model')
+        options = getattr(self.adapter,'models',{}).get(task['kind'],[])
+        label = next((option['label'] for option in options if option['id']==model), None)
+        if not label:
+            return False
+        message = re.escape(f'the model {label!r} is not offered on this account')
+        return bool(re.fullmatch(r'(?:FlowModelUnavailable|FlowError): '+message+r'(?: \(screenshot: [^\r\n]+\))?',
+                                 source.get('error') or ''))
+
+    def resume_unsubmitted_model_selection(self, ident):
+        """Resume a selected historical task only when its exact receipt proves no send."""
+        task = self.store.task(ident)
+        info = self.store.retry_detail(ident)
+        if (not task or not info or info['root_id']!=ident or info['state']!='needs_review'
+                or not info['auto_retry'] or len(info['attempts'])!=1 or task['status']!='failed'
+                or task['kind'] not in RETRY_KINDS or task['params'].get('count')!=1):
+            return False
+        rows = self.source_receipts(task)
+        if len(rows)!=1:
+            return False
+        source = dict(rows[0])
+        result = json.loads(source['result'] or '{}')
+        return (self.model_selection_failed_before_submit(task,source,result)
+                and self.store.resume_unsubmitted_original(ident,task['finished']))
 
     def reconcile_rejected_windows(self, coordinator=None):
         """A provider rejection is not an unknown result, if correlated to one failed attempt."""
@@ -506,11 +540,7 @@ class Console:
             minimum = 1
             eligible = [p for p in projects if p[0] not in used and p[3] >= minimum]
             if not eligible:
-                # Cooling, busy windows, stale credit or missing projects are
-                # temporary: keep the root queued until an account is usable.
-                pool = {account['profile'] for account in self.store.accounts()}
-                if pool and pool <= used:
-                    self.store.stop_retry_wait(root, 'no_account')
+                # Keep waiting for a distinct eligible account and its own project.
                 continue
             source_account = self.store.account(original['profile'])
             for profile, project, email, _ in eligible:

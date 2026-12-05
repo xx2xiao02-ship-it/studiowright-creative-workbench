@@ -71,7 +71,7 @@ let activationUpdating = false;
 let activationPosting = false;
 let activationSignature = null;
 const labels = {
-  status: { queued: "排队中", running: "执行中", succeeded: "已完成", failed: "失败", interrupted: "已中断", cancelled: "已取消" },
+  status: { queued: "排队中", running: "执行中", succeeded: "已完成", failed: "失败", interrupted: "已中断", cancelled: "已取消", review: "结果待核对", waiting_retry: "等待换号" },
   kind: { image: "图片生成", video: "视频生成", quote: "视频报价", sync: "账号同步", login: "账号登录", session_import: "登录信息导入", check: "状态检查", doctor: "环境检查", keepalive: "窗口保活" },
 };
 const schedulerTaskKinds = new Set(['sync', 'login', 'session_import', 'check', 'doctor', 'keepalive', 'quote']);
@@ -447,18 +447,17 @@ async function openFlowScreenshot(event) {
 $('realAccountTable').addEventListener('submit', openFlowScreenshot);
 
 function flowTaskStatusBadge(item) {
-  if (['image','video'].includes(item.kind) && ['failed','interrupted'].includes(item.status) &&
-      !['active','pending_switch'].includes(item.retry?.state) &&
-      (item.retry?.attempts || []).some(a => /no image reply within \d+ s, and no new image is in the project/.test(a.failure_reason || '')))
-    return statusBadge('failed');
-  if (!['image', 'video'].includes(item.kind) || item.status !== 'failed') return statusBadge(item.status);
+  if (!['image', 'video'].includes(item.kind)) return statusBadge(item.status);
   const retry = item.retry;
+  if (retry?.state === 'pending_switch') return statusBadge('waiting_retry');
+  if (['needs_review','interrupted'].includes(retry?.state)) return statusBadge('review');
+  if (item.status !== 'failed') return statusBadge(item.status);
   const failedRounds = new Set((retry?.attempts || [])
     .filter(a => a.ordinal >= 1 && a.ordinal <= 3 && a.status === 'failed' && a.finished)
     .map(a => a.ordinal));
   if (retry?.state === 'exhausted' && failedRounds.size === 3) return statusBadge('failed');
   if (retry?.state === 'succeeded') return statusBadge('succeeded');
-  if (['active', 'pending_switch'].includes(retry?.state)) return statusBadge('queued');
+  if (retry?.state === 'active') return statusBadge('queued');
   return statusBadge('interrupted');
 }
 
