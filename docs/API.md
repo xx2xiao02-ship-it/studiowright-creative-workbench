@@ -358,7 +358,11 @@ Flow 确认接收视频后释放派发名额，其他账号可以继续上传和
 
 单图或单视频（`count: 1`，含参考素材）默认允许最多 3 次自动换号重试。仅在后台确认符合重试条件时继续。Flow 返回已确认的异常活动错误码 7 或结果不明时，停止自动重试。在请求顶层传布尔值 `"auto_retry": false` 可关闭该任务的自动重试。查询和下载始终使用原 `task_id`，用 `retry.auto_retry` 核对设置，用 `retry.attempts` 核对尝试记录。同一请求编号沿用原设置。
 
-在 `params` 里填写 `prompt`、`model`、`aspect` 和 `count`。视频额外填写 `resolution` 与 `duration`，图片不需要这两个字段。模型 ID 从快照取；账号和项目由工作台安排。积分按 Flow 实际报价计费，平台不设单笔积分上限。`max_credits` 可省略；旧调用携带该字段仍可兼容，但不会形成有效上限。
+在 `params` 里填写 `prompt`、`model`、`aspect`、`count`、`resolution` 和 `duration`。图片请求可按示例传 `resolution: "360p"` 和 `duration: 4` 通过兼容校验，这两个字段只用于视频生成。账号和项目由工作台安排。积分按 Flow 实际报价计费，平台不设单笔积分上限。`max_credits` 可省略；旧调用携带该字段仍可兼容，但不会形成有效上限。
+
+### Flow 生图模型
+
+文生图和图生图均使用 `params.model: "nano-banana-2.1"`。接入方请将旧配置中的 `nano-banana-pro` 改为 `nano-banana-2.1`。自动换号沿用请求指定的模型，因此调用方需要同步更新配置。
 
 **复制纯文字生成请求 · 实际提交**
 
@@ -366,10 +370,10 @@ Flow 确认接收视频后释放派发名额，其他账号可以继续上传和
 rid = str(uuid4())
 print("请求编号:", rid, flush=True)
 payload = {
-    "kind": "image",  # 生视频时改为 video，并补上 resolution 和 duration
+    "kind": "image",
     "confirm": True,
-    "params": {"prompt": "一张清晨海边的照片", "model": "填写快照中的模型 ID",
-               "aspect": "16:9", "count": 1}
+    "params": {"prompt": "一张清晨海边的照片", "model": "nano-banana-2.1",
+               "aspect": "16:9", "count": 1, "resolution": "360p", "duration": 4}
 }
 print(call("/api/real-pool/flow", payload, rid))
 ```
@@ -415,7 +419,7 @@ print(call("/api/real-pool/flow", payload, rid))
 
 | 模式 | 在 params 中添加 |
 | --- | --- |
-| 图生图 | `mode: "image-to-image"` 和 `reference_ids`（图片编号数组） |
+| 图生图 | `model: "nano-banana-2.1"`、`mode: "image-to-image"` 和 `reference_ids`（图片编号数组） |
 | Veo / Omni 1.1、1.2 首帧或首尾帧 | `mode: "frames"`、`start_reference_id`，可选 `end_reference_id`（图片编号） |
 | Omni 1.1 Flash 混合参考 | `model: "omni-flash-1.1"`、`mode: "ingredients"` 和 `reference_ids`（图片、MP4 编号数组） |
 

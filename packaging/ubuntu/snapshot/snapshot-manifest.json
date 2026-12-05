@@ -159,7 +159,7 @@
   "workbench/gemini_execution.py": "ed3b70df92a50ed31d9ea95c10ea3206150e8f51c797797e7bff545ce918fd6a",
   "workbench/gemini_image_input.py": "d5f3c8138393a312817f5e618cf3c4e8dd02a83f3b297d6cde3c88987026ab80",
   "workbench/gemini_quota_verification.py": "45d4154b101eceb073c39bb4c8aa0a54feccf2e98d7fb4848082297185ddba09",
-  "workbench/index.html": "bc2355e7d4bcd4403b268b380857ba2ff40ce044818bbd8b1847060cf0a58a96",
+  "workbench/index.html": "e3d272aecaf3a25d88ed9eddddb0d936db5797cbc4dc722f734f4ea7830e9862",
   "workbench/input_backend.py": "9dd728df7d64f2749dde7c23b5fcf3e0417278be8e7f2aba538624f9483f163f",
   "workbench/live_pool.py": "e545700190b382d597d9feafe6aa239b8ac259d7da4c39afcc3ee21a1b4e8922",
   "workbench/material_backfill.py": "d0d7ac01c5af7c4344954f7b0513cc8b73c12e7f5cf8aef30b6dd1c565155c6d",
