@@ -1924,13 +1924,18 @@ async function startGovernanceAudit(service, repair = true) {
       state.channelStatus=currentChannel;
       channelReadFailed=false;
       if (repair) {
+        audit.scanningModelCatalogs=true;
+        renderGovernance();
         try {
           const modelCheck=await postJson('/api/gemini-readiness/models',{});
           if (!Array.isArray(modelCheck?.items)) throw new Error('未读到型号验活结果。');
+          audit.modelDiscovery=Array.isArray(modelCheck.discovery) ? modelCheck.discovery : [];
           audit.modelChecks=modelCheck.items;
           void watchGeminiModelChecks(audit);
         } catch (error) {
           audit.error=[audit.error,error.message || '未能安排型号验活。'].filter(Boolean).join(' ');
+        } finally {
+          audit.scanningModelCatalogs=false;
         }
       }
     }
@@ -2085,6 +2090,7 @@ function renderGovernance() {
   }
   if (isGemini && audit && quota?.refreshing) quotaSummary = ' · 正在读取额度…';
   const runningStatus = authorization?.state==='waiting' ? '' : authorization?.state==='starting' ? '正在打开 Google 授权窗口…' :
+    audit?.scanningModelCatalogs ? '正在向 Google 核对各账号的会员档位和可选型号…' :
     audit?.checkingAfterAuthorization ? '正在复查授权后的派发状态…' : '正在自动检查全部账号…';
   const status = governanceError || verificationProgress || authProgress+(audit?.running ? runningStatus : audit?.checkedAt ? dateTime(audit.checkedAt)+' · '+summary+
     (audit.probes ? ` · 云端验活 ${audit.probes} 个账号` : '') : '') + quotaSummary + (audit?.error ? ' '+audit.error : '');
@@ -2094,6 +2100,7 @@ function renderGovernance() {
     if (!modelChecks.has(result.account_key)) modelChecks.set(result.account_key,[]);
     modelChecks.get(result.account_key).push(result);
   }
+  const officialCatalogs=new Map((audit?.modelDiscovery || []).map(row=>[row.account_key,row]));
   const detailRows=rows.map(({account,status,issues,note})=>{
     const visibleIssues=isGemini && audit?.running ? issues.filter(issue=>!['confirmed_verification','confirmed_reauth'].includes(issue.key)) : issues;
     const reasons=[...new Set(visibleIssues.map(issue=>issue.title.replace(/^固定任务窗口绑定待核对$/,'任务窗口绑定待核对')))];
@@ -2101,7 +2108,13 @@ function renderGovernance() {
       ? '<p>请在账号页打开该账号的 Google 验证，完成后再重新检查。</p>' : '';
     const key=account.key?.replace(/^flow-account-/,'');
     const modelDetails=isGemini ? renderGeminiModelChecks(modelChecks.get(key),key) : '';
+    const catalog=officialCatalogs.get(key);
+    const plan=catalog?.tier_name || account.gemini_subscription_tier;
+    const catalogStatus=isGemini && catalog ? (catalog.status==='catalog_unavailable' ? '官方型号目录暂未读到' :
+      catalog.status==='authorization_not_ready' ? '账号尚未完成官方授权' :
+      catalog.status==='partial' ? '官方型号目录部分已读取' : '') : '';
     return `<article class="governance-row"><div><strong>${esc(governanceAccountName(account))}</strong><span class="governance-result" data-state="${status}">${esc(!isGemini && status==='ready' ? '就绪' : governanceAuditLabels[status])}</span>
+      ${isGemini && plan ? '<p>会员档位 '+esc(plan)+'</p>' : ''}${catalogStatus ? '<p>'+esc(catalogStatus)+'</p>' : ''}
       ${note ? '<p>'+esc(note)+'</p>' : ''}${reasons.map(reason=>'<p>'+esc(reason)+'</p>').join('')}${nextStep}${modelDetails}</div></article>`;
   }).join('');
   let body;

@@ -1,8 +1,9 @@
 """Durable FIFO jobs, round-robin account assignment, and pinned conversations."""
 import hashlib,json,os,re,sqlite3,threading,time,uuid
+from concurrent.futures import ThreadPoolExecutor
 from itertools import chain,islice
 from pathlib import Path
-from official_runtime import (OfficialRuntime,MODEL,CHANNEL,TEMPORARY_LAUNCH_FAILURE,AUTH_UNSENT,
+from official_runtime import (OfficialRuntime,MODEL,CHANNEL,TEMPORARY_LAUNCH_FAILURE,AUTH_UNSENT,official_network_env,
                               BAD_REPLY,INCOMPLETE_REPLY,generic_refusal,individual_quota_notice)
 from official_reauth import Reauthorization,SCHEMA as REAUTH_SCHEMA,private_bytes
 import gemini_image_input as vision
@@ -10,6 +11,7 @@ from gemini_completion import saved_capacity_completion, RECOVERED
 from gemini_effort import (ADVANCED_MODELS,DEFAULT_TEXT_MODEL,FLASH_FAMILY,HYDROGEN_FAMILY,MODELS,PARTNER_FAMILIES,
                            THOUGHT_LEVELS,model_family,resolve,resolve_hydrogen_fallback)
 from official_quota import QUOTA_WINDOWS,quota_restriction,reader_for
+from official_catalog import CATALOG_SCHEMA,read_catalog
 from dispatch_limit import DispatchBusy
 
 # Ownership is explicit: queued official jobs or a saved native official conversation.
@@ -29,7 +31,7 @@ READINESS_RECOVERABLE_BLOCKS=('provider_error','provider_connection_failed','pro
 READINESS_REPLY='GEMINI_READY'
 READINESS_PROMPT='这是创作工作台的云端连通性检查。请只回复 GEMINI_READY，不要添加其他文字。'
 MODEL_READINESS_RECENT_SECONDS=30*60
-MAX_WAITING_MODEL_CHECKS=100
+MAX_WAITING_MODEL_CHECKS=50*len(ADVANCED_MODELS)
 MAX_TIMEOUT_ATTEMPTS=4
 IMAGE_SESSION_START_TIMEOUT='protocol_timeout_2'
 CONTEXT_BRIDGE_MAX_TURNS=12
@@ -196,9 +198,10 @@ class OfficialPool:
     def __init__(self,pool,runtime=None):
         self.pool=pool
         self.runtime=runtime or OfficialRuntime(pool.state_dir/'official-runtime.json',
-                                                excluded_accounts=pool.removed_gemini_accounts)
+                                                excluded_accounts=pool.removed_gemini_accounts,evidence_db=pool.path)
         self.stop=threading.Event();self.wake=threading.Event();self.threads=[]
         self.claim_lock = threading.Lock()
+        self.catalog_scan_lock = threading.Lock()
         with pool.connection() as db:
             db.executescript('''
               CREATE TABLE IF NOT EXISTS official_dispatch_settings(
@@ -250,6 +253,7 @@ class OfficialPool:
                 db.execute('ROLLBACK')
                 raise
             db.executescript(REAUTH_SCHEMA)
+            db.executescript(CATALOG_SCHEMA)
             # Interrupted submitted jobs stay unknown; queued jobs were never sent and are not replayed after restart.
             db.executescript("""BEGIN IMMEDIATE;
                 UPDATE requests SET status='unknown',note='原请求超时；重启前未开始补发。'
@@ -744,7 +748,9 @@ class OfficialPool:
     def model_check_receipt(db, key, model, now):
         """Prefer an in-flight check, then the latest genuine result for this exact pair."""
         rows = db.execute("""SELECT r.request_id,r.status,r.finished,r.created,r.response,
-                j.reason,j.model_readiness,m.total_ms
+                j.reason,j.model_readiness,m.total_ms,
+                EXISTS (SELECT 1 FROM official_attempts a WHERE a.request_id=r.request_id
+                        AND a.submitted=1 AND a.status='completed') AS submitted_success
             FROM requests r JOIN official_jobs j USING(request_id)
             LEFT JOIN request_metrics m USING(request_id)
             WHERE r.account_key=? AND j.model=?
@@ -756,7 +762,7 @@ class OfficialPool:
                      COALESCE(r.finished,r.created) DESC, r.rowid DESC""",
             (key, model, now-MODEL_READINESS_RECENT_SECONDS))
         for row in rows:
-            if row['status']=='completed' and (not (row['response'] or '').strip()
+            if row['status']=='completed' and (not row['submitted_success'] or not (row['response'] or '').strip()
                                               or individual_quota_notice(row['response'])):
                 continue
             return row
@@ -771,40 +777,104 @@ class OfficialPool:
         age = now - (receipt['finished'] or receipt['created'])
         return 0 <= age <= (MODEL_READINESS_RECENT_SECONDS if receipt['status']=='completed' else 30)
 
-    def check_registered_models(self, items, *, enqueue=False):
-        """Report and optionally queue low-priority checks for registered models."""
+    def refresh_model_catalogs(self, items):
+        """Ask the official signed-in client for account-specific plans and options."""
+        if self.pool.maintenance():
+            return []
+        with self.catalog_scan_lock:
+            settings = self.runtime.settings() or {}
+            keys = [key for key in permitted_account_keys(items) if key in settings.get('accounts',{})]
+            catalog = self.runtime.catalog_accounts()
+            env = official_network_env()
+
+            def refresh(key):
+                previous = catalog.get(key)
+                if previous and 0 <= time.time()-previous['checked'] < 60:
+                    return {'account_key':key,'status':'confirmed' if previous['complete'] else 'partial','tier_name':previous['tier_name'],
+                            'models':sorted(previous['models'])}
+                try:
+                    account = self.runtime.account(key)
+                    if not account:
+                        return {'account_key':key,'status':'authorization_not_ready'}
+                    result = read_catalog(account,env)
+                except (OSError,ValueError,TypeError,AttributeError,subprocess.SubprocessError):
+                    return {'account_key':key,'status':'catalog_unavailable'}
+                now = time.time()
+                models = result['models']
+                if result['incomplete'] and previous:
+                    models = sorted(set(models) | previous['verified'])
+                try:
+                    with self.pool.connection() as db:
+                        db.execute("""INSERT INTO official_model_catalog(account_key,email,checked,tier_id,tier_name,models,complete)
+                                      VALUES(?,?,?,?,?,?,?) ON CONFLICT(account_key) DO UPDATE SET email=excluded.email,
+                                      checked=excluded.checked,tier_id=excluded.tier_id,tier_name=excluded.tier_name,
+                                      models=excluded.models,complete=excluded.complete""",
+                                   (key,account['email'],now,result['tier_id'],result['tier_name'],json.dumps(models),int(not result['incomplete'])))
+                except sqlite3.Error:
+                    return {'account_key':key,'status':'catalog_unavailable'}
+                return {'account_key':key,'status':'partial' if result['incomplete'] else 'confirmed',
+                        'tier_name':result['tier_name'],'models':models}
+
+            with ThreadPoolExecutor(max_workers=3) as workers:
+                results = list(workers.map(refresh,keys))
+            self.runtime.invalidate_catalog()
+            return results
+
+    @staticmethod
+    def confirm_catalog_model(db, key, email, model, finished, request_id):
+        return bool(db.execute("""INSERT INTO official_verified_models
+            SELECT c.account_key,c.email,?,?,? FROM official_model_catalog c
+            WHERE c.account_key=? AND c.email=? AND EXISTS (SELECT 1 FROM json_each(c.models) WHERE value=?)
+            ON CONFLICT(account_key,email,model) DO UPDATE SET verified=excluded.verified,
+                request_id=excluded.request_id WHERE excluded.verified>=official_verified_models.verified""",
+            (model,finished,request_id,key,email,model)).rowcount)
+
+    def check_registered_models(self, items, *, enqueue=False, selected_model=None):
+        """Queue opens only for the exact model. A listed model is not dispatchable until it replies."""
         from live_pool import Conflict
 
         available = self.runtime.inventory()
         models = self.runtime.text_models()
-        quota = self.account_quotas(models)
+        catalog = self.runtime.catalog_accounts()
+        keys = self.priority_order([key for key in permitted_account_keys(items) if key in models or key in catalog])
+        quota = self.account_quotas(keys)
         now = time.time()
         rows = []
-        for key in self.priority_order([key for key in permitted_account_keys(items) if key in models]):
-            for model in sorted(models[key]):
-                result = {'account_key':key, 'model':model, 'status':'unchecked'}
-                with self.pool.connection() as db:
-                    receipt = self.model_check_receipt(db,key,model,now)
-                    reason = (self.model_reason(db,key,available,model,quota,now)
-                              or account_quota_restriction(model,quota.get(key,{}),now))
-                if enqueue and not reason and not self.reuse_model_check(receipt,now):
-                    try:
-                        self.generate(key,READINESS_PROMPT,str(uuid.uuid4()),items,model=model,
-                                      readiness_probe=True,model_readiness=True,retry_policy='never')
-                    except DispatchBusy:
-                        result.update(status='deferred',reason='model_check_queue_full')
-                    except (Conflict,ValueError):
-                        result.update(status='blocked',reason='model_check_state_changed')
-                    else:
-                        with self.pool.connection() as db:
-                            receipt = self.model_check_receipt(db,key,model,time.time())
-                if reason:
-                    result.update(status='blocked',reason=reason)
-                elif receipt and result['status']=='unchecked':
-                    result.update({name:receipt[name] for name in ('request_id','status','finished','reason','total_ms')},
-                                  source='model_check' if receipt['model_readiness'] else 'existing_call',
-                                  stale=receipt['status']=='completed' and not self.reuse_model_check(receipt,time.time()))
-                rows.append(result)
+        promoted = False
+        pairs = [(key,model) for key in keys for model in sorted(models.get(key,set()) | catalog.get(key,{}).get('models',set()))
+                 if selected_model is None or model==selected_model]
+        # Prioritize fresh capabilities ahead of retesting existing registrations.
+        pairs.sort(key=lambda pair: pair[1] in models.get(pair[0],set()))
+        for key, model in pairs:
+            result = {'account_key':key, 'model':model, 'status':'unchecked'}
+            with self.pool.connection() as db:
+                receipt = self.model_check_receipt(db,key,model,now)
+                reason = (self.model_reason(db,key,available,model,quota,now)
+                          or account_quota_restriction(model,quota.get(key,{}),now))
+                if (enqueue and not reason and key in catalog and model not in models.get(key,set())
+                        and receipt and receipt['status']=='completed' and self.reuse_model_check(receipt,now)):
+                    promoted |= self.confirm_catalog_model(db,key,catalog[key]['email'],model,
+                                                           receipt['finished'],receipt['request_id'])
+            if enqueue and not reason and not self.reuse_model_check(receipt,now):
+                try:
+                    self.generate(key,READINESS_PROMPT,str(uuid.uuid4()),items,model=model,
+                                  readiness_probe=True,model_readiness=True,retry_policy='never')
+                except DispatchBusy:
+                    result.update(status='deferred',reason='model_check_queue_full')
+                except (Conflict,ValueError):
+                    result.update(status='blocked',reason='model_check_state_changed')
+                else:
+                    with self.pool.connection() as db:
+                        receipt = self.model_check_receipt(db,key,model,time.time())
+            if reason:
+                result.update(status='blocked',reason=reason)
+            elif receipt and result['status']=='unchecked':
+                result.update({name:receipt[name] for name in ('request_id','status','finished','reason','total_ms')},
+                              source='model_check' if receipt['model_readiness'] else 'existing_call',
+                              stale=receipt['status']=='completed' and not self.reuse_model_check(receipt,time.time()))
+            rows.append(result)
+        if promoted:
+            self.runtime.invalidate_catalog()
         return rows
 
     def account_quotas(self, keys):
@@ -846,7 +916,8 @@ class OfficialPool:
         if advanced and readiness_probe and quota_recheck is None and not model_readiness:
             raise ValueError('高级模型仅用于文字对话。')
         models=self.runtime.text_models() if advanced or default_model or legacy_flash else {}
-        if advanced and account!='auto' and model not in models.get(account,()):
+        catalog_models = self.runtime.catalog_accounts().get(account,{}).get('models',set()) if model_readiness else set()
+        if advanced and account!='auto' and model not in models.get(account,()) and model not in catalog_models:
             raise ValueError('所选账号未开通该模型和思考等级。')
         if conversation_id:self.pool.conversation_id(conversation_id)
         payload={'account':account,'prompt':prompt,'conversation_id':conversation_id,'model':model or MODEL}
@@ -1069,6 +1140,9 @@ class OfficialPool:
                 for row in rows:
                     if probe_only is not None and bool(row['readiness_probe']) != probe_only:continue
                     quota_probe = bool(row['readiness_probe'] and (row['job_reason'] or '').startswith(QUOTA_RECHECK_PREFIX))
+                    discovery=None
+                    if row['model_readiness']:
+                        discovery=self.runtime.catalog_accounts().get(row['account_key'])
                     if row['readiness_probe'] and db.execute(
                             """SELECT 1 FROM requests r JOIN official_jobs j USING(request_id)
                                WHERE (j.readiness_probe=0 AND (r.status='queued' OR (?=0 AND r.status='dispatching')))
@@ -1108,7 +1182,8 @@ class OfficialPool:
                         elif row['model'] in ADVANCED_MODELS and row['model'] not in models.get(row['account_key'],()):
                             reason='model_account_unavailable'
                     if not reason and (not row['readiness_probe'] or row['model_readiness']):
-                        if row['model'] in ADVANCED_MODELS and row['model'] not in models.get(row['account_key'],()):
+                        if (row['model'] in ADVANCED_MODELS and row['model'] not in models.get(row['account_key'],())
+                                and not (discovery and row['model'] in discovery['models'])):
                             reason='model_account_unavailable'
                         else:
                             reason=account_quota_restriction(row['model'],quota.get(row['account_key'],{}),time.time())
@@ -1158,6 +1233,9 @@ class OfficialPool:
                     if resumed:db.execute("UPDATE official_reauth SET state='resending' WHERE request_id=?",(row['request_id'],))
                     job=dict(row)
                     job['context_prompt']=context_prompt
+                    if discovery and row['model'] in discovery['models']:
+                        job['catalog_email']=discovery['email']
+                        job['discovery_probe']=row['model'] not in models.get(row['account_key'],())
                     db.execute('COMMIT');return {**job,'readiness_recovery':recovery,'timeout_block':timeout_block,'ordinal':ordinal}
                 db.execute('COMMIT');return None
             except BaseException:db.execute('ROLLBACK');raise
@@ -1259,7 +1337,10 @@ class OfficialPool:
         if job.get('reauth_state')=='queued':
             return run(*args,audit/'attempt-2')
         ordinal=job.get('ordinal',1)
-        result=run(*args,audit if ordinal==1 else audit/f'attempt-{ordinal}',**({'probe':True} if job.get('readiness_probe') else {}))
+        probe_options={'probe':True} if job.get('readiness_probe') else {}
+        if job.get('discovery_probe'):
+            probe_options['discovery_probe']=True
+        result=run(*args,audit if ordinal==1 else audit/f'attempt-{ordinal}',**probe_options)
         if job.get('readiness_probe'):
             if result.get('reason')==AUTH_UNSENT:
                 return {**result,'reason':'readiness_authorization_required'}
@@ -1326,6 +1407,7 @@ class OfficialPool:
             note='建立 Gemini 会话超时，图片尚未发送。'
         if status=='unknown' and reason=='timeout_unconfirmed':
             note='等待 Gemini 回复超时，'+('已保留部分回复；' if result.get('response') else '')+'最终结果未确认，未重发。'
+        confirmed_catalog_model=False
         with self.pool.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             try:
@@ -1333,6 +1415,10 @@ class OfficialPool:
                 if not updated.rowcount:
                     db.execute('ROLLBACK');return
                 self.finish_attempt(db,job['request_id'],result,now)
+                if (job.get('catalog_email') and job.get('model_readiness') and status=='completed'
+                        and result.get('submitted') is True and (result.get('response') or '').strip()==READINESS_REPLY):
+                    confirmed_catalog_model=self.confirm_catalog_model(db,job['account_key'],job['catalog_email'],
+                                                                       job['model'],now,job['request_id'])
                 if status=='completed' and job.get('timeout_block'):
                     db.execute('DELETE FROM official_account_blocks WHERE account_key=? AND reason=? AND created=?',
                                (job['account_key'],*job['timeout_block']))
@@ -1372,6 +1458,8 @@ class OfficialPool:
                         db.execute('INSERT INTO official_account_blocks VALUES(?,?,?) ON CONFLICT(account_key) DO UPDATE SET reason=excluded.reason,created=excluded.created',(job['account_key'],reason or status,now))
                 db.execute('COMMIT')
             except BaseException:db.execute('ROLLBACK');raise
+        if confirmed_catalog_model:
+            self.runtime.invalidate_catalog()
 
     def run_image(self,job):
         from material_vision import analyze

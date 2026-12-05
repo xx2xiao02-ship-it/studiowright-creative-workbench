@@ -2248,20 +2248,29 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
                 model_readiness = self.path=='/api/gemini-readiness/models'
                 lengths = self.headers.get_all('Content-Length',[])
                 if (self.headers.get('Transfer-Encoding') or len(lengths)!=1
-                        or not re.fullmatch(r'[1-9]\d?', lengths[0]) or (not model_readiness and lengths != ['2'])):
+                        or not re.fullmatch(r'[1-9]\d{0,2}', lengths[0]) or int(lengths[0])>160
+                        or (not model_readiness and lengths != ['2'])):
                     return self.json_response(400, {'error':'请求格式不正确。'})
                 request = self.rfile.read(int(lengths[0]))
                 account = None
+                discover_only = False
+                selected_model = None
                 if model_readiness:
+                    from gemini_effort import ADVANCED_MODELS
                     try:
                         body = json.loads(request)
                     except (ValueError,TypeError):
                         return self.json_response(400, {'error':'请求格式不正确。'})
-                    if isinstance(body,dict) and set(body)=={'account'} and isinstance(body['account'],str) \
-                            and re.fullmatch(r'flow-account-[0-9a-f]{64}',body['account']):
-                        account = body['account']
-                    elif body != {}:
+                    if (not isinstance(body,dict) or set(body)-{'account','discover_only','model'}
+                            or ('account' in body and (not isinstance(body['account'],str)
+                                or not re.fullmatch(r'flow-account-[0-9a-f]{64}',body['account'])))
+                            or ('model' in body and ('account' not in body or not isinstance(body['model'],str)
+                                or body['model'] not in ADVANCED_MODELS))
+                            or type(body.get('discover_only',False)) is not bool):
                         return self.json_response(400, {'error':'请选择一个已登记的 Gemini 账号。'})
+                    account = body.get('account')
+                    discover_only = body.get('discover_only',False)
+                    selected_model = body.get('model')
                 elif request != b'{}':
                     return self.json_response(400, {'error':'请求格式不正确。'})
                 from official_quota import snapshot,reader_for
@@ -2281,7 +2290,9 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
                             items = [item for item in items if item.get('key')==account]
                             if not items:
                                 return self.json_response(404, {'error':'未找到该 Gemini 账号。'})
-                        return self.json_response(200, {'items':official.check_registered_models(items, enqueue=True)})
+                        discovery = official.refresh_model_catalogs(items)
+                        return self.json_response(200, {'discovery':discovery,
+                            'items':official.check_registered_models(items,enqueue=not discover_only,selected_model=selected_model)})
                     quota=reader_for(official.runtime).snapshot(refresh=False)
                     snapshot_accounts=sources.snapshot().get('real_accounts',{})
                     probes=official.queue_readiness_probes(snapshot_accounts.get('items',[]),quota['accounts'],

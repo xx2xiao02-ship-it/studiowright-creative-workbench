@@ -12,9 +12,11 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'packaging/ubuntu/snapshot/workbench'))
 from live_pool import RealPool
+from official_catalog import collect_catalog
 from official_pool import READINESS_REPLY
 from server import make_handler
 from test_flow_regressions import fixture_directory
+from test_official_runtime_token import make_runtime
 
 
 ACCOUNT = 'a' * 64
@@ -33,7 +35,7 @@ class GeminiModelReadiness(unittest.TestCase):
         self.available = {ACCOUNT: True, OTHER: True}
         self.models = {ACCOUNT: {CARBON, NEON}, OTHER: {NEON}}
         self.runtime = SimpleNamespace(inventory=lambda: self.available,
-                                       text_models=lambda: self.models, run=Mock())
+                                       text_models=lambda: self.models, run=Mock(), catalog_accounts=lambda: {})
         self.official.runtime = self.runtime
         self.official.account_quotas = lambda _keys: {}
         self.items = [{'key': 'flow-account-' + key} for key in self.available]
@@ -99,12 +101,14 @@ class GeminiModelReadiness(unittest.TestCase):
                 self.assertIsNone(self.official.claim())
                 request = Request(origin + PATH, data=b'{}', headers={
                     'Content-Type': 'application/json', 'X-Workbench-Request': '1', 'Origin': origin})
-                with patch('official_runtime.check_official_network', return_value=True):
-                    scoped = Request(origin + PATH, data=json.dumps({'account':'flow-account-'+OTHER}).encode(),
+                with patch('official_runtime.check_official_network', return_value=True), \
+                     patch.object(self.official,'refresh_model_catalogs',return_value=[]):
+                    scoped = Request(origin + PATH, data=json.dumps({'account':'flow-account-'+OTHER,'model':NEON}).encode(),
                                      headers=dict(request.header_items()))
                     with client.open(scoped, timeout=5) as response:
                         [item] = json.load(response)['items']
                     self.assertEqual(item['account_key'], OTHER)
+                    self.assertEqual(item['model'],NEON)
                     self.assertIsNone(self.official.claim())
                     with client.open(request, timeout=5) as response:
                         rows = json.load(response)['items']
@@ -114,3 +118,54 @@ class GeminiModelReadiness(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join(timeout=3)
+
+
+class OfficialModelDiscovery(unittest.TestCase):
+    def test_uses_official_tier_and_each_models_actual_efforts_without_prompt(self):
+        requests=[]
+        def call(method, params):
+            requests.append((method,params))
+            if method=='initialize': return {}
+            family=params.get('value','gemini-4-hydrogen')
+            levels=['low','medium'] if family.endswith('hydrogen') else ['high']
+            return {'sessionId':'in-memory',
+                    '_meta':{'antigravity':{'tier':{'id':'g1-pro-tier','name':'Google AI Pro','upgradeUri':'private'}}},
+                    'configOptions':[
+                        {'category':'model','id':'model','currentValue':family,
+                         'options':[{'value':'gemini-4-hydrogen'},{'value':'gemini-4-neon'},
+                                    {'value':'gemini-4-carbon','disabled':True}]},
+                        {'category':'thought_level','options':[{'value':level} for level in levels]}]}
+        result=collect_catalog(call,Path('/fixture'))
+        self.assertEqual(result, {'tier_id':'g1-pro-tier','tier_name':'Google AI Pro','incomplete':False,
+            'models':['gemini-4-hydrogen-low','gemini-4-hydrogen-medium','gemini-4-neon-high']})
+        self.assertEqual([name for name,_ in requests], ['initialize','session/new','session/set_config_option'])
+
+    def test_discovery_is_per_identity_and_does_not_enable_a_model_before_real_reply(self):
+        root=self.enterContext(fixture_directory())
+        runtime,profile,cli,_=make_runtime(root)
+        configuration=runtime.settings()
+        configuration['accounts'][ACCOUNT]['advanced_text_models']=['gemini-4-hydrogen-medium']
+        runtime.config.write_text(json.dumps(configuration))
+        pool=RealPool(root,root,browser_inventory=lambda:None)
+        self.addCleanup(pool.close)
+        official=pool.official
+        official.account_quotas=lambda _keys: {}
+        items=[{'key':'flow-account-'+ACCOUNT}]
+        with patch('official_pool.read_catalog',return_value={
+            'tier_id':'g1-pro-tier','tier_name':'Google AI Pro','models':[NEON], 'incomplete':False}) as scan:
+            [reported]=official.refresh_model_catalogs(items)
+        self.assertEqual(reported['tier_name'],'Google AI Pro')
+        self.assertEqual(scan.call_args.args[0]['root'],profile)
+        self.assertNotIn(NEON,official.runtime.text_models()[ACCOUNT])
+        self.assertNotIn(ACCOUNT,official.runtime.catalog_accounts({ACCOUNT:{'email':'different@example.com'}}))
+        with self.assertRaisesRegex(ValueError,'未开通'):
+            official.generate(ACCOUNT,'business',str(uuid4()),items,model=NEON)
+        official.check_registered_models(items,enqueue=True)
+        job=official.claim()
+        self.assertEqual(job['model'],NEON)
+        self.assertTrue(job['discovery_probe'])
+        self.assertNotIn(NEON,official.runtime.text_models()[ACCOUNT])
+        official.finish(job,{'status':'completed','submitted':True,'response':READINESS_REPLY,'native':str(uuid4())})
+        self.assertIn(NEON,official.runtime.text_models()[ACCOUNT])
+        self.assertIn(NEON,official.runtime.account(ACCOUNT)['advanced_text_models'])
+        self.assertEqual(official.runtime.settings(),configuration)

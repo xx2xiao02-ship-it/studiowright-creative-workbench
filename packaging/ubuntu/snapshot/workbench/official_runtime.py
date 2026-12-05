@@ -1,6 +1,7 @@
 """Account-pinned official CLI transport; no browser, retry, fallback, or shell."""
-import ast,errno,http.client,json,os,re,selectors,signal,subprocess,time
+import ast,errno,http.client,json,os,re,selectors,signal,sqlite3,subprocess,threading,time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from gemini_execution import call_budget
 from gemini_effort import ADVANCED_MODELS,DEFAULT_TEXT_MODEL,NEON_FAMILY,resolve
@@ -92,9 +93,42 @@ def check_official_network():
 
 
 class OfficialRuntime:
-    def __init__(self,config,*,excluded_accounts=None):
+    def __init__(self,config,*,excluded_accounts=None,evidence_db=None):
         self.config=Path(config)
         self.excluded_accounts=excluded_accounts
+        self.evidence_db=Path(evidence_db) if evidence_db else None
+        self.catalog_lock=threading.Lock()
+        self.catalog_cache=(0,{})
+
+    def invalidate_catalog(self):
+        with self.catalog_lock:
+            self.catalog_cache=(0,{})
+
+    def catalog_accounts(self, accounts=None):
+        if self.evidence_db is None or not self.evidence_db.is_file() or self.evidence_db.is_symlink():
+            return {}
+        if accounts is None:
+            accounts=(self.settings() or {}).get('accounts',{})
+        with self.catalog_lock:
+            now=time.monotonic()
+            deadline, catalog = self.catalog_cache
+            if now>=deadline:
+                catalog={}
+                try:
+                    with closing(sqlite3.connect(self.evidence_db.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+                        db.row_factory=sqlite3.Row
+                        for row in db.execute('SELECT * FROM official_model_catalog'):
+                            models={model for model in json.loads(row['models']) if isinstance(model,str) and model in ADVANCED_MODELS}
+                            catalog[row['account_key']]={**dict(row),'models':models,'verified':set()}
+                        for row in db.execute('SELECT account_key,email,model FROM official_verified_models'):
+                            item=catalog.get(row['account_key'])
+                            if item and item['email']==row['email'] and row['model'] in item['models']:
+                                item['verified'].add(row['model'])
+                except (OSError,ValueError,TypeError,sqlite3.Error):
+                    catalog={}
+                self.catalog_cache=(now+1,catalog)
+        return {key:row for key,row in catalog.items() if isinstance(accounts.get(key),dict)
+                and str(accounts[key].get('email','')).casefold()==row['email'].casefold()}
 
     def settings(self):
         if self.config.is_symlink() or not self.config.is_file():return None
@@ -180,8 +214,10 @@ class OfficialRuntime:
         if not DENY<=set(policy.get('permissions',{}).get('deny',[])):return None
         if not (root/'workspace').is_dir():return None
         self._backup_token(key,token)
+        catalog=self.catalog_accounts(data['accounts']).get(key,{})
         return {'root':root,'binary':Path(data['binary']),'email':identity,
-                'advanced_text_models':self._text_models(item)}
+                'advanced_text_models':self._text_models(item) | catalog.get('verified',set()),
+                'discovered_text_models':catalog.get('models',set())}
 
     @staticmethod
     def _text_models(item):
@@ -193,9 +229,10 @@ class OfficialRuntime:
     def text_models(self):
         try:
             accounts=(self.settings() or {}).get('accounts',{})
-            return {key:self._text_models(item) for key,item in accounts.items()
+            catalog=self.catalog_accounts(accounts)
+            return {key:self._text_models(item) | catalog.get(key,{}).get('verified',set()) for key,item in accounts.items()
                     if isinstance(item,dict) and (isinstance(item.get('advanced_text_models'),list)
-                                                   or item.get('neon_text_enabled') is True)}
+                                                   or item.get('neon_text_enabled') is True or key in catalog)}
         except (OSError,ValueError,TypeError,AttributeError):
             return {}
 
@@ -209,7 +246,7 @@ class OfficialRuntime:
             except (OSError,ValueError,TypeError,KeyError):result[key]=False
         return result
 
-    def run(self,key,prompt,native,audit,*,probe=False,model=None):
+    def run(self,key,prompt,native,audit,*,probe=False,model=None,discovery_probe=False):
         selected=resolve(model or DEFAULT_TEXT_MODEL)
         account=self.account(key)
         if not account:return {'submitted':False,'status':'failed','reason':'authorization_not_ready'}
@@ -219,7 +256,8 @@ class OfficialRuntime:
              'XDG_DATA_HOME':str(home/'.local/share'),'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','TERM':'xterm-256color'}
         env.update(official_network_env())
         if selected in ADVANCED_MODELS:
-            if selected not in account.get('advanced_text_models',()) and not (probe and selected==DEFAULT_TEXT_MODEL):
+            discovered = probe and discovery_probe and selected in account.get('discovered_text_models',())
+            if selected not in account.get('advanced_text_models',()) and not discovered and not (probe and selected==DEFAULT_TEXT_MODEL):
                 return {'submitted':False,'status':'failed','reason':'model_account_unavailable'}
             # Match the SSH OAuth path used to enroll this headless CLI account.
             env['SSH_TTY']='workbench'

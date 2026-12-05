@@ -347,6 +347,7 @@ class RealPool:
             from official_pool import OFFICIAL_REQUEST_SQL,busy_official
             from gemini_effort import text_model_options
             status = self.official.public_status()
+            catalog = self.official.runtime.catalog_accounts(registered)
             for item in real_accounts.get('items', []):
                 account = item.get('key', '').removeprefix('flow-account-')
                 official = status['accounts'].get(account, {})
@@ -356,8 +357,11 @@ class RealPool:
                             keepalive_state='not_required', keepalive_note='官方调用不使用网页保活；手动暂停和官方通道未确认限制保留。')
                 enrolled = registered.get(account)
                 tier = enrolled.get('subscription_tier') if isinstance(enrolled, dict) else None
-                if item['gemini'] == 'verified' and isinstance(tier, str) and tier in OFFICIAL_GEMINI_SUBSCRIPTIONS:
-                    item['gemini_subscription_tier'] = OFFICIAL_GEMINI_SUBSCRIPTIONS[tier]
+                if item['gemini'] == 'verified':
+                    discovered = catalog.get(account,{})
+                    label = discovered.get('tier_name') or (OFFICIAL_GEMINI_SUBSCRIPTIONS.get(tier) if isinstance(tier, str) else None)
+                    if label:
+                        item['gemini_subscription_tier'] = label
                 with self.connection() as db:
                     pref=db.execute('SELECT gemini_enabled FROM account_preferences WHERE account_key=?',(account,)).fetchone()
                     item['gemini_enabled']=not pref or pref[0] != 0
