@@ -23,6 +23,20 @@ test('Gemini account heading shows its verified membership separately from avail
   assert.equal(heading({gemini:'verified',gemini_removed:true,gemini_subscription_tier:'Google AI Pro'}), '<span>Gemini</span>');
 });
 
+test('Gemini Pro and Ultra membership has a badge independently of verified model colors', () => {
+  const context = vm.createContext({});
+  for (const name of ['esc','accountAvatarMarkup']) load(name,context);
+  const render = context.accountAvatarMarkup;
+  const pro = render('gol2xiao',null,'Google AI Pro');
+  assert.match(pro, /aria-label="Google AI Pro"/);
+  assert.match(pro, /class="account-avatar-membership"[^>]*>Pro<\/span>/);
+  assert.doesNotMatch(pro, /has-gemini-/);
+  const ultra = render('account',[{family:'gemini-4-carbon'}],'Google AI Ultra');
+  assert.match(ultra, /aria-label="Google AI Ultra · 可用模型：Gemini 4 Carbon"/);
+  assert.match(ultra, /class="account-avatar-membership"[^>]*>Ultra<\/span>/);
+  assert.doesNotMatch(render('account',null,'Antigravity Starter Quota'), /account-avatar-membership/);
+});
+
 test('Gemini history names stored models and thinking tiers without guessing missing models', () => {
   const context = vm.createContext({chatEffortLabels:{low:'低',medium:'中',high:'高',xhigh:'超高'}});
   load('geminiRecordModelLabel', context);

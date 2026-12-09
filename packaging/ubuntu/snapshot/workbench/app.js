@@ -2605,15 +2605,17 @@ $("realAccountTable").addEventListener("dragend", () => {
   saveAccountOrderFromDom();
 });
 
-function accountAvatarMarkup(identity, modelOptions) {
+function accountAvatarMarkup(identity, modelOptions, membership) {
   const options = Array.isArray(modelOptions) ? modelOptions : [];
   const neon = options.some(option => option?.family === 'gemini-4-neon');
   const carbon = options.some(option => option?.family === 'gemini-4-carbon');
   const models = [neon && 'Gemini 4 Neon', carbon && 'Gemini 4 Carbon'].filter(Boolean);
-  const label = `可用模型：${models.join('、')}`;
+  const plan = /^Google AI (Pro|Ultra)$/.exec(membership)?.[1];
+  const label = [plan && membership, models.length && `可用模型：${models.join('、')}`].filter(Boolean).join(' · ');
   const initial = esc(String(identity).slice(0, 1).toUpperCase());
-  const attributes = models.length ? `role="img" aria-label="${esc(label)}" title="${esc(label)}"` : 'aria-hidden="true"';
-  return `<div class="account-avatar${neon ? ' has-gemini-neon' : ''}${carbon ? ' has-gemini-carbon' : ''}" ${attributes}>${initial}</div>`;
+  const attributes = label ? `role="img" aria-label="${esc(label)}" title="${esc(label)}"` : 'aria-hidden="true"';
+  const badge = plan ? `<span class="account-avatar-membership" aria-hidden="true">${esc(plan)}</span>` : '';
+  return `<div class="account-avatar${neon ? ' has-gemini-neon' : ''}${carbon ? ' has-gemini-carbon' : ''}" ${attributes}>${initial}${badge}</div>`;
 }
 
 function flowNetworkSlot(binding) {
@@ -2800,6 +2802,7 @@ function renderAccounts() {
     const geminiReady = geminiAccountAvailability(item).manual;
     const avatarModels = !flow && geminiReady && !callState.data?.advanced_quota_restriction
       ? item.gemini_model_options : null;
+    const avatarMembership = !flow && item.gemini==='verified' && !item.gemini_removed ? item.gemini_subscription_tier : null;
     const callBlocked = callState.paused ||
       (!channelReadFailed && state.channelStatus?.available === true && state.channelStatus.production_send_available === false) ||
       callState.data?.dispatch_eligible === false;
@@ -2879,7 +2882,7 @@ function renderAccounts() {
       geminiFallback ? `<p><strong>Gemini：</strong>${esc(geminiFallback)}</p>` : '',
     ]).join('');
     const markup = `<article class="account-card${cardState}"${flow ? ` data-flow-account-key="${accountKey}"` : ` draggable="true" data-drag-key="${esc(quotaKey)}"`}>
-      <div class="account-card-heading">${accountAvatarMarkup(identity, avatarModels)}<div class="account-identity"><h3 title="${esc(identity)}">${esc(identity)}</h3>${flow ? `<div class="account-card-meta"><span class="account-login ${signIn ? 'is-login-required' : item.flow_login === 'verified' ? 'is-ready' : ''}">${esc(login)}</span></div>` : ''}</div>
+      <div class="account-card-heading">${accountAvatarMarkup(identity, avatarModels, avatarMembership)}<div class="account-identity"><h3 title="${esc(identity)}">${esc(identity)}</h3>${flow ? `<div class="account-card-meta"><span class="account-login ${signIn ? 'is-login-required' : item.flow_login === 'verified' ? 'is-ready' : ''}">${esc(login)}</span></div>` : ''}</div>
         <div class="account-detail-anchor"><details class="account-details"><summary aria-label="查看 ${esc(identity)} 的详细状态" aria-controls="account-detail-${accountKey}">详情</summary></details><div id="account-detail-${accountKey}" class="account-detail-popup"><strong>账号状态详情</strong>${flow ? `<p>Flow：${esc(flowStatusText)} · ${esc(freshness + observed)}。${hasBalance ? '剩余 ' + esc(balance) + ' 积分。' : ''}未提供积分总额度。</p>${coolingInfo ? `<p>${esc(coolingInfo)}</p>` : ''}${flowActivity ? `<p>当前任务 ${esc(flowActivity.taskId)} · ${esc(flowActivity.stage)}</p>` : ''}<p>Flow · ${esc(flowPerformance)}</p>` : `${officialDetails(official)}<p>Gemini · ${esc(gemPerformance)}</p>`}${issues.length ? `<div class="account-detail-issues"><strong>状态说明</strong>${issues.map(issue => `<p><b>${esc(issue.title)}</b><br>${esc(issue.impact)} ${esc(issue.action)}</p>`).join('')}</div>` : ''}</div></div></div>
       <div class="account-services account-services-single">${flow ? `<div class="account-service account-service-flow${flowOperatorPaused ? ' is-service-operator-paused' : ''}${flowNeedsAttention ? ' is-service-issue' : ''}" role="group" aria-label="${esc(('Flow：' + flowStatusText))}" title="${esc(('Flow：' + flowStatusText))}"><div class="account-service-heading"><span>Flow</span>${flowProgress}<strong class="account-health ${flowHealthClass}">${esc(flowStatusText)}</strong></div><div class="account-flow-value"><div title="${esc(flowBalanceTitle)}"><strong>${esc(balance)}</strong>${flowDailyCredit}<small class="account-quota-reset">下次积分到账 ${esc(flowNextCredit || '待官方更新')}${flowNextCredit && !item.flow_balance_fresh ? '（上次读取）' : ''}</small></div>${cooling ? `<div class="account-cooldown" data-risk-paused="${flowPaused}"${cooldownEnd !== null ? '' : ' aria-label="冷却中，剩余时间待核对"'}><span class="account-cooldown-time">—</span><span class="account-cooldown-label">冷却中</span></div>` : ''}</div></div>` : `<div class="account-service account-service-gemini${geminiNeedsAttention ? ' is-service-issue' : ''}" role="group" aria-label="${esc('Gemini：'+geminiStatusText+(quotaView.message ? ' · '+quotaView.message : ''))}" title="${esc('Gemini：'+geminiStatusText+(quotaView.message ? ' · '+quotaView.message : ''))}"><div class="account-service-heading">${geminiAccountHeading(item)}<strong class="account-health${geminiReady && !geminiNeedsAttention ? '' : ' is-unknown'}">${esc(geminiStatusText)}</strong></div>${item.gemini_removed ? '' : `<div data-account-quota="${accountKey}">${quotaView.html}</div>`}</div>`}</div>
       ${flow ? flowNetworkSlot(item.exit_info) : ''}
