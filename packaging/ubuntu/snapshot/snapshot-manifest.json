@@ -133,7 +133,7 @@
   "workbench/activation.py": "419f52880f8da0b436c9536800a0b256bb8776f83737337f04bb69facd2d14fe",
   "workbench/activation_browser.py": "6e3fb1ad7d0ac6e58051f1f7a71efbb55d9c9a894871f88ba4a9eaa728727eb0",
   "workbench/api-docs.js": "57a884669b3e04959754ce6add05953ce9b6e4576c457527c803afb77eed6fc1",
-  "workbench/app.js": "d44d1a55bd5b57e619d02a9fa2cc65f83de2555f837a0329d46156b7bae8e5f3",
+  "workbench/app.js": "da0a14865cfac707971a291f8cb20ecf8d97ce68924f21d92e4117442764085e",
   "workbench/boot_flow_readiness.py": "9c7776799b3676c1d35b01bdb826caa5bb7008466dbaa93d6998b7643fe08303",
   "workbench/channel_status.py": "93b103309552482395068a2a5b623ec7642ce16ea3eac4a3ec49534d7835fe8c",
   "workbench/crash_recovery.py": "5ec9681a28a218815b1d0d313f10298541fdd4a42474c283b47611efe324952d",

@@ -180,6 +180,23 @@ test('Flow preflight mismatch explains why the account is blocked without reusin
   assert.doesNotMatch(message, /warning-screenshots/);
 });
 
+test('Flow card retains the pending task reason after its screenshot has been viewed', () => {
+  const taskId = '0760b4238cd3c462';
+  const account = {profile:'a',flow_login:'verified'};
+  const window = {profile:'a',task_id:taskId,state:'result_unknown',stage:'submitted'};
+  const snapshot = {flow_coordination:{windows:[window]},
+    tasks:[{source_id:taskId,source_profile:'a',kind:'video',status:'interrupted'}]};
+  const context = vm.createContext({account,snapshot,screenshot:{task_id:taskId,destroyed:true}});
+  for (const name of ['esc','flowLoginNotice','flowAccountReason','flowAccountNoticeMarkup']) load(name,context);
+  const render = () => vm.runInContext("flowAccountNoticeMarkup(flowAccountReason(account,snapshot,{},'binding'),screenshot)",context);
+  assert.match(render(), /原任务结果待核对.*已提交的视频任务 0760b4238cd3c462 尚未取回结果/);
+  assert.match(render(), /重新核对原项目页/);
+  assert.doesNotMatch(render(), /截图|<img/);
+  window.stage = 'submitting';
+  assert.match(render(), /提交结果还需核对/);
+  assert.doesNotMatch(render(), /已提交/);
+});
+
 test('Flow reports a verified Google challenge before stale balances and clears it when the editor is ready', () => {
   const account = {profile:'a',flow_login:'verified',flow_health:'attention',flow_balance_fresh:false,
     flow_balance_error:'未找到该账号登记的 Flow 固定任务页',flow_risk_known:true,flow_pacing_known:true};

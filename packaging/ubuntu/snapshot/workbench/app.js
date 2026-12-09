@@ -316,6 +316,15 @@ function flowAccountReason(account, snapshot, row, pageState, activity) {
       text:`任务 ${window.task_id} 的本账号提交被 Flow 以「异常活动」拒绝。`};
   }
   if (activity) return null;
+  if (window?.state === 'result_unknown' && window.task_id) {
+    const kind = linked?.kind === 'video' ? '视频' : linked?.kind === 'image' ? '图片' : '生成';
+    const submitted = ['submitted','generated','downloading'].includes(window.stage);
+    const reason = submitted ? `已提交的${kind}任务 ${window.task_id} 尚未取回结果。` :
+      `任务 ${window.task_id} 的提交结果还需核对。`;
+    const project = ['binding','project'].includes(page) ? '当前还需重新核对原项目页。' : '';
+    return {taskId:window.task_id,label:'原任务结果待核对',
+      text:`${reason}账号暂停派发，请先查看原任务。${project}`,showOnCard:true};
+  }
   if (row?.status === 'ready' && !row?.issues?.length && pageState !== 'busy') return null;
   const historical = window?.state === 'idle' && !account.flow_risk_paused && !account.flow_cooling;
   const task = historical ? null : linked;
