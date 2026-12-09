@@ -10,7 +10,7 @@ import gemini_image_input as vision
 from gemini_completion import saved_capacity_completion, RECOVERED
 from gemini_effort import (ADVANCED_MODELS,DEFAULT_TEXT_MODEL,FLASH_FAMILY,HYDROGEN_FAMILY,MODELS,PARTNER_FAMILIES,
                            THOUGHT_LEVELS,model_family,resolve,resolve_hydrogen_fallback)
-from official_quota import QUOTA_WINDOWS,quota_restriction,reader_for
+from official_quota import quota_restriction,reader_for,reported_gemini_windows
 from official_catalog import CATALOG_SCHEMA,read_catalog
 from dispatch_limit import DispatchBusy
 
@@ -72,7 +72,7 @@ def quota_restored(row, checked_after, now):
             or type(checked) not in (int,float) or checked < checked_after
             or not 0 <= now - checked <= 600):
         return False
-    for window in QUOTA_WINDOWS:
+    for window in reported_gemini_windows(row):
         entry = row.get(window)
         value = entry.get('remaining_percent') if isinstance(entry,dict) else None
         if type(value) not in (int,float) or not 0 < value <= 100:

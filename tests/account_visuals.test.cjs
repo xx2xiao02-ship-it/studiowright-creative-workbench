@@ -390,7 +390,8 @@ test('Gemini quota blocks show automatic recovery while Google verification stay
   assert.equal(render(null, 'waiting').label, '额度或频率受限 · 等待读取确认');
   assert.equal(render(null, 'checking').label, '正在核对额度');
   const full = {status:'ok', checked_at:now-10, five_hour:{remaining_percent:100}, weekly:{remaining_percent:100}};
-  assert.equal(render(full, 'waiting').label, '调用受限 · 下方为共享额度');
+  assert.equal(render(full, 'waiting').label, '调用受限 · 等待复查');
+  assert.equal(render(full, 'checking').label, '正在复查调用');
   assert.equal(render(full, null, false).label, '可调用');
   assert.equal(render({status:'verification_required'}, 'waiting').label, 'Google 验证限制 · 非额度耗尽');
   assert.equal(render({status:'authorization_required'}, 'waiting').automaticQuotaRecovery, undefined);
@@ -505,6 +506,11 @@ test('Gemini accounts show both reset dates even when quota remains', () => {
   assert.match(markup(), /class="account-quota-reset">已到重置时间 日期1799999940<\/small>/);
   context.officialQuotaData.accounts.sample.checked_at = now - 601;
   assert.match(markup(), /title="5 小时共享额度 · 恢复 日期1800000300（上次读取）"/);
+  const starterQuota = context.officialQuotaData.accounts.sample;
+  starterQuota.weekly_only = true;
+  delete starterQuota.five_hour;
+  assert.doesNotMatch(markup(), /5 小时/);
+  assert.match(markup(), /每周共享额度/);
 });
 
 test('a missing Gemini quota is neutral, and a confirmed zero stays visible', () => {

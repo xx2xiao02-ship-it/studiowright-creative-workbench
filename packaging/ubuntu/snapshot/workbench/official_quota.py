@@ -21,6 +21,7 @@ TTL = 300
 AUTO_REFRESH_SECONDS = 6 * 3600
 ADVANCED_REFRESH_SECONDS = 300
 QUOTA_WINDOWS = ('five_hour','weekly')
+WEEKLY_ONLY_TIERS = frozenset({'free-tier'})
 USAGE_GROUP = re.compile(r'GEMINI MODELS|CLAUDE AND GPT MODELS', re.I)
 USAGE_LABELS = {'Five Hour Limit Remaining':'five_hour','Weekly Limit Remaining':'weekly'}
 
@@ -134,6 +135,11 @@ def quota_restriction(row, now):
     return None
 
 
+def reported_gemini_windows(row):
+    # Only an officially identified weekly plan can omit a quota window.
+    return ('weekly',) if row.get('weekly_only') is True and 'five_hour' not in row else QUOTA_WINDOWS
+
+
 def read_headless_usage(account, workspace, env):
     try:
         result=subprocess.run([str(account['binary']),'--print','/usage','--output-format','json','--print-timeout','15s'],
@@ -173,6 +179,9 @@ def read_account(runtime, key, *, save_renewal=False):
     models=runtime.text_models()
     advanced=key in models
     partner=any(model.startswith(('claude-','gpt-oss-')) for model in models.get(key,()))
+    weekly_only=account.get('tier_id') in WEEKLY_ONLY_TIERS
+    gemini_windows=('weekly',) if weekly_only else QUOTA_WINDOWS
+    plan={'weekly_only':True} if weekly_only else {}
     # Credentials exist only in this private tmpfs directory, deleted on every exit.
     # The native CLI renews auth in its process; no token is copied back or logged.
     with tempfile.TemporaryDirectory(prefix='workbench-quota-', dir='/dev/shm') as temporary:
@@ -206,7 +215,7 @@ def read_account(runtime, key, *, save_renewal=False):
             if not cli_identity_matches(home,account['email']):
                 return {'status':'authorization_unavailable','checked_at':time.time()}
             if headless:
-                return headless
+                return {**headless, **plan} if headless['status']=='ok' else headless
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH',60,4096,0,0))
         process = None
@@ -244,14 +253,14 @@ def read_account(runtime, key, *, save_renewal=False):
                     parsed = parse_usage(output.decode('utf-8',errors='replace'),time.time())
                     if parsed and not cli_identity_matches(home,account['email']):
                         return {'status':'authorization_unavailable','checked_at':time.time()}
-                    if (parsed and all(window in parsed for window in QUOTA_WINDOWS)
+                    if (parsed and all(window in parsed for window in gemini_windows)
                             and (save_renewal or not partner
                                  or all(window in parsed.get('partner_quota',{}) for window in QUOTA_WINDOWS))):
                         if save_renewal:
                             save_verified_token(original/token_name,cfg/token_name,original_token,account['email'])
-                        return {'status':'ok', 'checked_at':time.time(),'phase':'usage','identity_matched':True, **parsed}
+                        return {'status':'ok', 'checked_at':time.time(),'phase':'usage','identity_matched':True, **parsed, **plan}
                     if parsed and not save_renewal:
-                        partial = {'status':'ok', 'checked_at':time.time(),'phase':'usage','identity_matched':True, **parsed}
+                        partial = {'status':'ok', 'checked_at':time.time(),'phase':'usage','identity_matched':True, **parsed, **plan}
                 if process.poll() is not None and not select.select([master],[],[],0)[0]:break
             plain=output.decode('utf-8',errors='replace')
             failure=classify_failure(plain,sent=sent,identity=identity)
@@ -314,7 +323,7 @@ def recover_saved_authorization(runtime,key):
         finally:
             lock.release()
         return row.get('status')=='ok' and row.get('identity_matched') is True and all(
-            row[window]['remaining_percent']>0 for window in ('five_hour','weekly'))
+            row.get(window,{}).get('remaining_percent',0)>0 for window in reported_gemini_windows(row))
     except (OSError,ValueError,TypeError,KeyError,AttributeError,subprocess.SubprocessError):
         return False
 

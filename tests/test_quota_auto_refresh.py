@@ -125,6 +125,7 @@ class AutoRefreshTickTest(unittest.TestCase):
                                 if name=='antigravity-oauth-token' else '{}')
             runtime = types.SimpleNamespace(account=lambda _: {
                 'root':root, 'binary':root/'cli', 'email':'test@example.invalid',
+                'tier_id':'free-tier' if _=='ordinary' else 'g1-pro-tier',
             }, text_models=lambda: {'advanced': {'gemini-4-hydrogen-medium'}})
             for key in ('ordinary', 'advanced'):
                 with self.subTest(account=key), patch.object(module, 'official_network_env', return_value={}), \
@@ -137,6 +138,7 @@ class AutoRefreshTickTest(unittest.TestCase):
                     self.assertEqual('SSH_CONNECTION' in env, key == 'advanced')
                     self.assertNotEqual(env['HOME'], str(root/'home'))
                     self.assertEqual(env['DBUS_SESSION_BUS_ADDRESS'], 'unix:path='+env['HOME']+'/no-shared-keyring')
+                    self.assertEqual(row.get('weekly_only',False),key=='ordinary')
                     self.assertEqual(row['five_hour']['remaining_percent'], 80)
                     self.assertEqual(row['weekly']['remaining_percent'], 96)
 

@@ -1755,7 +1755,7 @@ function auditGeminiAccounts(snapshot, channel, quotaData, expected = null) {
       dispatch_paused:['账号已手动暂停','确认要启用后，在账号页恢复派发。'],
       unresolved_request:['账号有未确认的消息','由对话后台单独处理，本次就绪检查不读取旧对话。'],
       official_call_blocked:[geminiProbeReasons[current?.block_reason] || '账号当前受限',
-        current?.block_reason === 'quota_or_rate_limit' ? '额度恢复后，系统会自动复查这个账号。' : '本轮未发送验活请求。'],
+        current?.block_reason === 'quota_or_rate_limit' ? '额度恢复后，系统会自动复查这个账号。' : '这是当前派发限制，另见最近一次云端验活记录。'],
       authorization_not_ready:['官方授权未就绪','到账号详情核对授权身份。']};
     reasons.authorization_in_progress=['正在等待本人授权','到 Ubuntu 的授权窗口完成 Google 登录。'];
     if (channel?.production_send_available===false) add('Gemini 官方通道不可用','核对服务连接及账号授权。');
@@ -1783,8 +1783,8 @@ function auditGeminiAccounts(snapshot, channel, quotaData, expected = null) {
       const code=probe.reason;
       issues.push({key:code==='verification_required' ? 'confirmed_verification' :
         code==='readiness_authorization_required' ? 'confirmed_reauth' : 'cloud_probe',
-        title:geminiProbeReasons[code] || (probe.status==='unknown' ? '未确认云端是否响应' : '云端验活未通过'),
-        action:'可在「Gemini 云端验活」对话中查看本次记录。'});
+        title:(expected ? '' : '上次云端验活 · ')+(geminiProbeReasons[code] || (probe.status==='unknown' ? '未确认云端是否响应' : '云端验活未通过')),
+        action:'可在「Gemini 云端验活」对话中查看该记录。'});
     }
     const shared=channel?.dispatch?.account_dispatch || channel?.dispatch?.shared_dispatch;
     const dispatch=shared?.available===true ? {active:shared.active,max_concurrency:shared.maximum,
@@ -2270,7 +2270,7 @@ function geminiCardStatus(canCall, callBlocked, quota, now, recovery, blockReaso
   if (callBlocked && recovery && quota?.status !== 'authorization_required') {
     const cooldown = geminiQuotaCooldown(quota,now);
     if (cooldown) return {...cooldown, attention:false, cooling:true, automaticQuotaRecovery:true};
-    const label = quota?.status === 'ok' ? '调用受限 · 下方为共享额度'
+    const label = quota?.status === 'ok' ? (recovery === 'checking' ? '正在复查调用' : '调用受限 · 等待复查')
       : recovery === 'checking' ? '正在核对额度' : '额度或频率受限 · 等待读取确认';
     return {label, attention:true, automaticQuotaRecovery:true};
   }
@@ -2295,7 +2295,8 @@ function accountOfficialQuotaMarkup(key) {
   const now = Date.now()/1000;
   const age = row && typeof row.checked_at === 'number' ? now-row.checked_at : null;
   const fresh = row?.status === 'ok' && age !== null && Number.isFinite(age) && age >= 0 && age <= 600;
-  const values = ['five_hour','weekly'].map(window=>savedQuotaValue(row,window));
+  const weeklyOnly = row?.weekly_only===true && row.five_hour==null;
+  const values = (weeklyOnly ? ['weekly'] : ['five_hour','weekly']).map(window=>savedQuotaValue(row,window));
   const available = values.some(value=>value!==null);
   const partial = available && values.some(value=>value===null);
   const windowMarkup = (window, label, title) => {
@@ -2330,7 +2331,7 @@ function accountOfficialQuotaMarkup(key) {
   else if (!message && !available) message = '额度暂未获取';
   else if (!message && !fresh) message = '上次读取 '+dateTime(row.checked_at)+'，仅供参考'+(partial ? ' · 部分额度待读取' : '');
   else if (!message && partial) message = '部分额度待读取';
-  const html = `<div class="account-quota-windows">${windowMarkup('five_hour','5 小时','5 小时共享额度')}${windowMarkup('weekly','每周','每周共享额度')}</div>`;
+  const html = `<div class="account-quota-windows">${weeklyOnly ? '' : windowMarkup('five_hour','5 小时','5 小时共享额度')}${windowMarkup('weekly','每周','每周共享额度')}</div>`;
   return {html, message};
 }
 

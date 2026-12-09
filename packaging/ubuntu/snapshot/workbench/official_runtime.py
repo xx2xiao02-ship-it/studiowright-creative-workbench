@@ -218,6 +218,7 @@ class OfficialRuntime:
         self._backup_token(key,token)
         catalog=self.catalog_accounts(data['accounts']).get(key,{})
         return {'root':root,'binary':Path(data['binary']),'email':identity,
+                'tier_id':catalog.get('tier_id'),
                 'advanced_text_models':self._text_models(item) | catalog.get('verified',set()),
                 'discovered_text_models':catalog.get('models',set())}
 

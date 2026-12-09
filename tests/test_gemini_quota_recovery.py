@@ -111,6 +111,25 @@ class GeminiQuotaRecovery(unittest.TestCase):
         self.readable_quota()
         self.assertEqual(len(self.official.recheck_quota_blocks()), 1)
 
+    def test_starter_recovers_with_weekly_only_quota_after_a_successful_probe(self):
+        self.now += QUOTA_RECHECK_COOLDOWN + 1
+        self.readable_quota(weekly=100)
+        self.quota.pop('five_hour')
+        self.assertEqual(self.official.recheck_quota_blocks(), [])
+        self.quota['weekly_only'] = True
+        self.quota['weekly']['remaining_percent'] = 0
+        self.assertEqual(self.official.recheck_quota_blocks(), [])
+        self.quota['weekly']['remaining_percent'] = 100
+        self.quota['five_hour'] = {'remaining_percent':0}
+        self.assertEqual(self.official.recheck_quota_blocks(), [])
+        self.quota.pop('five_hour')
+        [probe] = self.official.recheck_quota_blocks()
+        self.assertEqual(self.dispatch_restriction(), 'official_call_blocked')
+        job = self.official.claim()
+        self.assertEqual(job['request_id'],probe)
+        self.completed_check(job)
+        self.assertIsNone(self.dispatch_restriction())
+
     def test_unconfirmed_submission_cannot_release_the_account(self):
         self.now += QUOTA_RECHECK_COOLDOWN + 1
         self.readable_quota()
