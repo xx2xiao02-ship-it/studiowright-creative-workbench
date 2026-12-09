@@ -2874,15 +2874,22 @@ def main():
                     continue
                 if not FLOW_READINESS_LOCK.acquire(blocking=False):
                     continue
+                receipt_check = {}
                 try:
+                    try:
+                        receipt_check['receipts_reconciled'] = real_pool.reconcile_flow_submissions()
+                    except Exception as error:
+                        receipt_check['receipt_error'] = type(error).__name__
                     result = sources.flow_readiness(repair=True, automatic=True)
                     repairs = result.get('repairs', {})
                     real_pool.monitor_heartbeat['flow_auto_recovery'] = {
                         'status':'completed', 'checked_at':time.time(),
+                        **receipt_check,
                         'repaired':sum(bool(r.get('actions')) for r in repairs.values())}
                 except Exception as error:
                     real_pool.monitor_heartbeat['flow_auto_recovery'] = {
-                        'status':'failed', 'checked_at':time.time(), 'reason':type(error).__name__}
+                        'status':'failed', 'checked_at':time.time(), **receipt_check,
+                        'reason':type(error).__name__}
                 finally:
                     FLOW_READINESS_LOCK.release()
         threading.Thread(target=recover_idle_flow_pages, name='flow-page-auto-recovery', daemon=True).start()

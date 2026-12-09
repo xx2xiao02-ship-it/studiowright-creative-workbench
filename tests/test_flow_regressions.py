@@ -1,15 +1,23 @@
 """Exercise the packaged API implementation without a provider connection."""
 import asyncio
+import gc
 import sys
 import shutil
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+import threading
 import unittest
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'packaging/ubuntu/snapshot/workbench'))
+SNAPSHOT = Path(__file__).resolve().parents[1] / 'packaging/ubuntu/snapshot'
+sys.path[:0] = [str(SNAPSHOT / 'workbench'), str(SNAPSHOT / 'flow/console')]
+from console_store import Store
 from live_pool import Conflict, RealPool
 from foreground_input import (
     FLOW_PREFIX_CHARACTERS, FLOW_PROMPT_TEXT, FLOW_SELECT_PREFIX,
@@ -255,6 +263,101 @@ class ImageCreditCompatibility(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
             finally:
                 pool.close()
+
+
+class FlowReceiptRecovery(unittest.TestCase):
+    def setUp(self):
+        self.root = self.enterContext(fixture_directory())
+        # The console commits through SQLite context managers. Collect those
+        # connections before Windows tries to remove the test database.
+        self.addCleanup(gc.collect)
+        self.store = Store(self.root / 'console-data')
+        self.pool = RealPool(self.root / 'state', self.root, browser_inventory=lambda: None)
+        self.addCleanup(self.pool.close)
+        self.profile = 'account-1'
+        self.project = str(uuid.uuid4())
+        self.snapshot = {
+            'projects': [{'key': 'project-key', 'source_profile': self.profile, 'source_id': self.project}],
+            'real_accounts': {'items': [{'profile': self.profile, 'flow_login': 'verified'}]},
+            'flow_models': {'image': [{'id': 'nano-banana-2.1'}]},
+        }
+        self.data = dict(project_key='project-key', kind='image', confirm=True,
+                         params=dict(prompt='原始提示词', model='nano-banana-2.1',
+                                     aspect='1:1', count=1, resolution='720p', duration=8))
+
+    def lost_receipt(self, data):
+        request_id = str(uuid.uuid4())
+        send = Mock(side_effect=OSError('receipt lost'))
+        row, created = self.pool.submit_flow(data, request_id, self.snapshot, send)
+        self.assertTrue(created)
+        self.assertEqual(row['status'], 'unknown')
+        return row, send
+
+    def original(self, send, **changes):
+        body = send.call_args.args[0]
+        params = dict(body['params'], prompt=body['params']['prompt'].strip())
+        original = dict(profile=body['profile'], project=body['project'], kind=body['kind'],
+                        params=params, key=body['request_key'], auto_retry=body['auto_retry'])
+        return self.store.create_task(**(original | changes))
+
+    def test_original_request_id_returns_original_task_after_the_receipt_is_found(self):
+        data = dict(self.data, params=dict(self.data['params'], prompt='  原始提示词\n'))
+        row, send = self.lost_receipt(data)
+        self.assertEqual(self.pool.reconcile_flow_submissions(self.root), 0)
+        task = self.original(send)
+        with closing(self.store.connect()) as db, db:
+            db.execute("UPDATE tasks SET status='failed' WHERE id=?", (task['id'],))
+            db.execute("UPDATE flow_retry_roots SET state='exhausted' WHERE root_id=?", (task['id'],))
+        marker = self.pool.state_dir / 'maintenance'
+        marker.touch()
+        self.assertEqual(self.pool.reconcile_flow_submissions(self.root), 0)
+        marker.unlink()
+        self.assertEqual(self.pool.reconcile_flow_submissions(self.root), 1)
+        self.assertEqual(self.pool.reconcile_flow_submissions(self.root), 0)
+        replay, submitted_again = self.pool.submit_flow(data, row['request_id'], self.snapshot, send)
+        self.assertFalse(submitted_again)
+        send.assert_called_once()
+        self.assertEqual(replay['finished'], row['finished'])
+
+        spec = spec_from_file_location('workbench_flow_receipt_test', SNAPSHOT / 'workbench/server.py')
+        workbench = module_from_spec(spec)
+        spec.loader.exec_module(workbench)
+        sources = SimpleNamespace(flow_task=lambda ident: (200, self.store.task(ident)))
+        handler = workbench.make_handler(sources, deployment='ubuntu', real_pool=self.pool)
+        with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                with closing(HTTPConnection('127.0.0.1', server.server_port, timeout=4)) as client:
+                    client.request('GET', f"/api/real-pool/flow-requests/{row['request_id']}")
+                    response = client.getresponse()
+                    self.assertEqual(response.status, 200)
+                    receipt = json.load(response)
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual(receipt['status'], 'submitted')
+        self.assertEqual(receipt['task_id'], task['id'])
+        self.assertEqual(receipt['task']['status'], 'failed')
+        self.assertEqual(self.store.retry_detail(task['id'])['state'], 'exhausted')
+
+    def test_recovery_checks_legacy_receipts_and_ignores_nonmatching_tasks(self):
+        matching, send = self.lost_receipt(dict(self.data, auto_retry=False))
+        original = self.original(send)
+        unmatched = []
+        for changes in (dict(profile='other'), dict(project=str(uuid.uuid4())), dict(auto_retry=False),
+                        dict(params=dict(self.data['params'], prompt='其他任务'))):
+            row, send = self.lost_receipt(self.data)
+            self.original(send, **changes)
+            unmatched.append(row)
+        stale, send = self.lost_receipt(self.data)
+        stale_task = self.original(send)
+        with closing(self.store.connect()) as db, db:
+            db.execute('UPDATE tasks SET created=? WHERE id=?', (stale['created'] - 1, stale_task['id']))
+        self.assertEqual(self.pool.reconcile_flow_submissions(self.root), 1)
+        self.assertEqual(self.pool.get_flow(matching['request_id'])['task_id'], original['id'])
+        for row in unmatched + [stale]:
+            self.assertEqual(self.pool.get_flow(row['request_id']), row)
 
 
 class FlowDailyCreditDispatch(unittest.TestCase):

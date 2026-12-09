@@ -27,6 +27,11 @@ NETWORK_ERRORS = frozenset(('SSLError', 'Timeout', 'TimeoutError', 'ConnectTimeo
                             'ConnectionError', 'ConnectError', 'ProxyError', 'OSError'))
 
 
+def flow_request_digest(payload):
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                                     separators=(',', ':')).encode()).hexdigest()
+
+
 def valid_upload_prefix(ext, data):
     if ext in ('jpg', 'jpeg'):
         return data.startswith(b'\xff\xd8\xff')
@@ -147,7 +152,10 @@ class RealPool:
                 CREATE TABLE IF NOT EXISTS flow_requests(
                     request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, project_key TEXT NOT NULL,
                     profile TEXT NOT NULL, project TEXT NOT NULL, kind TEXT NOT NULL,
-                    status TEXT NOT NULL, created REAL NOT NULL, finished REAL, task_id TEXT, note TEXT);
+                    status TEXT NOT NULL, created REAL NOT NULL, finished REAL, task_id TEXT, note TEXT,
+                    receipt_digest TEXT);
+                CREATE INDEX IF NOT EXISTS flow_requests_missing_receipt ON flow_requests(request_id)
+                    WHERE status='unknown' AND task_id IS NULL;
                 CREATE TABLE IF NOT EXISTS flow_auto_projects(
                     profile TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, intent TEXT NOT NULL,
                     status TEXT NOT NULL, project TEXT, updated REAL NOT NULL);
@@ -219,6 +227,9 @@ class RealPool:
             request_columns = {row[1] for row in db.execute('PRAGMA table_info(requests)')}
             if 'selection' not in request_columns:
                 db.execute("ALTER TABLE requests ADD COLUMN selection TEXT NOT NULL DEFAULT 'manual'")
+            flow_columns = {row[1] for row in db.execute('PRAGMA table_info(flow_requests)')}
+            if 'receipt_digest' not in flow_columns:
+                db.execute('ALTER TABLE flow_requests ADD COLUMN receipt_digest TEXT')
             pooldesk_columns = {row[1] for row in db.execute('PRAGMA table_info(pooldesk_attempts)')}
             if 'engine_version' not in pooldesk_columns:
                 db.execute("ALTER TABLE pooldesk_attempts ADD COLUMN engine_version TEXT NOT NULL DEFAULT 'adapter-v1'")
@@ -1041,6 +1052,56 @@ class RealPool:
             row = db.execute('SELECT request_id,project_key,profile,project,kind,status,created,finished,task_id,note FROM flow_requests WHERE request_id=?', (request_id,)).fetchone()
         return dict(row) if row else None
 
+    def reconcile_flow_submissions(self, source_root=None):
+        """Link an uncertain dispatch to its original Flow receipt without resubmitting it."""
+        if self.maintenance():
+            return 0
+        root = Path(source_root) if source_root else Path.home() / '.local/share/studiowright-evaluation'
+        console = root / 'console-data/console.db'
+        if console.is_symlink() or not console.is_file():
+            return 0
+        uri = self.path.resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('ATTACH DATABASE ? AS flow_console', (console.resolve().as_uri() + '?mode=ro',))
+            rows = db.execute("""SELECT r.request_id, r.digest, r.receipt_digest, t.id, t.profile,
+                       t.project, t.kind, t.params, EXISTS (
+                           SELECT 1 FROM flow_console.flow_retry_attempts a
+                           WHERE a.task_id=t.id AND a.root_id=t.id AND a.ordinal=0 AND NOT EXISTS (
+                               SELECT 1 FROM flow_console.flow_retry_manual_roots m WHERE m.root_id=t.id)
+                       ) AS auto_retry
+                FROM flow_requests r JOIN flow_console.tasks t ON t.request_key=r.request_id
+                WHERE r.status='unknown' AND r.task_id IS NULL AND t.profile=r.profile
+                  AND t.project=r.project AND t.kind=r.kind AND t.created>=r.created""").fetchall()
+        matches = []
+        for row in rows:
+            if not isinstance(row['id'], str) or not re.fullmatch(r'[0-9a-f]{16}', row['id']):
+                continue
+            try:
+                params = json.loads(row['params'])
+                if not isinstance(params, dict):
+                    continue
+                receipt = {'profile': row['profile'], 'project': row['project'], 'kind': row['kind'],
+                           'params': params, 'confirm_generation': True, 'request_key': row['request_id'],
+                           'auto_retry': bool(row['auto_retry'])}
+                if flow_request_digest(receipt) != (row['receipt_digest'] or row['digest']):
+                    continue
+            except (ValueError, TypeError):
+                continue
+            matches.append((row['id'], row['request_id'], row['digest']))
+        if not matches:
+            return 0
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if self.maintenance():
+                db.execute('ROLLBACK')
+                return 0
+            updated = db.executemany("""UPDATE flow_requests SET status='submitted',task_id=?,
+                    note='已核对原 Flow 后台任务，补回原任务编号。'
+                WHERE request_id=? AND digest=? AND status='unknown' AND task_id IS NULL""", matches).rowcount
+            db.execute('COMMIT')
+        return updated
+
     def upload(self, request_id, index, extension, stream, length):
         with self.upload_lock:
             return self._upload(request_id, index, extension, stream, length)
@@ -1619,11 +1680,11 @@ class RealPool:
                 'confirm_generation': True, 'request_key': request_id, 'auto_retry': auto_retry}
         if len(json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) > 32768:
             raise ValueError('提示词过长，请缩短后提交。')
-        def request_digest(payload):
-            return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        digest = request_digest(body)
+        digest = flow_request_digest(body)
         # A replay of an older request with an omitted flag keeps its stored policy.
-        legacy_digest = request_digest({**body, 'auto_retry': False}) if retry_omitted and auto_retry else digest
+        legacy_digest = flow_request_digest({**body, 'auto_retry': False}) if retry_omitted and auto_retry else digest
+        # Flow strips outer whitespace before storing the original receipt.
+        receipt_digest = flow_request_digest({**body, 'params': {**flow_params, 'prompt': prompt.strip()}}) if prompt != prompt.strip() else None
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             if db.execute('SELECT 1 FROM requests WHERE request_id=?', (request_id,)).fetchone():
@@ -1639,8 +1700,9 @@ class RealPool:
             if self.maintenance():
                 db.execute('ROLLBACK')
                 raise Conflict('工作台正在更新。')
-            db.execute("INSERT INTO flow_requests(request_id,digest,project_key,profile,project,kind,status,created) VALUES(?,?,?,?,?,?,'dispatching',?)",
-                       (request_id, digest, project_key, profile, project_id, kind, time.time()))
+            db.execute("""INSERT INTO flow_requests(request_id,digest,project_key,profile,project,kind,status,created,receipt_digest)
+                          VALUES(?,?,?,?,?,?,'dispatching',?,?)""",
+                       (request_id, digest, project_key, profile, project_id, kind, time.time(), receipt_digest))
             db.execute('COMMIT')
         status, task_id, note = 'unknown', None, '提交结果未确认，请先在原后台核对任务。'
         try:
