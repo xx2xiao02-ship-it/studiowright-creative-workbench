@@ -17,6 +17,7 @@ from task_window_registry import TaskWindowRegistry, canonical_project_url, proc
 STATE = Path.home()/'.local/state/creative-unified-workbench'
 CONFLICTS = {'preparing','submitting','submitted','generated','downloading','result_unknown'}
 ACTIVE = {'running','dispatching'}
+RESULT_REVIEW_TTL = 24 * 60 * 60
 READINESS_REPAIR_WORKERS = 3
 DISMISS_UPDATE = r"""(() => {
   if (location.origin!=='https://flow.google.com') return false;
@@ -86,7 +87,7 @@ def failed_without_result(task):
         j.get('status') == 'failed' and not j.get('media_ids') and not j.get('files') for j in jobs)
 
 
-def review_hold(account, task_id, manual=False):
+def review_hold(account, task_id, manual=False, *, expired=False):
     import time
     from task_coordinator import Coordinator
     from shared_session_controller import state
@@ -98,8 +99,8 @@ def review_hold(account, task_id, manual=False):
     task = next((t for t in s['tasks'] if t.get('id') == task_id),None)
     if task and (task.get('effective_profile') or task.get('profile')) != p:
         return False
-    closed_without_result = failed_without_result(task)
-    if not closed_without_result and task:
+    closed_without_result = not expired and failed_without_result(task)
+    if not expired and not closed_without_result and task:
         database = Path.home()/'.local/share/studiowright-evaluation/console-data/console.db'
         with sqlite3.connect(database.as_uri()+'?mode=ro',uri=True,timeout=2) as source:
             source.row_factory = sqlite3.Row
@@ -109,18 +110,22 @@ def review_hold(account, task_id, manual=False):
             raw = dict(row)
             raw['result'] = json.loads(raw['result'] or '{}')
             closed_without_result = failed_without_result(raw)
-    if not manual and not (task and (successful_output(task) or closed_without_result)):
+    if not (manual or expired or (task and (successful_output(task) or closed_without_result))):
         return False
-    if (STATE/'maintenance').exists():
+    maintenance = STATE/'maintenance'
+    if maintenance.exists() or maintenance.is_symlink():
         return False
     now = time.time()
     with Coordinator().connect() as db:
         db.execute('BEGIN IMMEDIATE')
         changed = db.execute("""UPDATE windows SET state='idle',stage='reviewed',updated=?
-            WHERE profile=? AND task_id=? AND state='result_unknown'""", (now,p,task_id)).rowcount
+            WHERE profile=? AND task_id=? AND state='result_unknown'
+              AND (? IS NULL OR updated BETWEEN 0 AND ?)""",
+                             (now,p,task_id,now-RESULT_REVIEW_TTL if expired else None,
+                              now-RESULT_REVIEW_TTL)).rowcount
         if changed:
             db.execute('INSERT INTO events(profile,task_id,action,detail,created) VALUES(?,?,?,?,?)',
-                       (p,task_id,'readiness_hold_reviewed_by_operator' if manual else
+                       (p,task_id,'readiness_review_expired' if expired else 'readiness_hold_reviewed_by_operator' if manual else
                         'readiness_no_result_closed' if closed_without_result else 'readiness_output_verified','{}',now))
     return changed == 1
 
@@ -884,6 +889,10 @@ async def recover_account(account, paths, binding, unique, actions, payload, tim
                             raise
         with FileLock(str(paths.locks_dir() / (profile + '.lock')), thread_local=False).acquire(timeout=0):
             if account.get('review_task'):
+                if account.get('review_expired') and not payload.get('manual_review'):
+                    if review_hold(account, account['review_task'], expired=True):
+                        actions.append('release_expired_review')
+                    return 'unconfirmed'
                 released = review_hold(account, account['review_task'], manual=payload.get('manual_review') is True)
                 if released:
                     actions.append('release_review')
@@ -969,7 +978,7 @@ async def recover(payload):
 
     accounts = {a['profile']: a for a in payload['accounts']
                 if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', a['profile']) and a['profile'] not in busy
-                and (not payload.get('safe_only') or a.get('repairable'))}
+                and (not payload.get('safe_only') or a.get('repairable') or a.get('review_expired'))}
     async with asyncio.TaskGroup() as group:
         repairs = {profile: group.create_task(check_account(account)) for profile, account in accounts.items()}
     out = {profile: result for profile, task in repairs.items() if (result := task.result()) is not None}

@@ -1,6 +1,7 @@
 import asyncio
 from io import BytesIO
 import json
+import sqlite3
 from pathlib import Path
 import sys
 import types
@@ -13,6 +14,48 @@ from test_flow_regressions import fixture_directory
 
 
 class AutomaticRecoverySafety(unittest.IsolatedAsyncioTestCase):
+    async def test_expired_review_releases_the_hold_without_repairing_the_page(self):
+        with fixture_directory() as directory:
+            paths=types.SimpleNamespace(locks_dir=lambda: directory)
+            actions=[]
+            account=dict(profile='fixture',repairable=False,review_task='old',review_expired=True)
+            with patch.object(recovery,'review_hold',return_value=True) as review, \
+                 patch.object(recovery,'repair',AsyncMock()) as repair:
+                result=await recovery.recover_account(account,paths,{},False,actions,{},10,None,None)
+            self.assertEqual(result,'unconfirmed')
+            self.assertEqual(actions,['release_expired_review'])
+            review.assert_called_once_with(account,'old',expired=True)
+            repair.assert_not_awaited()
+
+    async def test_review_expiry_rechecks_age_identity_and_live_activity(self):
+        from task_coordinator import Coordinator
+
+        now=1800000000
+        cases=(('expires at boundary',now-86400,'old','result_unknown',[],[],False,True),
+               ('too recent',now-86399,'old','result_unknown',[],[],False,False),
+               ('new owner',now-90000,'new','result_unknown',[],[],False,False),
+               ('verification',now-90000,'old','needs_verification',[],[],False,False),
+               ('running',now-90000,'old','result_unknown',[{'profile':'a','status':'running'}],[],False,False),
+               ('remote login',now-90000,'old','result_unknown',[],[{'profile':'a'}],False,False),
+               ('maintenance',now-90000,'old','result_unknown',[],[],True,False))
+        for label,updated,owner,state,tasks,logins,maintenance,expected in cases:
+            with self.subTest(label=label), fixture_directory() as directory:
+                root=Path(directory)
+                coordinator=Coordinator(root/'coordination')
+                with sqlite3.connect(coordinator.path) as db:
+                    db.execute('INSERT INTO windows VALUES(?,?,?,?,?,?)',('a','tab',owner,'submitted',state,updated))
+                if maintenance:
+                    (root/'maintenance').touch()
+                with patch.object(recovery,'STATE',root), patch('task_coordinator.Coordinator',return_value=coordinator), \
+                     patch('shared_session_controller.state',return_value={'tasks':tasks,'remote_logins':logins}), \
+                     patch('time.time',return_value=now):
+                    self.assertEqual(recovery.review_hold({'profile':'a'},'old',expired=True),expected)
+                    self.assertFalse(recovery.review_hold({'profile':'a'},'old',expired=True))
+                row=coordinator.window('a')
+                self.assertEqual((row['task_id'],row['target_id'],row['state']),(owner,'tab','idle' if expected else state))
+                self.assertEqual([e['action'] for e in coordinator.events('old')],
+                                 ['readiness_review_expired'] if expected else [])
+
     async def test_independent_accounts_repair_in_parallel_with_a_limit(self):
         with fixture_directory() as directory:
             controller = types.ModuleType('shared_session_controller')

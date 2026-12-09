@@ -102,6 +102,36 @@ class SelectiveReadiness(unittest.TestCase):
                 self.assertEqual(state, expected)
                 self.assertEqual(read.call_count, attempts)
 
+    def test_background_flow_recovery_routes_only_expired_review_holds(self):
+        from flow_readiness_recovery import RESULT_REVIEW_TTL
+
+        now=1800000000
+        profiles=('expired','recent','busy','remote')
+        common=dict(email='fixture@example.invalid',flow_login='verified',flow_page_incident=None,
+                    flow_risk_known=True,flow_risk_paused=False,flow_pacing_known=True,
+                    flow_cooling=False,flow_balance_fresh=True)
+        accounts=[dict(common,profile=p,key='flow-account-'+p) for p in profiles]
+        windows=[dict(profile=p,task_id=p+'-task',state='result_unknown',
+                      updated=now-RESULT_REVIEW_TTL+(1 if p=='recent' else 0)) for p in profiles]
+        state={'tasks':[], 'remote_logins':[{'profile':'remote'}], 'coordination':{'windows':windows}}
+        released={**state,'coordination':{'windows':windows[1:]}}
+        running=[{'source_profile':'busy','source_id':'other','status':'running'}]
+        checks=dict.fromkeys(profiles,'binding')
+        source=Sources()
+        source.read=Mock(side_effect=[(state,None),(released,None)])
+        response=lambda data:S(stdout=json.dumps(data).encode())
+        with patch('server.account_rows',return_value=accounts), patch('server.project_rows',return_value=[]), \
+             patch('server.task_rows',return_value=running), patch('server.time.time',return_value=now), \
+             patch('server.Path',side_effect=[S(read_bytes=lambda:sys.executable.encode()),Path(sys.executable)]), \
+             patch('server.subprocess.check_output',return_value='123'), \
+             patch('server.subprocess.run',side_effect=[response(checks),
+                   response({'expired':{'page':'unconfirmed','actions':['release_expired_review']}}),response(checks)]) as run:
+            result=source.flow_readiness(repair=True,automatic=True)
+        selected=json.loads(run.call_args_list[1].kwargs['input'])['accounts']
+        self.assertEqual([(a['profile'],a['review_task']) for a in selected],[('expired','expired-task')])
+        self.assertNotIn('expired',result['review'])
+        self.assertEqual(set(result['review']),set(profiles[1:]))
+
     def test_auto_recovery_refreshes_credits_for_ready_idle_accounts_after_rebind_or_stale_read(self):
         common=dict(email='fixture@example.invalid',flow_login='verified',
                     flow_page_incident=None,flow_risk_known=True,flow_risk_paused=False,

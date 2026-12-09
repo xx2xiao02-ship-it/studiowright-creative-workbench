@@ -1005,7 +1005,8 @@ class Sources:
 
     def flow_readiness(self, repair=False, manual_review=None, automatic=False, account_key=None, prepare_project=None):
         """Read current pages; only the explicit POST may repair or release a hold."""
-        from flow_readiness_recovery import RECOVERY_ATTEMPTS, RETRYABLE_PAGE_STATES, generation_evidence, operator_dispatch_paused
+        from flow_readiness_recovery import (RECOVERY_ATTEMPTS, RESULT_REVIEW_TTL, RETRYABLE_PAGE_STATES,
+                                             generation_evidence, operator_dispatch_paused)
         state, _ = self.read("flow", "/api/state", transient_retries=RECOVERY_ATTEMPTS - 1)
         if not state or state.get('test') is True:
             raise ValueError('flow_not_connected')
@@ -1022,9 +1023,14 @@ class Sources:
                     if w.get('state') in ('preparing','submitting','submitted','generated','downloading'))
         auto_blocked = {row.get('profile') for row in state.get('remote_logins', [])}
         auto_blocked.update(p for p, window in windows.items() if window.get('state') == 'needs_verification')
+        cutoff = time.time() - RESULT_REVIEW_TTL
+        expired_reviews = {p for p, window in windows.items()
+                           if automatic and window.get('state') == 'result_unknown' and window.get('task_id')
+                           and type(window.get('updated')) in (int, float) and 0 <= window['updated'] <= cutoff}
         payload = {'accounts': [{'profile': a['profile'], 'key': a['key'], 'email': a['email'],
                                 'projects': [p['source_id'] for p in projects if p['source_profile']==a['profile']],
                                 'review_task': windows.get(a['profile'],{}).get('task_id') if windows.get(a['profile'],{}).get('state')=='result_unknown' else None,
+                                'review_expired': a['profile'] in expired_reviews,
                                 'automatic_recovery_blocked': (a['profile'] in auto_blocked
                                                                or bool(a.get('flow_operator_paused'))),
                                 'repairable': (a['flow_login']=='verified' and not a['flow_page_incident']
@@ -1094,6 +1100,10 @@ class Sources:
                     recovery_payload['accounts'] = [
                         a for a in recovery_payload['accounts']
                         if a['profile'] not in self._automatic_recovery_after
+                    ]
+                    recovery_payload['accounts'][:0] = [
+                        a for a in payload['accounts']
+                        if a['review_expired'] and a['profile'] not in busy and a['profile'] not in auto_blocked
                     ]
                 recovery_payload['safe_only'] = True
             if recovery_payload['accounts']:

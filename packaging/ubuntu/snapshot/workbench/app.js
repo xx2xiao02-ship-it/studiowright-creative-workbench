@@ -1078,7 +1078,7 @@ function taskFailureMarkup(item) {
     preparation_recovery:'尝试恢复页面',preparation_recovered:'页面恢复成功',project_page_reload:'重新加载原项目页面',flow_page_activated:'已激活 Flow 项目页',desktop_overview_dismissed:'收起桌面总览，恢复浏览器前台',
     input_preparation_recovery:'恢复窗口焦点与输入准备',paste_started:'开始单次粘贴',input_preparation_stopped:'输入准备停止，未重复粘贴',
     original_image_result_lookup:'查询原图片结果',original_video_address_lookup:'补取原视频地址',
-    original_video_grid_download:'从项目列表下载原片',original_download_retry:'重新下载原文件',original_download_recovered:'原文件下载恢复成功',refresh_original_download_address:'刷新原作品下载地址',window_retained:'保留固定窗口'};
+    original_video_grid_download:'从项目列表下载原片',original_download_retry:'重新下载原文件',original_download_recovered:'原文件下载恢复成功',refresh_original_download_address:'刷新原作品下载地址',window_retained:'保留固定窗口',readiness_review_expired:'结果待核对满 24 小时，解除账号占用'};
   labels.login_page_recheck='重新核对原账号登录页面';
   labels.confirmed_rejection_released='核对原提交已被拒绝，释放旧任务占用';
   for (const [step, label] of Object.entries({focus:'选中输入框', prefix:'试输提示词', paste:'粘贴提示词', verify:'核对提示词'})) {
