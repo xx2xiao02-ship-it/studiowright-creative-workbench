@@ -46,6 +46,7 @@ MAX_CONCURRENCY=50
 QUOTA_LIMIT_BLOCK='quota_or_rate_limit'
 QUOTA_RECHECK_COOLDOWN=15*60
 QUOTA_RECHECK_PREFIX='quota_recheck:'
+STALE_AUTH_BLOCKS=(AUTH_UNSENT,'authorization_still_required')
 ACCOUNT_BLOCK_REASONS=(AUTH_UNSENT,'authorization_still_required','verification_required',QUOTA_LIMIT_BLOCK)
 
 
@@ -55,6 +56,12 @@ def normalize_provider_quota(result):
         return {**result, 'status':'failed', 'reason':QUOTA_LIMIT_BLOCK, 'response':None,
                 'first_text_ms':None, 'account_quota_refused':True}
     return result
+
+
+def confirmed_account_quota_refusal(result):
+    return (result.get('status')=='failed' and result.get('reason')==QUOTA_LIMIT_BLOCK
+            and result.get('submitted') is True and result.get('account_quota_refused') is True
+            and not result.get('response') and result.get('first_text_ms') is None)
 
 
 def image_attempt_receipt(state_dir, request_id, ordinal):
@@ -543,12 +550,62 @@ class OfficialPool:
                           (key,block[1])).fetchone()[0]
         return quota_restored(quota, max(block[1],last or 0)+QUOTA_RECHECK_COOLDOWN, now)
 
+    @staticmethod
+    def replace_stale_auth_block(db, key, block, finished):
+        return db.execute("""UPDATE official_account_blocks SET reason=?,created=?
+                          WHERE account_key=? AND reason=? AND created=?""",
+                          (QUOTA_LIMIT_BLOCK,finished,key,*block)).rowcount
+
+    def reconcile_quota_probe_receipts(self):
+        """Move historical auth restrictions into quota recovery only with an exact provider receipt."""
+        with self.pool.connection() as db:
+            rows=db.execute("""SELECT b.account_key,b.reason AS block_reason,b.created AS blocked_at,
+                        r.request_id,r.finished,j.model,a.started
+                FROM official_account_blocks b JOIN requests r ON r.request_id=(
+                    SELECT rr.request_id FROM requests rr JOIN official_jobs jj USING(request_id)
+                    WHERE rr.account_key=b.account_key AND rr.created>b.created
+                      AND jj.readiness_probe=1 AND jj.model_readiness=0
+                    ORDER BY rr.created DESC,rr.rowid DESC LIMIT 1)
+                JOIN official_jobs j USING(request_id) JOIN official_attempts a USING(request_id)
+                WHERE b.reason IN (?,?) AND r.status='failed' AND j.reason=?
+                  AND a.ordinal=1 AND a.status='failed' AND a.reason=? AND a.submitted=1
+                  AND NOT EXISTS(SELECT 1 FROM official_attempts newer
+                                 WHERE newer.request_id=r.request_id AND newer.ordinal>1)""",
+                (*STALE_AUTH_BLOCKS,QUOTA_LIMIT_BLOCK,QUOTA_LIMIT_BLOCK)).fetchall()
+        reconciled=0
+        for row in rows:
+            try:
+                rid=row['request_id']
+                if str(uuid.UUID(rid))!=rid or model_family(row['model']) in PARTNER_FAMILIES:continue
+                audit=self.pool.state_dir/'official-audit'/rid
+                if audit.is_symlink():continue
+                proof=json.loads(private_bytes(audit/'submission.json',4096))
+                result=normalize_provider_quota(json.loads(private_bytes(audit/'result.json',8*1024*1024)))
+                if (proof.get('account_key')!=row['account_key'] or proof.get('model')!=row['model']
+                        or proof.get('native') is not None or not row['started']<=proof.get('created',0)<=row['finished']
+                        or not confirmed_account_quota_refusal(result)):
+                    continue
+            except (OSError,ValueError,TypeError,AttributeError):
+                continue
+            with self.pool.connection() as db:
+                db.execute('BEGIN IMMEDIATE')
+                newer=db.execute("""SELECT 1 FROM requests r JOIN official_jobs j USING(request_id)
+                    WHERE r.account_key=? AND j.readiness_probe=1 AND j.model_readiness=0
+                      AND r.rowid>(SELECT rowid FROM requests WHERE request_id=?) LIMIT 1""",
+                    (row['account_key'],rid)).fetchone()
+                if not newer:
+                    reconciled+=self.replace_stale_auth_block(db,row['account_key'],
+                        (row['block_reason'],row['blocked_at']),row['finished'])
+                db.execute('COMMIT')
+        return reconciled
+
     def recheck_quota_blocks(self):
         """Queue a fresh probe after confirmed quota recovery, on the same account."""
         from live_pool import Conflict
 
         if self.stop.is_set() or self.pool.maintenance():
             return []
+        self.reconcile_quota_probe_receipts()
         available = self.runtime.inventory()
         models = self.runtime.text_models()
         reader = reader_for(self.runtime)
@@ -566,7 +623,7 @@ class OfficialPool:
                 if busy_official(db,key) or not self.quota_recheck_due(db,key,block,quotas.get(key,{}),now):
                     continue
                 old = db.execute("""SELECT j.model FROM requests r JOIN official_jobs j USING(request_id)
-                    WHERE r.account_key=? AND r.finished=? AND j.reason=? AND j.readiness_probe=0
+                    WHERE r.account_key=? AND r.finished=? AND j.reason=? AND j.model_readiness=0
                     ORDER BY r.created DESC LIMIT 1""", (key,block[1],QUOTA_LIMIT_BLOCK)).fetchone()
                 enrolled = models.get(key,())
                 supported = old and old[0] in enrolled and old[0] not in MODELS.values()
@@ -1430,6 +1487,10 @@ class OfficialPool:
                 if verified and recovered:
                     db.execute("DELETE FROM official_account_blocks WHERE account_key=? AND reason=? AND created=?",
                                (job['account_key'],*recovered))
+                if (recovered and recovered[0] in STALE_AUTH_BLOCKS and job.get('readiness_probe')
+                        and not job.get('model_readiness') and model_family(job['model']) not in PARTNER_FAMILIES
+                        and confirmed_account_quota_refusal(result)):
+                    self.replace_stale_auth_block(db,job['account_key'],recovered,now)
                 if verified and not quota_probe:
                     db.execute("""INSERT OR IGNORE INTO account_unknown_release(request_id,released,reason)
                         SELECT r.request_id,?,'independent_readiness_verified'

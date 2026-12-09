@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'packaging/ubuntu/snapshot/workbench'))
 from live_pool import RealPool
 from official_pool import QUOTA_LIMIT_BLOCK, QUOTA_RECHECK_COOLDOWN, READINESS_PROMPT, READINESS_REPLY
+from official_runtime import AUTH_UNSENT
 
 
 class GeminiQuotaRecovery(unittest.TestCase):
@@ -129,6 +131,55 @@ class GeminiQuotaRecovery(unittest.TestCase):
         self.assertEqual(job['request_id'],probe)
         self.completed_check(job)
         self.assertIsNone(self.dispatch_restriction())
+
+    def auth_block_and_probe(self):
+        with self.pool.connection() as db:
+            db.execute('UPDATE official_account_blocks SET reason=? WHERE account_key=?',(AUTH_UNSENT,self.account))
+        self.runtime.text_models=lambda: {self.account:{'gemini-4-hydrogen-medium'}}
+        self.now+=60
+        ids=self.official.queue_readiness_probes([{'key':'flow-account-'+self.account}],{})
+        self.assertEqual(len(ids),1)
+        probe=self.official.claim()
+        self.assertEqual(probe['readiness_recovery'],(AUTH_UNSENT,self.block_time))
+        self.now+=30
+        return probe
+
+    def block_record(self):
+        with self.pool.connection() as db:
+            return tuple(db.execute('SELECT reason,created FROM official_account_blocks WHERE account_key=?',
+                                    (self.account,)).fetchone())
+
+    def test_explicit_quota_reply_after_auth_block_moves_to_quota_recovery(self):
+        probe=self.auth_block_and_probe()
+        self.official.finish(probe,{'status':'failed','reason':QUOTA_LIMIT_BLOCK,'submitted':True,
+                                    'account_quota_refused':True})
+        self.assertEqual(self.block_record(),(QUOTA_LIMIT_BLOCK,self.now))
+        self.readable_quota(five_hour=0)
+        self.assertEqual(self.official.recheck_quota_blocks(),[])
+        self.now+=QUOTA_RECHECK_COOLDOWN+1
+        self.readable_quota()
+        [rid]=self.official.recheck_quota_blocks()
+        retry=self.official.claim()
+        self.assertEqual((retry['request_id'],retry['model']),(rid,probe['model']))
+        self.completed_check(retry)
+        self.assertIsNone(self.dispatch_restriction())
+
+    def test_existing_auth_block_uses_exact_saved_quota_receipt(self):
+        probe=self.auth_block_and_probe()
+        result={'status':'failed','reason':QUOTA_LIMIT_BLOCK,'submitted':True}
+        self.official.finish(probe,result)
+        self.assertEqual(self.block_record(),(AUTH_UNSENT,self.block_time))
+        audit=self.pool.state_dir/'official-audit'/probe['request_id']
+        audit.mkdir(parents=True)
+        proof={'account_key':self.other,'model':probe['model'],'created':self.now-15,'native':None}
+        (audit/'submission.json').write_text(json.dumps(proof))
+        (audit/'result.json').write_text(json.dumps({**result,'account_quota_refused':True}))
+        self.assertEqual(self.official.reconcile_quota_probe_receipts(),0)
+        proof['account_key']=self.account
+        (audit/'submission.json').write_text(json.dumps(proof))
+        self.assertEqual(self.official.reconcile_quota_probe_receipts(),1)
+        self.assertEqual(self.official.reconcile_quota_probe_receipts(),0)
+        self.assertEqual(self.block_record(),(QUOTA_LIMIT_BLOCK,self.now))
 
     def test_unconfirmed_submission_cannot_release_the_account(self):
         self.now += QUOTA_RECHECK_COOLDOWN + 1
