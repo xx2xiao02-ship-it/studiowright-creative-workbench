@@ -6,6 +6,7 @@ import tempfile
 import unittest
 import uuid
 from contextlib import ExitStack, contextmanager, suppress
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -32,6 +33,45 @@ def flow_modules():
 
 
 class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
+    async def test_tail_picker_handles_direct_bind_confirmation_and_disappearing_button(self):
+        with flow_modules():
+            from playwright.async_api import TimeoutError as PlaywrightTimeout
+            from studiowright.flow import page as flow_page, selectors
+
+            for scenario in ('direct', 'confirm', 'detached', 'wrong_frame', 'unusable'):
+                with self.subTest(scenario=scenario):
+                    attached = scenario in ('direct', 'wrong_frame')
+
+                    async def attach(**_):
+                        nonlocal attached
+                        attached = True
+                        if scenario == 'detached':
+                            raise PlaywrightTimeout('confirmation disappeared')
+
+                    preview = SimpleNamespace(count=AsyncMock(side_effect=lambda: int(attached)),
+                        evaluate=AsyncMock(return_value=(None, '/asb/' + ('other' if scenario == 'wrong_frame' else 'wanted'))))
+                    invalid = SimpleNamespace(count=AsyncMock(return_value=int(scenario == 'unusable')))
+                    empty = SimpleNamespace(count=AsyncMock(side_effect=lambda: int(not attached)))
+                    confirm = Mock(count=AsyncMock(return_value=1), is_enabled=AsyncMock(return_value=True),
+                                   click=AsyncMock(side_effect=attach))
+                    confirm.filter.return_value = confirm
+                    page = SimpleNamespace(locator=Mock(return_value=confirm))
+                    slot = SimpleNamespace(locator=Mock(side_effect=lambda selector: {
+                        selectors.FRAME_IMAGE: preview, 'button.empty-chip': empty,
+                        "button.chip-container-disabled mat-icon:text-is('error')": invalid,
+                    }[selector]))
+                    flow = flow_page.FlowPage(page, 'fixture-project')
+                    with patch.object(flow_page, 'time', SimpleNamespace(monotonic=count().__next__)), \
+                            patch.object(flow_page, 'asyncio', SimpleNamespace(sleep=AsyncMock())):
+                        if scenario in ('wrong_frame', 'unusable'):
+                            error = flow_page.FrameSelectionError if scenario == 'wrong_frame' else flow_page.FlowError
+                            with self.assertRaises(error) as caught:
+                                await flow._confirm_end_frame(slot, 'media-a', 'wanted')
+                            self.assertIs(type(caught.exception), error)
+                        else:
+                            await flow._confirm_end_frame(slot, 'media-a', 'wanted')
+                    self.assertEqual(confirm.click.await_count, int(scenario in ('confirm', 'detached')))
+
     def test_console_preserves_nano_banana_3_reference_settings(self):
         with flow_modules() as module:
             from adapter import RealAdapter

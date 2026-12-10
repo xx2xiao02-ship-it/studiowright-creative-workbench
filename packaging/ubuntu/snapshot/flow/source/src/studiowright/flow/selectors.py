@@ -33,7 +33,8 @@ BOX_CLEAR = f"{BOX} button{icon('close')}"
 SUBMIT = f"{BOX} button{icon('arrow_forward')}"
 BOUND_CHIP = f"{BOX} button.chip-container:has(img)"
 MENTION_CHIP = f"{BOX} .mention-chip"
-EMPTY_SLOT = f"{BOX} button.empty-chip"
+FRAME_SLOTS = f"{BOX} .frame-trigger:visible"
+FRAME_IMAGE = "button.chip-container:not(.chip-container-disabled):not([aria-disabled='true']):enabled img"
 
 PICKER_ITEM = f"{OVERLAY} .asset-item"
 #: The prompt box's own add button: a picker of the project's media, with search.

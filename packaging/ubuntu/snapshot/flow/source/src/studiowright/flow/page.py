@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import json
 import logging
 import os
 import re
@@ -111,6 +112,10 @@ class UpscaleRefused(FlowError):
 
 class ReferenceUploadBlocked(FlowError):
     """A dialog stopped reference upload before generation was submitted."""
+
+
+class FrameSelectionError(FlowError):
+    """The requested frame could not be confirmed before generation."""
 
 
 class PartialUpload(FlowError):
@@ -859,18 +864,17 @@ class FlowPage:
                 return img
         raise AssetNotFound(f"media {media_id} is not on the project grid")
 
-    async def _pick_by_name(self, media_id: str, slot: Locator | None = None) -> bool:
+    async def _pick_by_name(self, media_id: str) -> bool:
         """Attach ``media_id`` from the prompt box's picker by searching its display name.
 
         Only used when the name is known and unique (uploads are named after their
-        content hash), which avoids scrolling a large grid. ``slot`` opens a frame slot's
-        picker instead of the add button's. False when the picker does not offer exactly
-        one match; nothing is attached then.
+        content hash), which avoids scrolling a large grid. False when the picker does
+        not offer exactly one match; nothing is attached then.
         """
         name = self.names.get(media_id)
         if not name:
             return False
-        await (slot or self.page.locator(s.PICKER_OPEN).first).click()
+        await self.page.locator(s.PICKER_OPEN).first.click()
         search = self.page.locator(s.PICKER_SEARCH).first
         try:
             await search.wait_for(state="visible", timeout=5000)
@@ -928,50 +932,80 @@ class FlowPage:
 
     async def set_end_frame(self, media_id: str) -> None:
         log.info("end frame %s", media_id)
-        before = await self.attachments()
-        visible = await self.page.locator(s.media_image(media_id)).count()
-        if not visible and await self._pick_by_name(media_id, self.page.locator(s.EMPTY_SLOT).last):
-            await self._wait_attachments(before + 1)
-            return
-        img = await self._media_img(media_id)
-        # A freshly generated medium's thumbnail can still be loading; give it a moment.
+        frames = self.page.locator(s.FRAME_SLOTS)
+        if await frames.count() != 2 or await frames.first.locator(s.FRAME_IMAGE).count() != 1:
+            raise FrameSelectionError('未确认首帧和尾帧槽位，未提交生成。')
+        slot = frames.nth(1)
+        empty = slot.locator('button.empty-chip')
+        if await empty.count() != 1:
+            raise FrameSelectionError('尾帧槽已有素材，无法安全替换，未提交生成。')
+
+        grid_image = self.page.locator(s.media_image(media_id))
+        title = self.names.get(media_id)
         token = None
-        deadline = time.monotonic() + 10
-        while token is None:
-            token = _asb_token(await img.get_attribute("src") or "")
-            if token is None:
-                if time.monotonic() > deadline:
-                    break
-                with contextlib.suppress(Exception):
-                    await img.scroll_into_view_if_needed(timeout=1000)
-                await asyncio.sleep(0.25)
-        title = await img.evaluate(TILE_TITLE_JS)
+        if await grid_image.count() or not title:
+            img = await self._media_img(media_id)
+            token = _asb_token(await img.get_attribute('src', timeout=2500) or '')
+            title = title or await img.evaluate(TILE_TITLE_JS)
         if token is None and not title:
-            raise AssetNotFound(f"media {media_id} has no thumbnail or title to find it by")
-        before = await self.attachments()
-        await self.page.locator(s.EMPTY_SLOT).last.click()
-        items = self.page.locator(s.PICKER_ITEM)
-        await items.first.wait_for(state="visible", timeout=5000)
-        if token:
-            match = items.filter(has=self.page.locator(f"img[src*='{token}']"))
-        else:
-            # No thumbnail to compare: accept the title only when it is unambiguous.
-            match = items.filter(has_text=title)
-        if not await match.count() and title:
-            # The picker lists recent media first; search older ones by their title.
-            await self.page.locator(s.PICKER_SEARCH).first.fill(title)
-            deadline = time.monotonic() + 6
-            while time.monotonic() < deadline and not await match.count():
-                await asyncio.sleep(0.2)
-        if token is None and await match.count() != 1:
-            await self.page.keyboard.press("Escape")
-            raise AssetNotFound(f"media {media_id} could not be told apart in the frame picker")
-        if not await match.count():
-            await self.page.keyboard.press("Escape")
-            raise AssetNotFound(f"media {media_id} is not offered in the frame picker")
-        await match.first.click()
-        await self.page.locator(s.PICKER_ADD).first.click()
-        await self._wait_attachments(before + 1)
+            raise FrameSelectionError('尾帧素材缺少可核对的缩略图和名称，未提交生成。')
+
+        try:
+            await empty.click(timeout=5000)
+            items = self.page.locator(s.PICKER_ITEM).filter(visible=True)
+            if token:
+                thumbnail = self.page.locator(f'img[src*={json.dumps(f"/asb/{token}")}]')
+                match = items.filter(has=thumbnail)
+            else:
+                match = items.filter(has_text=title)
+            if not await match.count() and title:
+                await self.page.locator(s.PICKER_SEARCH).first.fill(title, timeout=5000)
+            await match.first.wait_for(state='visible', timeout=6000)
+            if await match.count() != 1:
+                raise FrameSelectionError('素材选择器找到了多个尾帧候选，未提交生成。')
+            preview = match.locator('img')
+            if await preview.count() != 1:
+                raise FrameSelectionError('无法确认候选尾帧的缩略图，未提交生成。')
+            preview_id, preview_src = await preview.evaluate('(img) => [img.dataset.mediaId, img.src]', timeout=2500)
+            preview_token = _asb_token(preview_src or '')
+            if ((preview_id and preview_id != media_id) or (token and preview_token != token)
+                    or not (preview_id or preview_token)):
+                raise FrameSelectionError('素材选择器中的图片与指定尾帧不一致，未提交生成。')
+            await match.click(timeout=5000)
+            await self._confirm_end_frame(slot, media_id, preview_token)
+        except PlaywrightTimeout as exc:
+            await self.page.keyboard.press('Escape')
+            raise FrameSelectionError('尾帧选择器等待超时，未提交生成。') from exc
+        except FlowError:
+            await self.page.keyboard.press('Escape')
+            raise
+
+    async def _confirm_end_frame(self, slot: Locator, media_id: str, token: str | None) -> None:
+        # Some picker entries bind immediately, others keep the Add to prompt button.
+        # The new chip can appear before its thumbnail or validation has finished.
+        bound = slot.locator(s.FRAME_IMAGE)
+        invalid = slot.locator("button.chip-container-disabled mat-icon:text-is('error')")
+        confirm = self.page.locator(s.PICKER_ADD).filter(visible=True)
+        empty = slot.locator('button.empty-chip')
+        deadline = time.monotonic() + 8
+        clicked = False
+        while time.monotonic() < deadline:
+            try:
+                if await invalid.count():
+                    raise FlowError('Flow 标记所选尾帧不可用，未提交生成。')
+                if await bound.count() == 1:
+                    bound_id, bound_src = await bound.evaluate('(img) => [img.dataset.mediaId, img.src]', timeout=500)
+                    if bound_id == media_id or (not bound_id and token and _asb_token(bound_src or '') == token):
+                        return
+                if not clicked and await empty.count() == 1 and await confirm.count() == 1:
+                    if await confirm.is_enabled(timeout=500):
+                        await confirm.click(timeout=900)
+                        clicked = True
+            except PlaywrightTimeout:
+                # Re-read the slot if the picker disappeared mid-click.
+                pass
+            await asyncio.sleep(0.12)
+        raise FrameSelectionError('尾帧槽未确认已绑定指定素材，未提交生成。')
 
     # --- generate ---------------------------------------------------------------------
     async def _type_and_submit(

@@ -38,6 +38,7 @@ from studiowright.flow.page import (
     FLOW_ROOT,
     FlowError,
     FlowPage,
+    FrameSelectionError,
     PartialUpload,
     ReferenceUploadBlocked,
     SubmissionRejectedUnusual,
@@ -518,7 +519,8 @@ class Studio:
                     "provider_rejected_error_7" if error_code == 7 else "provider_rejected_unusual"
                 )
             elif (stage == "preparing" and not media
-                  and isinstance(exc, (ReferenceUploadBlocked, PlaywrightTimeout, TimeoutError, ConnectionError))):
+                  and isinstance(exc, (FrameSelectionError, ReferenceUploadBlocked, PlaywrightTimeout,
+                                       TimeoutError, ConnectionError))):
                 result["retry_evidence"] = "transient_before_submit"
             else:
                 result["retry_evidence"] = "not_safe_to_repeat"
