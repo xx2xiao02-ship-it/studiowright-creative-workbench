@@ -327,6 +327,8 @@ def upload(obj: dict[str, str], files: tuple[str, ...], project: str | None, as_
     "--size",
     help="Download size as Flow labels it, e.g. 2K (image) or 1080p (video); default original.",
 )
+@click.option("--resolution", type=click.Choice(["1K", "2K"]), help="Native resolution for Nano Banana 3.")
+@click.option("--effort", type=click.Choice(["low", "medium", "high"]), help="Image thinking effort where supported.")
 @click.option("--json", "as_json", is_flag=True, help="Print JSON.")
 @click.pass_obj
 def image(
@@ -339,11 +341,13 @@ def image(
     project: str | None,
     out: Path | None,
     size: str | None,
+    resolution: str | None,
+    effort: str | None,
     as_json: bool,
 ) -> None:
     """Generate images from PROMPT."""
     try:
-        options = ImageOptions.build(model, aspect, int(count))
+        options = ImageOptions.build(model, aspect, int(count), resolution=resolution, effort=effort)
     except OptionError as exc:
         raise click.BadParameter(str(exc)) from exc
     request = ImageRequest(prompt, options, refs, project, out, size)

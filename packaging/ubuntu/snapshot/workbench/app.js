@@ -3175,11 +3175,24 @@ function renderFlowModels() {
   const models = state.snapshot?.flow_models?.[kind] || [];
   model.innerHTML = models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join("");
   if (models.some((m) => m.id === oldModel)) model.value = oldModel;
+  const selected = models.find((m) => m.id === model.value);
   const aspect = $("flowAspect");
   const oldAspect = aspect.value;
-  const options = kind === "image" ? ["16:9", "4:3", "1:1", "3:4", "9:16"] : ["16:9", "9:16"];
-  aspect.innerHTML = options.map((x) => `<option value="${x}">${x}</option>`).join("");
+  const options = kind === "image" ? (selected?.aspects || ["16:9", "4:3", "1:1", "3:4", "9:16"]) : ["16:9", "9:16"];
+  aspect.innerHTML = options.map((x) => `<option value="${esc(x)}">${esc(x)}</option>`).join("");
   if (options.includes(oldAspect)) aspect.value = oldAspect;
+  const effortLabels = {low: '低', medium: '中', high: '高'};
+  for (const [id, values, labels] of [
+    ['flowImageResolution', selected?.resolutions || [], {}],
+    ['flowImageEffort', selected?.efforts || [], effortLabels]
+  ]) {
+    const control = $(id);
+    const previous = control.value;
+    control.closest('label').hidden = !values.length;
+    control.innerHTML = '<option value="">默认</option>' + values.map((value) =>
+      `<option value="${esc(value)}">${esc(labels[value] || value)}</option>`).join('');
+    if (values.includes(previous)) control.value = previous;
+  }
   $("flowVideoOptions").hidden = kind !== "video";
   $("flowSend").disabled = !!state.flowBusy || !model.value;
 }
@@ -4890,14 +4903,21 @@ async function observeFlowRequest(id, attempts = 0) {
 }
 
 $("flowKind").addEventListener("change", renderFlowModels);
+$("flowModel").addEventListener("change", renderFlowModels);
 $("flowCount").addEventListener("change", syncFlowRetryOption);
 $("flowProject").addEventListener("change", renderFlowModels);
 $("flowSend").addEventListener("click", async () => {
   const project_key = $("flowProject").value;
   const kind = $("flowKind").value;
   const params = {prompt: $("flowPrompt").value, model: $("flowModel").value, aspect: $("flowAspect").value,
-    count: Number($("flowCount").value), resolution: $("flowResolution").value,
-    duration: Number($("flowDuration").value)};
+    count: Number($("flowCount").value)};
+  if (kind === 'video') {
+    params.resolution = $("flowResolution").value;
+    params.duration = Number($("flowDuration").value);
+  } else if (kind === 'image') {
+    if ($('flowImageResolution').value) params.resolution = $('flowImageResolution').value;
+    if ($('flowImageEffort').value) params.effort = $('flowImageEffort').value;
+  }
   const styleId = $("flowStyleId").value;
   if (styleId !== "") params.style_id = styleId;
   if (!params.prompt.trim() || !$("flowConfirm").checked) {

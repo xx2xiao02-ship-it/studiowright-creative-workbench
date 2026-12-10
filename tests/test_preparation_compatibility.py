@@ -36,7 +36,7 @@ class PreparationCompatibility(unittest.TestCase):
         self.assertFalse(matches(['chrome'],target))
 
     def test_deprecation_subtitle_keeps_exact_model(self):
-        pattern=load_function('browser_rendering.py','offered_model_pattern')('Omni 1.1 Flash')
+        pattern=load_function('../source/src/studiowright/flow/page.py','offered_model_pattern')('Omni 1.1 Flash')
         self.assertIsNotNone(pattern.search('volume_off Omni 1.1 Flash\n将于12月5日停用'))
         self.assertIsNotNone(pattern.search('Omni 1.1 Flash'))
         self.assertIsNone(pattern.search('Omni 1.2 Flash'))

@@ -32,6 +32,30 @@ def flow_modules():
 
 
 class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
+    def test_console_preserves_nano_banana_3_reference_settings(self):
+        with flow_modules() as module:
+            from adapter import RealAdapter
+            from studiowright.flow.options import ImageOptions, image_models
+
+            console = module.Console.__new__(module.Console)
+            console.store = Mock()
+            console.store.account.return_value = {'state': 'verified', 'email': 'a@example.test'}
+            console.references = Mock()
+            console.adapter = RealAdapter.__new__(RealAdapter)
+            params = {'model': 'nano-banana-3', 'prompt': 'fixture', 'aspect': '8:1',
+                      'resolution': '2K', 'effort': 'high', 'mode': 'image-to-image',
+                      'reference_ids': [str(uuid.uuid4())]}
+            body = {'profile': 'account-a', 'project': str(uuid.uuid4()), 'kind': 'image',
+                    'params': params, 'confirm_generation': True, 'request_key': str(uuid.uuid4())}
+            _, _, _, stored, _ = console.validate(body, with_references=True)
+            for field in params:
+                self.assertEqual(stored[field], params[field])
+            options = console.adapter.validate('image', stored)
+            self.assertEqual((options.resolution, options.effort, options.aspect.value), ('2K', 'high', '8:1'))
+            self.assertEqual((ImageOptions.build('nano-banana-3').resolution,
+                              ImageOptions.build('nano-banana-3').effort), ('1K', 'medium'))
+            self.assertNotIn('nano-banana-pro', {row['id'] for row in image_models()})
+
     async def test_flow_submit_uses_guarded_input_before_the_submit_checkpoint(self):
         with flow_modules(), tempfile.TemporaryDirectory() as home:
             from foreground_input import FLOW_SELECT_PREFIX, InputNotSubmitted, Target
@@ -291,7 +315,7 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_account_model_switches_three_times_under_the_original_task(self):
         with flow_modules() as runtime, tempfile.TemporaryDirectory() as directory:
-            from browser_rendering import FlowModelUnavailable
+            from studiowright.flow.page import FlowModelUnavailable
 
             model = 'nano-banana-2.1'
             message = "the model 'Nano Banana 2.1' is not offered on this account"

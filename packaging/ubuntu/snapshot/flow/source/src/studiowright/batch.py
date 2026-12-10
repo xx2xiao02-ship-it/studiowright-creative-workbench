@@ -165,6 +165,8 @@ def build_request(
             job.get("model", ImageOptions().model.value),
             job.get("aspect", "16:9"),
             int(job.get("count", 1)),
+            resolution=job.get("resolution"),
+            effort=job.get("effort"),
         )
         return ImageRequest(job["prompt"], options, refs, job.get("project"), out, job.get("size"))
     options = VideoOptions.build(

@@ -252,7 +252,14 @@ def model_rows(state):
             if not ident or ident in seen:
                 continue
             seen.add(ident)
-            result[kind].append({'id': ident, 'label': clean_text(row.get('label'), 120) or ident})
+            option = {'id': ident, 'label': clean_text(row.get('label'), 120) or ident}
+            if kind == 'image':
+                for field, pattern in (('aspects', r'[1-9]:[1-9]'), ('resolutions', r'[12]K'),
+                                       ('efforts', r'low|medium|high')):
+                    values = row.get(field)
+                    if isinstance(values, list):
+                        option[field] = [v for v in values if isinstance(v, str) and re.fullmatch(pattern, v)]
+            result[kind].append(option)
     return result
 
 

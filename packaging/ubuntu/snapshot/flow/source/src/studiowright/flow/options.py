@@ -16,17 +16,25 @@ class OptionError(ValueError):
 
 
 class ImageModel(Enum):
+    NANO_BANANA_3 = "nano-banana-3"
     NANO_BANANA_2_1 = "nano-banana-2.1"
-    NANO_BANANA_PRO = "nano-banana-pro"
     NANO_BANANA_2_LITE = "nano-banana-2-lite"
 
     @property
     def label(self) -> str:
         return {
+            ImageModel.NANO_BANANA_3: "Nano Banana 3",
             ImageModel.NANO_BANANA_2_1: "Nano Banana 2.1",
-            ImageModel.NANO_BANANA_PRO: "Nano Banana Pro",
             ImageModel.NANO_BANANA_2_LITE: "Nano Banana 2 Lite",
         }[self]
+
+    @property
+    def resolutions(self) -> tuple[str, ...]:
+        return ('1K', '2K') if self is ImageModel.NANO_BANANA_3 else ()
+
+    @property
+    def efforts(self) -> tuple[str, ...]:
+        return ('low', 'medium', 'high') if self is not ImageModel.NANO_BANANA_2_LITE else ()
 
 
 class VideoModel(Enum):
@@ -72,19 +80,34 @@ class Aspect(Enum):
     SQUARE = "1:1"
     PORTRAIT_3_4 = "3:4"
     PORTRAIT = "9:16"
+    WIDE_BANNER = "8:1"
+    PANORAMA = "4:1"
+    CINEMA = "21:9"
+    PHOTO = "3:2"
+    PRINT = "5:4"
+    SKYSCRAPER = "1:8"
+    TALL_BANNER = "1:4"
+    POSTER = "2:3"
+    SOCIAL = "4:5"
 
     @property
-    def icon(self) -> str:
+    def icon(self) -> str | None:
         return {
             Aspect.LANDSCAPE: "crop_16_9",
             Aspect.LANDSCAPE_4_3: "crop_landscape",
             Aspect.SQUARE: "crop_square",
             Aspect.PORTRAIT_3_4: "crop_portrait",
             Aspect.PORTRAIT: "crop_9_16",
-        }[self]
+        }.get(self)
 
 
 VIDEO_ASPECTS = (Aspect.LANDSCAPE, Aspect.PORTRAIT)
+
+
+def image_models():
+    return [{'id': model.value, 'label': model.label, 'aspects': [a.value for a in Aspect],
+             'resolutions': list(model.resolutions), 'efforts': list(model.efforts)}
+            for model in ImageModel]
 
 
 class VideoMode(Enum):
@@ -117,6 +140,8 @@ class ImageOptions:
     model: ImageModel = ImageModel.NANO_BANANA_2_1
     aspect: Aspect = Aspect.LANDSCAPE
     count: int = 1
+    resolution: str | None = None
+    effort: str | None = None
 
     @classmethod
     def build(
@@ -124,10 +149,21 @@ class ImageOptions:
         model: ImageModel | str = ImageModel.NANO_BANANA_2_1,
         aspect: Aspect | str = Aspect.LANDSCAPE,
         count: int = 1,
+        *,
+        resolution: str | None = None,
+        effort: str | None = None,
     ) -> ImageOptions:
         if count not in COUNTS:
             raise OptionError(f"count must be one of {COUNTS}, got {count}")
-        return cls(_parse_enum(ImageModel, model), _parse_enum(Aspect, aspect), count)
+        model = _parse_enum(ImageModel, model)
+        if resolution is not None and resolution not in model.resolutions:
+            raise OptionError(f'{model.label} does not support {resolution!r} image resolution')
+        if effort is not None and effort not in model.efforts:
+            raise OptionError(f'{model.label} does not support {effort!r} image thinking effort')
+        if model is ImageModel.NANO_BANANA_3:
+            resolution = resolution or '1K'
+            effort = effort or 'medium'
+        return cls(model, _parse_enum(Aspect, aspect), count, resolution, effort)
 
 
 @dataclass(frozen=True)

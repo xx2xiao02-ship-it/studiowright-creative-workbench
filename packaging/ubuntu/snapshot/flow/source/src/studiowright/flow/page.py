@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from playwright.async_api import CDPSession, FileChooser, Locator, Page
+from playwright.async_api import CDPSession, FileChooser, Locator, Page, expect
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
@@ -63,6 +63,14 @@ UNUSUAL = "UNUSUAL_ACTIVITY"
 
 class FlowError(RuntimeError):
     """Flow did not do what was asked."""
+
+
+class FlowModelUnavailable(FlowError):
+    """The requested model was absent from this account's menu before submission."""
+
+
+def offered_model_pattern(label):
+    return re.compile(r"(?<!\w)" + re.escape(label) + r"(?=\s*(?:$|将于|將於|Retir|Discontinu|Deprecat))", re.I)
 
 
 class UnusualActivity(FlowError):
@@ -607,10 +615,6 @@ class FlowPage:
             await self.reload()
 
     # --- settings ---------------------------------------------------------------------
-    async def chip_lines(self) -> list[str]:
-        text = await self.page.locator(s.READY).first.inner_text()
-        return [line.strip() for line in text.split("\n") if line.strip()]
-
     async def _settings_pane(self) -> Locator:
         pane = self.page.locator(s.SETTINGS_PANE)
         for _ in range(4):
@@ -633,46 +637,98 @@ class FlowPage:
             if icon
             else radios.filter(has_text=text)
         )
-        if not await target.count():
+        if await target.count() != 1 or not await target.is_enabled():
             raise FlowError(f"Flow offers no option {icon or text!r} here")
-        radio = target.first
-        if await radio.get_attribute("aria-checked") != "true":
-            await radio.click()
-            await self.page.wait_for_timeout(150)
+        if await target.get_attribute("aria-checked") != "true":
+            await target.click(timeout=5000)
+            await expect(target).to_have_attribute('aria-checked', 'true', timeout=3000)
+
+    async def _open_menu(self, button: Locator) -> Locator:
+        await button.click(timeout=5000)
+        menu_id = await button.get_attribute('aria-controls')
+        overlay = self.page.locator(s.OVERLAY)
+        if menu_id and re.fullmatch(r'[A-Za-z0-9_-]+', menu_id):
+            overlay = overlay.locator(f'[id="{menu_id}"]')
+        return overlay
+
+    async def _menu_choice(self, button: Locator, role: str, pattern: re.Pattern[str], *,
+                           label_selector: str | None = None) -> bool:
+        menu = await self._open_menu(button)
+        items = menu.get_by_role(role)
+        item = (items.filter(has=self.page.locator(label_selector).filter(has_text=pattern))
+                if label_selector else items.filter(has_text=pattern))
+        try:
+            await item.first.wait_for(state='visible', timeout=5000)
+            if await item.count() == 1 and await item.is_enabled():
+                await item.click(timeout=5000)
+                return True
+        except PlaywrightTimeout:
+            pass
+        await self.page.keyboard.press('Escape')
+        return False
+
+    async def _model_button(self, pane: Locator) -> Locator:
+        button = pane.locator(s.MODEL_FAMILY_BUTTON)
+        if not await button.count():
+            button = pane.locator(s.MODEL_MENU_BUTTON).filter(has_not=self.page.locator(s.ASPECT_MENU_LABEL))
+        if await button.count() != 1:
+            raise FlowError('the Flow model menu could not be uniquely identified')
+        return button
 
     async def _model(self, pane: Locator, label: str) -> None:
-        button = pane.locator(s.MODEL_MENU_BUTTON).first
-        current = " ".join((await button.inner_text()).replace("arrow_drop_down", "").split())
-        if current.endswith(label):
+        button = await self._model_button(pane)
+        selected = re.compile(r'(?<!\w)' + re.escape(label) + r'\s*(?:arrow_drop_down\s*)?$')
+        if selected.search(await button.inner_text()):
             return
-        await button.click()
-        item = self.page.locator(s.MENU_ITEM).filter(
-            has_text=re.compile(re.escape(label) + r"\s*$")
-        )
-        try:
-            await item.first.wait_for(state="visible", timeout=5000)
-        except Exception as exc:
-            await self.page.keyboard.press("Escape")
-            raise FlowError(f"the model {label!r} is not offered on this account") from exc
-        await item.first.click()
-        await self.page.wait_for_timeout(200)
+        if not await self._menu_choice(button, 'menuitem', offered_model_pattern(label)):
+            raise FlowModelUnavailable(f"the model {label!r} is not offered on this account")
+        await expect(button).to_have_text(selected, timeout=4000)
+
+    async def _aspect(self, pane: Locator, aspect) -> None:
+        button = pane.locator(s.ASPECT_MENU_BUTTON)
+        if not await button.count() and aspect.icon:
+            await self._radio(pane, icon=aspect.icon)
+            return
+        if await button.count() != 1:
+            raise FlowError('the Flow aspect ratio menu could not be uniquely identified')
+        label = button.locator(s.ASPECT_MENU_LABEL)
+        if await label.inner_text() == aspect.value:
+            return
+        pattern = re.compile(r'^\s*' + re.escape(aspect.value) + r'\s*$')
+        if not await self._menu_choice(button, 'menuitemradio', pattern, label_selector='.label'):
+            raise FlowError(f'Flow does not offer the {aspect.value} aspect ratio')
+        await expect(label).to_have_text(aspect.value, timeout=4000)
+
+    async def _close_image_settings(self, pane: Locator) -> None:
+        # After choosing a nested option the first Escape can close its menu only.
+        for _ in range(2):
+            if not await pane.count():
+                return
+            await self.page.keyboard.press('Escape')
+            try:
+                await pane.wait_for(state='hidden', timeout=800)
+                return
+            except PlaywrightTimeout:
+                continue
+        await pane.wait_for(state='hidden', timeout=3000)
 
     async def apply_image_options(self, options: ImageOptions) -> None:
-        lines = await self.chip_lines()
-        if (
-            len(lines) >= 3
-            and lines[0].endswith(options.model.label)
-            and lines[1] == options.aspect.icon
-            and lines[2] == f"x{options.count}"
-        ):
-            return
         pane = await self._settings_pane()
-        await self._radio(pane, icon=s.MODE_IMAGE)
-        await self._model(pane, options.model.label)
-        await self._radio(pane, icon=options.aspect.icon)
-        await self._radio(pane, text=count_pattern(options.count))
-        await self.page.keyboard.press("Escape")
-        await self.page.wait_for_timeout(250)
+        try:
+            await self._radio(pane, icon=s.MODE_IMAGE)
+            await self._model(pane, options.model.label)
+            await self._aspect(pane, options.aspect)
+            if options.resolution:
+                await self._radio(pane, text=re.compile(r'^\s*' + options.resolution + r'\s*$'))
+            if options.effort:
+                label = {'low': '低', 'medium': '中', 'high': '高'}[options.effort]
+                await self._radio(pane, text=re.compile(rf'^\s*(?:{options.effort}|{label})\s*$', re.I))
+            await self._radio(pane, text=count_pattern(options.count))
+        except Exception:
+            with contextlib.suppress(PlaywrightError):
+                await self._close_image_settings(pane)
+            raise
+        await self._close_image_settings(pane)
 
     async def apply_video_options(self, options: VideoOptions) -> int | None:
         """Set every video option; returns the credit price the pane shows, if readable."""
@@ -680,7 +736,7 @@ class FlowPage:
         await self._radio(pane, icon=s.MODE_VIDEO)
         await self._radio(pane, icon=options.mode.icon)
         await self._model(pane, options.model.label)
-        await self._radio(pane, icon=options.aspect.icon)
+        await self._aspect(pane, options.aspect)
         if options.resolution:
             await self._radio(pane, text=options.resolution)
         if options.duration:

@@ -359,6 +359,27 @@ class FlowReceiptRecovery(unittest.TestCase):
         for row in unmatched + [stale]:
             self.assertEqual(self.pool.get_flow(row['request_id']), row)
 
+    def test_nano_banana_3_settings_are_validated_and_preserved_on_receipt_recovery(self):
+        self.snapshot['flow_models']['image'] = [
+            {'id': 'nano-banana-3', 'aspects': ['16:9', '2:3'],
+             'resolutions': ['1K', '2K'], 'efforts': ['low', 'medium', 'high']},
+            {'id': 'nano-banana-2-lite', 'aspects': ['16:9'], 'resolutions': [], 'efforts': []},
+        ]
+        params = {'prompt': '本地测试', 'model': 'nano-banana-3', 'aspect': '2:3',
+                  'count': 1, 'resolution': '2K', 'effort': 'high'}
+        data = dict(self.data, params=params)
+        receipt, send = self.lost_receipt(data)
+        self.assertEqual(send.call_args.args[0]['params'], {**params, 'duration': 8})
+        original = self.original(send)
+        self.assertEqual(self.pool.reconcile_flow_submissions(self.root), 1)
+        self.assertEqual(self.pool.get_flow(receipt['request_id'])['task_id'], original['id'])
+        for wrong, message in (({'model': 'nano-banana-pro'}, '停止提供'),
+                               ({'model': 'nano-banana-2-lite', 'aspect': '16:9'}, '思考档位'),
+                               ({'resolution': '4K'}, '清晰度')):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, message):
+                self.pool.submit_flow(dict(data, params={**params, **wrong}), str(uuid.uuid4()), self.snapshot, send)
+        send.assert_called_once()
+
 
 class FlowDailyCreditDispatch(unittest.TestCase):
     def test_automatic_dispatch_uses_confirmed_daily_credits_without_waiting_on_busy_accounts(self):

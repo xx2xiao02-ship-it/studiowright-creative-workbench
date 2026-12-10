@@ -747,6 +747,8 @@ class Studio:
                 "aspect": request.options.aspect.value,
                 "count": request.options.count,
                 "refs": list(request.refs),
+                "resolution": request.options.resolution,
+                "effort": request.options.effort,
                 "origin_console_task": self.console_task_id,
                 "origin_console_attempt": self.console_attempt_ordinal,
             },

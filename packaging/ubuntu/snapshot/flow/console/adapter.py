@@ -59,14 +59,14 @@ class RealAdapter:
         os.environ["STUDIOWRIGHT_HOME"] = str(self.root / "data")
         os.environ["STUDIOWRIGHT_OUTPUT"] = str(self.root / "output")
         os.environ["PATH"] = str(self.root / "bin") + os.pathsep + os.environ["PATH"]
-        from studiowright.flow.options import ImageModel, VideoModel
+        from studiowright.flow.options import VideoModel, image_models
         from studiowright.store import Store
         from browser_rendering import RenderingStudio as Studio
 
         Store()
         self.Studio = Studio
         self.models = {
-            "image": [{"id": m.value, "label": m.label} for m in ImageModel],
+            "image": image_models(),
             "video": [{"id": m.value, "label": m.label} for m in VideoModel if m.offered],
         }
 
@@ -87,12 +87,12 @@ class RealAdapter:
         from studiowright.flow.options import ImageOptions, VideoOptions
 
         args = {"model": params["model"], "aspect": params["aspect"], "count": params["count"]}
-        return (
-            ImageOptions.build(**args)
-            if kind == "image"
-            else VideoOptions.build(
-                **args, mode=params.get("mode", "frames"), resolution=params["resolution"], duration=params["duration"]
-            )
+        if kind == "image":
+            resolution = params.get('resolution')
+            return ImageOptions.build(**args, resolution=None if resolution in ('360p', '720p') else resolution,
+                                      effort=params.get('effort'))
+        return VideoOptions.build(
+            **args, mode=params.get("mode", "frames"), resolution=params["resolution"], duration=params["duration"]
         )
 
     def _browser(self, profile, login=False):
@@ -426,14 +426,12 @@ class FakeAdapter:
     """Only explicitly selected isolated test servers use this adapter."""
 
     def __init__(self, root):
+        from studiowright.flow.options import image_models
+
         self.root = Path(root)
         self.calls = []
         self.models = {
-            "image": [
-                {"id": "nano-banana-2.1", "label": "Nano Banana 2.1"},
-                {"id": "nano-banana-pro", "label": "Nano Banana Pro"},
-                {"id": "nano-banana-2-lite", "label": "Nano Banana 2 Lite"},
-            ],
+            "image": image_models(),
             "video": [
                 {"id": "omni-flash", "label": "Omni 1.1 Flash"},
                 {"id": "veo-lite", "label": "Veo 3.1 - Lite"},
@@ -448,6 +446,8 @@ class FakeAdapter:
     def validate(self, kind, params):
         if params["model"] not in [m["id"] for m in self.models[kind]]:
             raise ValueError("未知模型")
+        if kind == 'image':
+            return RealAdapter.validate(self, kind, params)
 
     async def run(self, task, account, *, on_video_submitted=None):
         self.calls.append(task)

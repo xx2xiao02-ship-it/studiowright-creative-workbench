@@ -119,8 +119,8 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
     async def offered_models(mode_icon: str) -> list[str]:
         pane = await flow._settings_pane()
         await flow._radio(pane, icon=mode_icon)
-        await pane.locator(s.MODEL_MENU_BUTTON).first.click()
-        items = page.locator(s.MENU_ITEM)
+        menu = await flow._open_menu(await flow._model_button(pane))
+        items = menu.get_by_role('menuitem')
         await items.first.wait_for(state="visible", timeout=5000)
         offered = [" ".join(text.split()) for text in await items.all_inner_texts()]
         await close_popups()
@@ -130,20 +130,26 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
         pane = await flow._settings_pane()
         await flow._radio(pane, icon=s.MODE_IMAGE)
         radios = pane.locator(s.RADIO)
-        missing = [
-            aspect.value
-            for aspect in Aspect
-            if not await radios.filter(
-                has=page.locator(f"mat-icon:text-is('{aspect.icon}')")
-            ).count()
-        ]
+        button = pane.locator(s.ASPECT_MENU_BUTTON)
+        if await button.count():
+            menu = await flow._open_menu(button)
+            ratios = menu.get_by_role('menuitemradio').locator('.label')
+            await ratios.first.wait_for(state='visible', timeout=5000)
+            offered = {text.strip() for text in await ratios.all_inner_texts()}
+            expected = list(Aspect)
+            await page.keyboard.press('Escape')
+        else:
+            expected = [aspect for aspect in Aspect if aspect.icon]
+            offered = {aspect.value for aspect in expected if await radios.filter(
+                has=page.locator(f"mat-icon:text-is('{aspect.icon}')")).count()}
+        missing = [aspect.value for aspect in expected if aspect.value not in offered]
         for n in COUNTS:
             if not await radios.filter(has_text=count_pattern(n)).count():
                 missing.append(f"x{n}")
         await close_popups()
         if missing:
             raise FlowError(f"image options missing: {', '.join(missing)}")
-        return f"{len(Aspect)} aspects, 1-{max(COUNTS)} images"
+        return f"{len(expected)} aspects, 1-{max(COUNTS)} images"
 
     async def models(mode_icon: str, wanted: list[str]) -> str | tuple[str, str]:
         missing = missing_labels(await offered_models(mode_icon), wanted)

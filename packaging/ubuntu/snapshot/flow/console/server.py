@@ -709,6 +709,10 @@ class Console:
                 "resolution": p.get("resolution", "720p"),
                 "duration": p.get("duration", 8),
             }
+            if kind == 'image' and 'effort' in p:
+                if p['effort'] not in ('low', 'medium', 'high'):
+                    raise ValueError('图片思考档位须为 low、medium 或 high。')
+                params['effort'] = p['effort']
             if 'style_id' in p:
                 style_id = p['style_id']
                 if not isinstance(style_id, str) or not style_id.strip() or len(style_id) > 256 or any(0xD800 <= ord(c) <= 0xDFFF for c in style_id):
@@ -726,14 +730,13 @@ class Console:
                 params.update({key: p[key] for key in p.keys() & REFERENCE_FIELDS})
             elif p.keys() & (REFERENCE_FIELDS | {'refs', 'start', 'end'}):
                 raise ValueError('含参考图的任务必须使用对应的提交入口。')
-            if params["aspect"] not in (
-                ["16:9", "9:16"] if kind != "image" else ["16:9", "4:3", "1:1", "3:4", "9:16"]
-            ):
+            if kind != 'image' and params['aspect'] not in ('16:9', '9:16'):
                 raise ValueError("当前生成类型不支持这个画面比例。")
+            resolutions = ('360p', '720p', '1K', '2K') if kind == 'image' else ('360p', '720p')
             if (
                 type(params["duration"]) is not int
                 or params["duration"] not in (tuple(range(3, 16)) if params.get("model") == "omni-flash-2" else (4, 6, 8, 10))
-                or params["resolution"] not in ("360p", "720p")
+                or params["resolution"] not in resolutions
             ):
                 raise ValueError("视频时长或清晰度不正确。")
             self.adapter.validate("video" if kind == "quote" else kind, params)

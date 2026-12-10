@@ -1583,6 +1583,8 @@ class RealPool:
             aliases = {"omni-flash-1.1": "omni-flash", "omni-flash-1.2": "omni-flash-2"}
             if params["model"] in aliases:
                 params = dict(params, model=aliases[params["model"]])
+        if kind == 'image':
+            params = {'resolution': '720p', 'duration': 8, **params}
         retry_omitted = 'auto_retry' not in data
         auto_retry = data.get('auto_retry', params.get('count') == 1)
         if type(auto_retry) is not bool:
@@ -1591,13 +1593,14 @@ class RealPool:
             raise ValueError('换号重试只支持每次生成一张图片或一段视频。')
         required = {'prompt', 'model', 'aspect', 'count', 'resolution', 'duration'}
         from flow_references import REFERENCE_FIELDS, ReferenceStore, task_reference_ids
-        if not required <= params.keys() or params.keys() - required - REFERENCE_FIELDS - {'max_credits', 'style_id'}:
+        optional = {'max_credits', 'style_id', 'effort'} if kind == 'image' else {'max_credits', 'style_id'}
+        if not required <= params.keys() or params.keys() - required - REFERENCE_FIELDS - optional:
             raise ValueError('任务参数不正确。')
         if 'style_id' in params:
             style_id = params['style_id']
             if not isinstance(style_id, str) or not style_id.strip() or len(style_id) > 256 or any(0xD800 <= ord(c) <= 0xDFFF for c in style_id):
                 raise ValueError('画风 ID 须为 1～256 个字符的非空字符串。')
-        with_references = params.keys() - {'max_credits', 'style_id'} != required
+        with_references = bool(params.keys() & REFERENCE_FIELDS)
         ids = []
         if with_references:
             ids = task_reference_ids(kind, params)
@@ -1606,14 +1609,22 @@ class RealPool:
         prompt, model, aspect = params['prompt'], params['model'], params['aspect']
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 10000:
             raise ValueError('请输入不超过 10000 字的提示词。')
-        models = snapshot.get('flow_models', {}).get(kind, [])
-        if not isinstance(model, str) or sum(1 for m in models if m.get('id') == model) != 1:
+        models = [m for m in snapshot.get('flow_models', {}).get(kind, []) if m.get('id') == model]
+        if kind == 'image' and model == 'nano-banana-pro':
+            raise ValueError('工作台已停止提供 Nano Banana Pro，请改用 Nano Banana 3 或 Nano Banana 2.1。')
+        if not isinstance(model, str) or len(models) != 1:
             raise ValueError('模型不可用，请刷新后选择。')
-        if aspect not in (('16:9', '4:3', '1:1', '3:4', '9:16') if kind == 'image' else ('16:9', '9:16')):
+        aspects = models[0].get('aspects', ('16:9', '4:3', '1:1', '3:4', '9:16')) if kind == 'image' else ('16:9', '9:16')
+        if aspect not in aspects:
             raise ValueError('画面比例不正确。')
+        resolutions = ['360p', '720p']
+        if kind == 'image':
+            resolutions.extend(models[0].get('resolutions', []))
+            if 'effort' in params and params['effort'] not in models[0].get('efforts', []):
+                raise ValueError('该图片模型不支持所选思考档位。')
         if (type(params['count']) is not int or params['count'] not in (1, 2, 3, 4)
                 or type(params['duration']) is not int or params['duration'] not in (tuple(range(3, 16)) if params.get('model') == 'omni-flash-2' else (4, 6, 8, 10))
-                or params['resolution'] not in ('360p', '720p')):
+                or params['resolution'] not in resolutions):
             raise ValueError('数量、清晰度或时长不正确。')
         flow_params = dict(params)
         if kind == 'image':

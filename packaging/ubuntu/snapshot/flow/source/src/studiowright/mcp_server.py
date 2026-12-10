@@ -102,16 +102,20 @@ async def flow_generate_image(
     out_dir: str | None = None,
     size: str | None = None,
     profile: str | None = None,
+    resolution: str | None = None,
+    effort: str | None = None,
 ) -> dict[str, Any]:
     """Generate 1-4 images in Google Flow and save them locally.
 
     refs: reference images, each a local file path or a Flow media id.
-    size: download size as Flow labels it ("1K" original, "2K" upscaled); default original.
+    resolution: native generation size ("1K" or "2K") for Nano Banana 3.
+    effort: "low", "medium" or "high" for Nano Banana 3 and 2.1.
+    size: download size as Flow labels it; defaults to the original output.
     Returns file paths, media ids, image sizes and the job id.
     """
     request = ImageRequest(
         prompt,
-        ImageOptions.build(model, aspect, count),
+        ImageOptions.build(model, aspect, count, resolution=resolution, effort=effort),
         tuple(refs or ()),
         project,
         _out(out_dir),

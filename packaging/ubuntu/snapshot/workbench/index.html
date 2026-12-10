@@ -264,6 +264,8 @@
                   <label class="flow-field flow-field-wide" for="flowModel">模型<select id="flowModel"></select></label>
                   <label class="flow-field" for="flowAspect">比例<select id="flowAspect"></select></label>
                   <label class="flow-field" for="flowStyleId">画风 ID（可选）<input id="flowStyleId" type="text" autocomplete="off"></label>
+                  <label class="flow-field" for="flowImageResolution" hidden>图片分辨率<select id="flowImageResolution"></select></label>
+                  <label class="flow-field" for="flowImageEffort" hidden>思考档位<select id="flowImageEffort"></select></label>
                   <div id="flowVideoOptions" class="flow-settings-grid flow-field-wide" hidden>
                     <label class="flow-field" for="flowResolution">清晰度<select id="flowResolution"><option>720p</option><option>360p</option></select></label>
                     <label class="flow-field" for="flowDuration">时长（秒）<select id="flowDuration"><option>8</option><option>4</option><option>6</option><option>10</option></select></label>
@@ -653,20 +655,21 @@ print(call("/api/real-pool/image-analysis-validate", payload, rid))
               <div class="api-heading"><h2 id="api-aigc" tabindex="-1">Flow · 生成图片或视频</h2></div>
               <div class="api-endpoint"><b class="api-method-post">POST</b><code>/api/real-pool/flow</code><span>传 kind、confirm: true 和 params。返回 request_id、status、task_id；submitted 表示已排队。</span></div>
               <p>Flow 确认接收视频后释放派发名额，其他账号可以继续上传和提交。同账号依次处理自己的任务，已提交视频由算力中心跟进并下载。提交后保留原 <code>task_id</code>，可继续提交新请求并轮询前一条的结果。</p>
-              <p><code>params</code> 中填写 <code>prompt</code>、<code>model</code>、<code>aspect</code>、<code>count</code>、<code>resolution</code> 和 <code>duration</code>。图片按示例填写后两个兼容字段，视频按模型选择参数。Omni 1.1 Flash 支持 4、6、8、10 秒，Omni 1.2 Flash 支持 3～15 秒，视频画面比例为 16:9 或 9:16。账号和项目由算力中心安排，积分按 Flow 实际报价计费。单图或单视频传 <code>"auto_retry": false</code> 后只尝试一次。</p>
-              <p>文生图和图生图使用 <code>params.model: "nano-banana-2.1"</code>。请将旧配置中的 <code>nano-banana-pro</code> 迁移到 <code>nano-banana-2.1</code>。自动换号会沿用原请求指定的模型。</p>
+              <p><code>params</code> 中填写 <code>prompt</code>、<code>model</code>、<code>aspect</code> 和 <code>count</code>。视频还需填写 <code>resolution</code> 和 <code>duration</code>。Omni 1.1 Flash 支持 4、6、8、10 秒，Omni 1.2 Flash 支持 3～15 秒，视频比例为 16:9 或 9:16。单图或单视频传 <code>"auto_retry": false</code> 后只尝试一次。</p>
+              <p>文生图和图生图可选择 <code>nano-banana-3</code>、<code>nano-banana-2.1</code> 或 <code>nano-banana-2-lite</code>。旧版 <code>nano-banana-pro</code> 配置请迁移到 <code>nano-banana-3</code>。自动换号沿用原请求的模型和图片设置。</p>
+              <p>Nano Banana 3 支持原生 <code>1K</code> 和 <code>2K</code>，默认 <code>1K</code>。Nano Banana 3 和 2.1 可用 <code>effort</code> 选择 <code>low</code>、<code>medium</code> 或 <code>high</code>。旧图片请求中的视频格式参数仍可接收。</p>
               <div class="api-code-head"><span>复制纯文字生成请求 · 实际提交</span><button type="button" data-copy-code="api-code-generate">复制代码</button></div><pre class="api-code" tabindex="0"><code id="api-code-generate">rid = str(uuid4())
 print("请求编号:", rid, flush=True)
 payload = {
     "kind": "image",
     "confirm": True,
-    "params": {"prompt": "一张清晨海边的照片", "model": "nano-banana-2.1",
-               "aspect": "16:9", "count": 1, "resolution": "360p", "duration": 4}
+    "params": {"prompt": "一张清晨海边的照片", "model": "nano-banana-3",
+               "aspect": "16:9", "count": 1, "resolution": "1K", "effort": "medium"}
 }
 print(call("/api/real-pool/flow", payload, rid))</code></pre>
               <h3>带参考素材</h3>
               <div class="api-endpoint"><b class="api-method-post">POST</b><code>/api/real-pool/flow-references/auto/{素材 UUID}/{扩展名}</code><span>逐个上传文件原始字节，返回 reference_id。上传、校验和提交使用同一个 Idempotency-Key，不填账号或项目。</span></div>
-              <div class="api-table-wrap"><table class="api-table"><thead><tr><th scope="col">模式</th><th scope="col">在 params 中添加</th></tr></thead><tbody><tr><td>图生图</td><td><code>model: "nano-banana-2.1"</code>、<code>mode: "image-to-image"</code> 和 <code>reference_ids</code>（图片编号数组）</td></tr><tr><td>Omni 首帧或首尾帧</td><td><code>mode: "frames"</code>、<code>start_reference_id</code>，可选 <code>end_reference_id</code>（图片编号）</td></tr><tr><td>Omni 混合参考</td><td><code>model: "omni-flash-1.1"</code>、<code>mode: "ingredients"</code> 和 <code>reference_ids</code>（图片、MP4 编号数组）</td></tr></tbody></table></div>
+              <div class="api-table-wrap"><table class="api-table"><thead><tr><th scope="col">模式</th><th scope="col">在 params 中添加</th></tr></thead><tbody><tr><td>图生图</td><td>选择可用图片模型，添加 <code>mode: "image-to-image"</code> 和 <code>reference_ids</code>（图片编号数组）</td></tr><tr><td>Omni 首帧或首尾帧</td><td><code>mode: "frames"</code>、<code>start_reference_id</code>，可选 <code>end_reference_id</code>（图片编号）</td></tr><tr><td>Omni 混合参考</td><td><code>model: "omni-flash-1.1"</code>、<code>mode: "ingredients"</code> 和 <code>reference_ids</code>（图片、MP4 编号数组）</td></tr></tbody></table></div>
               <p>参考文件支持 JPG、PNG、WebP 和上述模式允许的 MP4，不接收独立音频。单文件最多 8 MiB、合计 64 MiB，编号 24 小时有效。单图或单视频符合条件时默认最多自动换号重试 3 次。在请求顶层传 <code>"auto_retry": false</code> 可关闭。Flow 返回已确认的异常活动错误码 7 或结果不明时，停止自动重试。视频重试沿用原任务的时长和清晰度。查询和下载始终用原任务编号。只校验时发送 <code>POST /api/real-pool/flow-validate</code> 并设 <code>confirm: false</code>，返回 <code>valid</code>、<code>submitted: false</code> 和 <code>reference_count</code>。</p>
               <div class="api-code-head"><span>复制参考素材请求 · 默认只校验</span><button type="button" data-copy-code="api-code-flow-references">复制代码</button></div><pre class="api-code" tabindex="0"><code id="api-code-flow-references">rid = str(uuid4())
 print("请求编号:", rid, flush=True)
