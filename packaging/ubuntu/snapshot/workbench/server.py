@@ -254,7 +254,7 @@ def model_rows(state):
             seen.add(ident)
             option = {'id': ident, 'label': clean_text(row.get('label'), 120) or ident}
             if kind == 'image':
-                for field, pattern in (('aspects', r'[1-9]:[1-9]'), ('resolutions', r'[12]K'),
+                for field, pattern in (('aspects', r'[1-9][0-9]?:[1-9][0-9]?'), ('resolutions', r'[12]K'),
                                        ('efforts', r'low|medium|high')):
                     values = row.get(field)
                     if isinstance(values, list):

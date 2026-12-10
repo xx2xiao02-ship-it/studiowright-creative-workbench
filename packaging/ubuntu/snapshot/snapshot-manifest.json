@@ -183,7 +183,7 @@
   "workbench/project_actions.py": "26205022af5411d364d1d9cb0e4b8ca34b70438b8c5768fcda1d40bade352aa7",
   "workbench/project_name_cache.py": "8d881ba7c332df1a9969df27ff60ad1bad67392ba3ba824f25b9ab5a45abb56d",
   "workbench/provider_paste_hooks.py": "50518787a80d31b43a4c5c8314665bc9a73ef9c1c2597c72aba6a3f373d0743a",
-  "workbench/server.py": "7468942f7de441a42d7d47c4c3b382030ec3f2926aff12e524077b6fe4426b54",
+  "workbench/server.py": "896f320d04d418d44664a157ad3023afdca88b2852fd2577d2312761caf2521c",
   "workbench/shared_session_controller.py": "d05a60862c8d0eb02fd920eaad189c3aa4a4f93c80abfc4b7deae5735fb69c01",
   "workbench/simulated_conversations.py": "5de688317438f9cc8c1d6827c7504008c70edc598775f5c2a677501ce1dde478",
   "workbench/style.css": "c64c809ba62267af97ab38f28c0aa523ece6772d19eefb7fd725957d4fed6a0a",

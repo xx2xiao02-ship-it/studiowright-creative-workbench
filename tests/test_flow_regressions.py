@@ -360,11 +360,15 @@ class FlowReceiptRecovery(unittest.TestCase):
             self.assertEqual(self.pool.get_flow(row['request_id']), row)
 
     def test_nano_banana_3_settings_are_validated_and_preserved_on_receipt_recovery(self):
-        self.snapshot['flow_models']['image'] = [
-            {'id': 'nano-banana-3', 'aspects': ['16:9', '2:3'],
+        spec = spec_from_file_location('workbench_flow_image_catalog_test', SNAPSHOT / 'workbench/server.py')
+        workbench = module_from_spec(spec)
+        spec.loader.exec_module(workbench)
+        self.snapshot['flow_models'] = workbench.model_rows({'models': {'image': [
+            {'id': 'nano-banana-3', 'aspects': ['16:9', '9:16', '21:9', '2:3', 'wrong'],
              'resolutions': ['1K', '2K'], 'efforts': ['low', 'medium', 'high']},
             {'id': 'nano-banana-2-lite', 'aspects': ['16:9'], 'resolutions': [], 'efforts': []},
-        ]
+        ]}})
+        self.assertEqual(self.snapshot['flow_models']['image'][0]['aspects'], ['16:9', '9:16', '21:9', '2:3'])
         params = {'prompt': '本地测试', 'model': 'nano-banana-3', 'aspect': '2:3',
                   'count': 1, 'resolution': '2K', 'effort': 'high'}
         data = dict(self.data, params=params)
