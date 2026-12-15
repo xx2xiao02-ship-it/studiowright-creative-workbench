@@ -67,6 +67,7 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
                 flow = mod.FlowPage(page, project)
                 page.url = flow.url
                 flow.grid_media_ids = AsyncMock(return_value=set())
+                flow.before_media_ids = set()
                 flow.foreground_interaction = lambda: nullcontext()
                 flow._type_and_submit = AsyncMock()
                 flow.edit_view_urls = AsyncMock(return_value={})
@@ -132,6 +133,224 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.task(tid)['status'], 'succeeded')
             self.assertEqual(len(store.retry_detail(tid)['attempts']), 1)
             self.assertEqual(store.create_task('profile', 'project', 'image', params, 'key')['id'], tid)
+
+    async def test_media_identity_rejects_old_unverified_and_short_image_batches(self):
+        with flow_modules():
+            from studiowright.flow import page as mod
+            project, old, new = [str(uuid.uuid4()) for _ in range(3)]
+            for count in (1, 2):
+                flow = mod.FlowPage(Mock(), project)
+                flow.grid_media_ids = AsyncMock(return_value=set())
+                flow.before_media_ids = {old}
+                flow._type_and_submit = AsyncMock()
+                flow.recover_project_images = AsyncMock(side_effect=mod.FlowError('review'))
+                watcher = MagicMock()
+                watch = watcher.__aenter__.return_value
+                watch.unreadable = []
+                watch.bodies = [(mod.IMAGE_RPC, 200, [mod.replies.IMAGE_URL_PREFIX + old]),
+                                (mod.IMAGE_RPC, 200, [mod.replies.IMAGE_URL_PREFIX + x for x in (old, new)])]
+                watch.verified_submit = Mock(side_effect=lambda i, rpc: i == 1)
+                with patch.object(mod, 'ReplyWatch', return_value=watcher), \
+                        patch.object(mod.be, 'parse_reply', side_effect=lambda text, _: text):
+                    if count == 1:
+                        items = await flow.generate_images('same', count, timeout_s=0)
+                        self.assertEqual([item.media_id for item in items], [new])
+                    else:
+                        with self.assertRaisesRegex(mod.FlowError, 'review'):
+                            await flow.generate_images('same', count, timeout_s=0)
+                        self.assertEqual(flow.recover_project_images.await_args.kwargs['media_ids'], {new})
+                    flow._type_and_submit.assert_awaited_once()
+
+    async def test_media_identity_persists_baseline_and_verified_ids(self):
+        with flow_modules():
+            from studiowright.flow import page as mod
+            from studiowright.studio import Studio
+            old, new, project, wf, gen = [str(uuid.uuid4()) for _ in range(5)]
+            payload = [[wf, None, None, ['older', [1000, 0], None, None, old, gen], project],
+                       [old, project, wf, None, None, None, [[[1376, 768]] + [None]*6 + ['rain']]]]
+            watch = MagicMock()
+            watch.__aenter__.return_value.bodies = [(mod.LIST_RPC, 200, 'data')]
+            watch.__aenter__.return_value.unreadable = []
+            page = Mock(reload=AsyncMock(return_value=SimpleNamespace(ok=True)))
+            flow = mod.FlowPage(page, project)
+            with patch.object(mod, 'ReplyWatch', return_value=watch), \
+                    patch.object(mod.be, 'parse_reply', return_value=payload):
+                _, flow.before_media_ids = await flow._reload_baseline(page, project)
+            self.assertEqual(flow.before_media_ids, {old})
+            self.assertFalse(mod.replies.matching_images(payload, project, 'rain', flow.before_media_ids,
+                                                         1090 - mod.CLOCK_SLACK_S, 1300))
+            with self.assertRaisesRegex(mod.FlowError, 'missing project baseline'):
+                await flow.recover_project_images('rain', None, 1090, 1300, 1, 'timeout')
+            studio = Studio.__new__(Studio)
+            job = {'result': '{}'}
+            studio.store = SimpleNamespace(job=lambda _: job,
+                update_job=lambda _, result: job.update(result=json.dumps(result)))
+            studio._progress('job', 'submitting', [], flow=flow)
+            studio._progress('job', 'submitted', [new])
+            result = json.loads(job['result'])
+            self.assertEqual(result['before_media_ids'], [old])
+            self.assertEqual(result['verified_media_ids'], [new])
+            self.assertTrue(result['submit_checkpoint_at'])
+
+    async def test_media_identity_rejects_incomplete_baselines_even_with_a_valid_pair(self):
+        with flow_modules():
+            from studiowright.flow import page as mod
+            project, wf, mid, gen, wf2, mid2 = [str(uuid.uuid4()) for _ in range(6)]
+            valid = [[wf, None, None, ['title', [1000, 0], None, None, mid, gen], project],
+                     [mid, project, wf, None, None, None, [['rain']]]]
+            upload = [wf2, None, None, ['upload', [999, 0], None, None, mid2], project]
+            media = [mid2, project, wf2, None, None, None, [[]]]
+            page = Mock(reload=AsyncMock(return_value=SimpleNamespace(ok=True)))
+            for extra, unreadable, expected in [
+                    ([upload], [], None), ([media], [], None),
+                    ([upload, [mid2, project, wf, None, None, None]], [], None),
+                    ([upload, media], [], {mid, mid2}), ([], [mod.LIST_RPC], None)]:
+                watch = MagicMock()
+                watch.__aenter__.return_value = SimpleNamespace(
+                    bodies=[(mod.LIST_RPC, 200, 'data')], unreadable=unreadable)
+                with patch.object(mod, 'ReplyWatch', return_value=watch), \
+                        patch.object(mod.be, 'parse_reply', return_value=valid + extra):
+                    _, baseline = await mod.FlowPage._reload_baseline(page, project)
+                self.assertEqual(baseline, expected)
+
+    async def test_media_identity_lookup_keeps_generated_ids_when_download_fails_or_succeeds(self):
+        with flow_modules():
+            from studiowright.flow import replies
+            from studiowright.studio import ImageRequest, Studio
+            project, old, new = [str(uuid.uuid4()) for _ in range(3)]
+
+            async def generated(prompt, count, *, on_submit, on_ids):
+                on_submit()
+                # No initial response. The project lookup identified the result.
+                return [replies.ImageResult(new, '', recovered=True)]
+
+            for fail in (True, False):
+                job = {'project_id': project, 'params': '{}', 'result': None}
+                def update_job(_, **fields):
+                    if 'result' in fields:
+                        fields['result'] = json.dumps(fields['result'])
+                    job.update(fields)
+                studio = Studio.__new__(Studio)
+                studio.profile, studio.console_task_id, studio.console_attempt_ordinal = 'fixture', 'task', 0
+                studio.store = SimpleNamespace(job=lambda _: job, update_job=update_job,
+                                               create_job=lambda *_: 'source')
+                studio._locked, studio._lock = AsyncMock(), Mock()
+                studio._project, studio._media_ids = AsyncMock(return_value=project), AsyncMock(return_value=[])
+                studio.governor = Mock(wait_turn=AsyncMock())
+                studio._capture_failure_page, studio._out_dir = AsyncMock(return_value=None), Mock()
+                flow = SimpleNamespace(page=Mock(), before_media_ids={old}, generate_images=generated,
+                                       reset=AsyncMock(), apply_image_options=AsyncMock())
+                studio._generation_page = AsyncMock(return_value=(None, flow))
+                studio._download_all = AsyncMock(side_effect=OSError('download') if fail else None,
+                                                 return_value=['result.jpg'])
+                if fail:
+                    with self.assertRaisesRegex(OSError, 'download'):
+                        await studio.image(ImageRequest('rain'))
+                else:
+                    public = await studio.image(ImageRequest('rain'))
+                    self.assertNotIn('before_media_ids', public)
+                receipt = json.loads(job['result'])
+                self.assertEqual(receipt['stage'], 'generated' if fail else 'delivered')
+                self.assertEqual(receipt['verified_media_ids'], [new])
+                self.assertEqual(receipt['before_media_ids'], [old])
+                self.assertTrue(receipt['submit_checkpoint_at'])
+
+    async def test_media_identity_video_poll_cannot_introduce_unrelated_or_partial_results(self):
+        with flow_modules():
+            from studiowright.flow import page as mod
+            project, wf, old, new = [str(uuid.uuid4()) for _ in range(4)]
+            def record(mid):
+                return [mid, project, wf, None, None, [None]*8 + [[2]], None,
+                        [mod.replies.VIDEO_URL_PREFIX + mid]]
+            for count in (1, 2):
+                flow = mod.FlowPage(Mock(), project)
+                flow.grid_media_ids = AsyncMock(return_value=set())
+                flow._type_and_submit = AsyncMock()
+                flow.recover_project_videos = AsyncMock(side_effect=mod.FlowError('review'))
+                watch = MagicMock()
+                current = watch.__aenter__.return_value
+                current.bodies = [('poll', 200, record(old)), ('YhhmEf', 200, record(new))]
+                current.verified_submit = Mock(side_effect=lambda i, rpc: i == 1)
+                current.wait = AsyncMock()
+                with patch.object(mod, 'ReplyWatch', return_value=watch), \
+                        patch.object(mod.be, 'parse_reply', side_effect=lambda text, _: text):
+                    confirmed = Mock()
+                    if count == 1:
+                        clips = await flow.generate_video('rain', .1, expected_count=count, on_ids=confirmed)
+                        self.assertEqual([item.media_id for item in clips], [new])
+                    else:
+                        with self.assertRaisesRegex(mod.FlowError, 'review'):
+                            await flow.generate_video('rain', .05, expected_count=count, on_ids=confirmed)
+                    confirmed.assert_called_once_with([new])
+                    flow._type_and_submit.assert_awaited_once()
+
+    async def test_media_identity_timeout_only_fetches_finished_video(self):
+        with flow_modules():
+            from studiowright.flow import page as mod
+            project, wf, mid, gen = [str(uuid.uuid4()) for _ in range(4)]
+            flow = mod.FlowPage(Mock(goto=AsyncMock()), project)
+            flow.page.locator.return_value.first.wait_for = AsyncMock()
+            flow._type_and_submit = AsyncMock()
+            for state, prompt, ids, expect in [(3,'rain',[],True), (2,'rain',[],False), (3,'snow',[],False),
+                                               (3,'rain',[gen],False), (3,'rain',[mid],True)]:
+                payload = [[wf, None, None, ['title', [1000,0], None, None, mid, gen], project],
+                           [mid, project, wf, None, None, [None]*6 + [['rain'],None,[state]], None, []]]
+                watch = MagicMock()
+                watch.__aenter__.return_value.bodies = [(mod.LIST_RPC, 200, 'data')]
+                with patch.object(mod, 'ReplyWatch', return_value=watch), \
+                        patch.object(mod.be, 'parse_reply', return_value=payload):
+                    lookup = flow.recover_project_videos(prompt, set(), 1027, 1100, 1, 'timeout', media_ids=ids)
+                    if expect:
+                        clips = await lookup
+                        self.assertEqual([clip.media_id for clip in clips], [mid])
+                    else:
+                        with self.assertRaises(mod.FlowError):
+                            await lookup
+            flow._type_and_submit.assert_not_awaited()
+
+    async def test_media_identity_unknown_price_blocks_explicit_cap(self):
+        with flow_modules():
+            from studiowright.studio import Studio, VideoRequest
+            from studiowright.flow.page import FlowError
+            for cap, quote, blocked in [(10, None, True), (10, 20, True), (10, 10, False),
+                                        (10000, None, True), (None, None, False)]:
+                studio = Studio.__new__(Studio)
+                studio._locked = AsyncMock()
+                studio._lock = Mock()
+                studio._project = AsyncMock(return_value='project')
+                studio._media_ids = AsyncMock(return_value=[])
+                studio.profile, studio.console_task_id, studio.console_attempt_ordinal = 'fixture', None, 0
+                studio.store, studio._progress = Mock(), Mock()
+                flow = SimpleNamespace(page=Mock(), reset=AsyncMock(), apply_video_options=AsyncMock(return_value=quote))
+                studio._generation_page = AsyncMock(return_value=(None, flow))
+                studio._fail = AsyncMock()
+                studio._submit_guarded = AsyncMock(side_effect=FlowError('submission reached'))
+                with self.assertRaisesRegex(FlowError, 'nothing was submitted' if blocked else 'submission reached'):
+                    await studio.video(VideoRequest('rain', max_credits=cap))
+                self.assertEqual(studio._submit_guarded.await_count, int(not blocked))
+
+    async def test_media_identity_insufficient_credits_only_before_submit(self):
+        with flow_modules():
+            from studiowright.flow import page as mod
+            from studiowright.studio import Studio
+            from foreground_input import InputNotSubmitted
+            flow = mod.FlowPage(Mock(), 'test')
+            flow.page.locator.return_value.first.is_visible = AsyncMock(return_value=True)
+            checkpoint = Mock()
+            with self.assertRaises(mod.InsufficientCredits):
+                await flow._type_and_submit('test', checkpoint)
+            checkpoint.assert_not_called()
+            for stage in ('preparing', 'submitting'):
+                for exc in [InputNotSubmitted('pre_submit_failed:flow_insufficient_credits'),
+                            mod.InsufficientCredits('flow_insufficient_credits')]:
+                    job = {'result': json.dumps({'stage':stage}), 'params':'{}', 'project_id':'test'}
+                    studio = Studio.__new__(Studio)
+                    studio.store = SimpleNamespace(job=Mock(return_value=job), update_job=Mock())
+                    studio._capture_failure_page = AsyncMock(return_value=None)
+                    await studio._fail('id', exc, mod.FLOW_ROOT)
+                    result = studio.store.update_job.call_args.kwargs['result']
+                    self.assertEqual(result['retry_evidence'], 'insufficient_credits_before_submit'
+                                     if stage == 'preparing' else 'not_safe_to_repeat')
 
     def test_live_omni_menu(self):
         with flow_modules():
@@ -269,11 +488,12 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
                         copy_prompt_and_paste=AsyncMock(side_effect=paste),
                     )
                     button = SimpleNamespace(
+                        is_visible=AsyncMock(return_value=True),
                         is_disabled=AsyncMock(return_value=False),
                         click=AsyncMock(side_effect=lambda: actions.append('submit')),
                     )
                     kwargs = dict(page=page, composer=composer, submit_button=button,
-                                  credits_warning=object(), target=Target('fixture', 42, 8, 0),
+                                  credits_warning=SimpleNamespace(is_visible=AsyncMock(return_value=False)), target=Target('fixture', 42, 8, 0),
                                   prompt=prompt, queue=None, driver=driver, reserved=True,
                                   on_submit=lambda: actions.append('checkpoint'),
                                   on_click=lambda: actions.append('click_started'))
@@ -379,6 +599,9 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
                     cleanup.enter_context(patch('desktop_layout.call', layout))
                     cleanup.enter_context(patch('desktop_layout.gui_env', return_value={}))
                     cleanup.enter_context(patch('wayland_desktop_driver.WaylandDesktopDriver', return_value=driver))
+                    async def reload_baseline(tab, _):
+                        return await tab.reload(), None
+                    cleanup.enter_context(patch.object(flow_page.FlowPage, '_reload_baseline', reload_baseline))
                     cleanup.enter_context(patch.object(flow_page.FlowPage, 'ready', AsyncMock(
                         side_effect=lambda: actions.append('ready'))))
                     if outcome == 'ready':
@@ -658,6 +881,8 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
                     ][len(self.bodies)])
 
             page = flow_page.FlowPage(SimpleNamespace(url='https://flow.google.com/project/' + project), project, None)
+
+            page.grid_media_ids = AsyncMock(return_value=set())
 
             async def submit(_prompt, before_click):
                 before_click()

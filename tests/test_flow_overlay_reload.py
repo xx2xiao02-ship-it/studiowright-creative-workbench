@@ -43,6 +43,11 @@ class FlowOverlayReload(unittest.IsolatedAsyncioTestCase):
                       '<button class="'+name+'">info</button></flow-prompt-box>'}''', button)
                     state = await page.evaluate(readiness.composer_expression('test@example.org'))
                     self.assertEqual(readiness.page_verdict(state), verdict)
+                for attachment in ('<video></video>', '<audio></audio>', '<button class="chip-container"></button>',
+                                   '<div contenteditable="true"><img></div>'):
+                    await page.evaluate('html=>document.querySelector("flow-prompt-box").innerHTML=html', attachment)
+                    state = await page.evaluate(readiness.composer_expression('test@example.org'))
+                    self.assertEqual(readiness.page_verdict(state), 'draft', attachment)
             finally:
                 await browser.close()
 
@@ -279,15 +284,14 @@ class FlowOverlayReload(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([c.args[2] for c in command.await_args_list if c.args[1] == 'Page.reload'],
                              [{'loaderId': 'old'}])
 
-    async def test_automatic_draft_reset_skips_someone_using_the_editor(self):
+    async def test_manual_draft_reset_skips_someone_using_the_editor(self):
         editing = dict(origin=True, account=True, draft=True, editing=True, editor=True, path=STATE['path'])
         frame = {'frameTree': {'frame': {'url':PROJECT, 'loaderId':'current'}}}
         actions = []
         with patch.object(recovery, 'guard_live'), \
                 patch.object(recovery, 'command', AsyncMock(return_value=frame)) as command, \
                 patch.object(recovery, 'evaluate', AsyncMock(return_value=editing)):
-            result = await recovery.reload_fixed_project(None, {}, '', PROJECT, actions, 'draft',
-                                                         preserve_editing=True)
+            result = await recovery.reload_fixed_project(None, {}, '', PROJECT, actions, 'draft')
         self.assertEqual(result, editing)
         self.assertEqual(actions, [])
         command.assert_awaited_once_with(None, 'Page.getFrameTree')

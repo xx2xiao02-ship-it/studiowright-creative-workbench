@@ -13,6 +13,35 @@ import flow_readiness_recovery as recovery
 from test_flow_regressions import fixture_directory
 
 
+class CreditWarningSafety(unittest.IsolatedAsyncioTestCase):
+    async def test_credit_warning_before_typing_does_not_wait_for_a_missing_arrow(self):
+        import provider_paste_hooks as hooks
+        arrow = AsyncMock()
+        warning = AsyncMock()
+        warning.is_visible.return_value = True
+        with patch.object(hooks, 'paste_and_submit_reserved', new_callable=AsyncMock) as paste:
+            with self.assertRaisesRegex(hooks.InputNotSubmitted, '^pre_submit_failed:flow_insufficient_credits$'):
+                await hooks.flow_submit(page=None, composer=None, submit_button=arrow, credits_warning=warning,
+                                        target=None, prompt='test', queue=None, driver=None, reserved=True)
+        paste.assert_not_awaited()
+        arrow.is_visible.assert_not_awaited()
+        arrow.click.assert_not_awaited()
+
+    async def test_credit_warning_at_checkpoint_precedes_the_arrow_lookup(self):
+        import provider_paste_hooks as hooks
+        arrow = AsyncMock()
+        warning = AsyncMock()
+        warning.is_visible.side_effect = [False, True]
+        async def typing(**kwargs):
+            await kwargs['checkpoint']()
+        with patch.object(hooks, 'paste_and_submit', side_effect=typing):
+            with self.assertRaisesRegex(ValueError, '^flow_insufficient_credits$'):
+                await hooks.flow_submit(page=None, composer=None, submit_button=arrow, credits_warning=warning,
+                                        target=None, prompt='test', queue=None, driver=None)
+        arrow.is_visible.assert_not_awaited()
+        arrow.click.assert_not_awaited()
+
+
 class AutomaticRecoverySafety(unittest.IsolatedAsyncioTestCase):
     async def test_expired_review_releases_the_hold_without_repairing_the_page(self):
         with fixture_directory() as directory:
@@ -184,11 +213,17 @@ class AutomaticRecoverySafety(unittest.IsolatedAsyncioTestCase):
             _,action=await self.run_case(page='draft',reset_draft=True,**args)
             action.assert_not_awaited()
 
-    async def test_automatic_reset_rechecks_idle_drafts_only(self):
+    async def test_manual_clear_does_not_restart_or_rebind_a_changed_page(self):
+        for status in ('binding', 'busy', 'load_failed', 'ok'):
+            result, action = await self.run_case(page=status, reset_draft=True)
+            self.assertEqual(result['fixture']['page'], status)
+            self.assertEqual(result['fixture']['attempts'], 1)
+            action.assert_not_awaited()
+
+    async def test_automatic_recovery_never_resets_an_unowned_draft(self):
         result,action=await self.run_case(page='draft',reset_draft=False)
-        self.assertEqual(result['fixture']['page'],'ok')
-        self.assertEqual(action.await_args.args[1],'draft')
-        self.assertTrue(action.await_args.kwargs['auto_reset_draft'])
+        self.assertEqual(result['fixture']['page'],'draft')
+        action.assert_not_awaited()
         for args in [dict(busy=True),dict(repairable=False),dict(review='original-task')]:
             _,action=await self.run_case(page='draft',reset_draft=False,**args)
             action.assert_not_awaited()

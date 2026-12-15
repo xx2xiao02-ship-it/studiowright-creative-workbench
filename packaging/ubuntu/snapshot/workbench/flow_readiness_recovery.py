@@ -451,7 +451,7 @@ def restart_managed(binding, allow_responsive=False):
     subprocess.run(systemctl+['restart',unit],check=True,capture_output=True,timeout=12)
 
 
-async def reload_fixed_project(ws, account, expected, project, actions, issue, *, preserve_editing=False):
+async def reload_fixed_project(ws, account, expected, project, actions, issue):
     if issue == 'busy':
         # A progress indicator may belong to a generation started directly in Flow.
         for _ in range(4):
@@ -466,7 +466,7 @@ async def reload_fixed_project(ws, account, expected, project, actions, issue, *
             or state.get('path', '').rstrip('/') != project_path):
         return {}
     if (state.get('overlay') or page_verdict(state) != ('ok' if issue == 'busy' else issue)
-            or (issue == 'draft' and (not state.get('account') or (preserve_editing and state.get('editing'))))):
+            or (issue == 'draft' and (not state.get('account') or state.get('editing')))):
         return state
     await asyncio.wait_for(command(ws, 'Page.reload', {'loaderId': frame['loaderId']}), timeout=3)
     actions.append('reset_draft' if issue == 'draft' else 'reload')
@@ -614,7 +614,7 @@ async def open_project_in_blank_tab(account, current, page, project, actions):
             raise ValueError('project')
 
 
-async def repair(account, initial, actions, safe_only=False, reset_draft=False, auto_reset_draft=False,
+async def repair(account, initial, actions, safe_only=False, reset_draft=False,
                  browser_start=None):
     if browser_start is None:
         browser_start = asyncio.Lock()
@@ -627,7 +627,7 @@ async def repair(account, initial, actions, safe_only=False, reset_draft=False, 
     owned_binding = (old and old.get('binding_state') == 'verified'
                      and old.get('project_url', '').rsplit('/', 1)[-1] in projects)
     if gemini_tab(page['url']):
-        if not owned_binding:
+        if reset_draft or not owned_binding:
             return 'binding', None
         current, page, endpoint = await reopen_alongside_gemini(account, current, page, endpoint, old, actions)
     if login := google_login_page(page['url']):
@@ -640,6 +640,8 @@ async def repair(account, initial, actions, safe_only=False, reset_draft=False, 
         project = canonical_project_url(page['url'])
     except ValueError:
         project = None
+    if reset_draft and (not owned_binding or project != old['project_url']):
+        return 'binding', None
     home_url = page['url'] if page['url'] in FLOW_HOME_URLS else None
     redirected = bool(owned_binding and flow_project_redirect(page['url'], old['project_url']))
     if redirected and 'recovery_chrome_window' in page:
@@ -671,15 +673,16 @@ async def repair(account, initial, actions, safe_only=False, reset_draft=False, 
             if verdict in ('login', 'verification_required', 'flow_landing') or (
                     (redirected or home_url) and (not navigated_once or verdict != 'ok')):
                 return verdict,None
-            auto_draft = auto_reset_draft and initial == 'draft'
-            if verdict == 'load_failed' or (verdict == 'draft' and (reset_draft or auto_draft)) or (
+            if reset_draft and verdict != 'draft':
+                return verdict, None
+            # A draft may belong to the operator even after the tab loses focus.
+            if verdict == 'load_failed' or (verdict == 'draft' and initial == 'draft' and reset_draft) or (
                     initial == 'busy' and verdict in ('busy', 'ok')):
                 if (not same or not old or old.get('binding_state') != 'verified'
                         or old.get('project_url') != project or any(old.get(k)!=v for k,v in current.items())):
                     return 'binding',None
                 issue = 'busy' if initial == 'busy' and verdict in ('busy','ok') else verdict
-                before = await reload_fixed_project(ws, account, expected, project, actions, issue,
-                                                    preserve_editing=auto_draft)
+                before = await reload_fixed_project(ws, account, expected, project, actions, issue)
                 verdict = page_verdict(before)
                 if verdict != 'ok':
                     return verdict,None
@@ -870,10 +873,8 @@ async def recover_account(account, paths, binding, unique, actions, payload, tim
 
     profile = account['profile']
     reset_draft = payload.get('reset_draft') is True
-    auto_reset_draft = (payload.get('safe_only') is True and payload.get('reset_draft') is False
-                        and not payload.get('operator_dispatch_paused'))
     try:
-        if account['repairable'] and not account.get('review_task') and not payload.get('manual_review'):
+        if not reset_draft and account['repairable'] and not account.get('review_task') and not payload.get('manual_review'):
             unit = 'studiowright-browser-' + profile + '.service'
             status = await asyncio.to_thread(subprocess.check_output, ['systemctl', '--user', 'show', unit,
                 '-p', 'ActiveState', '--value'], text=True, timeout=3)
@@ -907,16 +908,18 @@ async def recover_account(account, paths, binding, unique, actions, payload, tim
                 before = await asyncio.wait_for(inspect_page(account, binding), timeout=min(5, timeout))
             except (OSError, ValueError, TimeoutError, WebSocketException):
                 before = 'binding'
+            if reset_draft and before != 'draft':
+                return before
             old_draft = before == 'ok' and (Coordinator().window(profile) or {}).get('state') == 'blocked_draft'
             if before == 'busy' or (before == 'ok' and account.get('refresh_after_busy')):
                 verdict, _ = await asyncio.wait_for(
                     repair(account, 'busy', actions, safe_only=True, browser_start=browser_start), timeout=timeout)
             elif before == 'unique' or (before == 'ok' and not old_draft and not unique):
                 verdict = await asyncio.wait_for(reconcile_fixed_window(account, binding, actions), timeout=timeout)
-            elif before in RETRYABLE_PAGE_STATES or old_draft or (before == 'draft' and (reset_draft or auto_reset_draft)):
+            elif before in RETRYABLE_PAGE_STATES or old_draft or (before == 'draft' and reset_draft):
                 verdict, _ = await asyncio.wait_for(
                     repair(account, before, actions, safe_only=payload.get('safe_only') is True,
-                           reset_draft=reset_draft, auto_reset_draft=auto_reset_draft,
+                           reset_draft=reset_draft,
                            browser_start=browser_start), timeout=timeout)
             else:
                 verdict = before
@@ -952,7 +955,7 @@ async def recover(payload):
         if payload.get('operator_dispatch_paused'):
             account = dict(account, operator_dispatch_paused=True)
         profile = account['profile']
-        limit = 1 if account.get('review_task') or payload.get('operator_dispatch_paused') else RECOVERY_ATTEMPTS
+        limit = 1 if account.get('review_task') or payload.get('operator_dispatch_paused') or payload.get('reset_draft') else RECOVERY_ATTEMPTS
         if deadline - clock() < limit * 3:
             return None
         binding = bindings.get(profile, {})

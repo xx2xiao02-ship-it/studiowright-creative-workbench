@@ -342,8 +342,10 @@ def task_rows(state, projects):
                 path = item.get('url')
                 if isinstance(path, str) and re.fullmatch(r'/api/tasks/' + re.escape(ident) + r'/files/[0-9]+', path):
                     downloads.append({'path': path, 'name': clean_text(item.get('name'), 180) or '下载文件'})
-        note = ''
+        note = '正在原项目核对迟到的生成结果，不会重复提交。' if row.get('lookup_pending') else ''
         result = row.get('result')
+        if isinstance(result, dict) and result.get('recovered') and result.get('files'):
+            note = '已从原项目找回生成结果。'
         source_jobs = result.get('source_jobs', []) if isinstance(result, dict) else []
         if (row.get('status') == 'failed' and isinstance(source_jobs, list)
                 and any(isinstance(job, dict) and job.get('stage') == 'generated'
@@ -404,6 +406,12 @@ def task_rows(state, projects):
             "created": numeric_time(row.get("created")),
             "finished": numeric_time(row.get("finished")),
             "downloads": downloads,
+            **({"video_price": result['credits'], "video_options": [
+                params.get('model'), params.get('mode', 'frames'), params.get('resolution'),
+                params.get('duration'), params.get('aspect'), params.get('count')]}
+               if row.get('kind') == 'video' and row.get('status') == 'succeeded'
+               and isinstance(params, dict) and isinstance(result, dict)
+               and type(result.get('credits')) is int else {}),
             **({"style_id": row["params"]["style_id"]} if isinstance(row.get("params"), dict) and "style_id" in row["params"] else {}),
             "self_recovery": [
                 {"action": clean_text(e.get('action'),80), "created": numeric_time(e.get('created'))}
@@ -651,6 +659,8 @@ def readiness_repair_accounts(payload, checks, *, automatic=False):
     return [a for a in payload['accounts']
             if a['repairable'] and a['profile'] not in busy and not a['review_task']
             and checks.get(a['profile']) not in ('ok', 'login', 'verification_required')
+            and (checks.get(a['profile']) != 'draft' or (
+                not automatic and payload.get('reset_draft') is True and not a.get('automatic_recovery_blocked')))
             and (not automatic or (a.get('projects') and not a.get('automatic_recovery_blocked')
                                    and checks.get(a['profile']) is not None))]
 
@@ -1010,7 +1020,7 @@ class Sources:
         return {"checked_at": time.time(), "flow_state": {"available": True, "skipped_tasks": len(state['tasks']) - len(tasks)},
                 "tasks": tasks, "flow_coordination": state.get('coordination'), "real_accounts": {"items": accounts or []}}, None
 
-    def flow_readiness(self, repair=False, manual_review=None, automatic=False, account_key=None, prepare_project=None):
+    def flow_readiness(self, repair=False, manual_review=None, automatic=False, account_key=None, prepare_project=None, reset_draft=False):
         """Read current pages; only the explicit POST may repair or release a hold."""
         from flow_readiness_recovery import (RECOVERY_ATTEMPTS, RESULT_REVIEW_TTL, RETRYABLE_PAGE_STATES,
                                              generation_evidence, operator_dispatch_paused)
@@ -1076,13 +1086,17 @@ class Sources:
                 payload['manual_review'] = True
             recovery_payload = dict(payload)
             if not manual_review:
-                recovery_payload['reset_draft'] = not automatic and not payload.get('operator_dispatch_paused')
+                recovery_payload['reset_draft'] = (reset_draft is True and account_key is not None
+                                                   and not automatic and not payload.get('operator_dispatch_paused'))
                 before = subprocess.run([str(python),'-B',str(helper)], input=json.dumps(payload).encode(),
                                         capture_output=True, check=True, timeout=10)
                 before_checks = json.loads(before.stdout)
                 if not isinstance(before_checks, dict):
                     raise ValueError('invalid_readiness_result')
-                recovery_payload['accounts'] = readiness_repair_accounts(payload, before_checks, automatic=automatic)
+                recovery_payload['accounts'] = readiness_repair_accounts(recovery_payload, before_checks, automatic=automatic)
+                if reset_draft:
+                    recovery_payload['accounts'] = [a for a in recovery_payload['accounts']
+                                                    if before_checks.get(a['profile']) == 'draft']
                 for account in recovery_payload['accounts']:
                     if before_checks.get(account['profile']) == 'busy':
                         account['refresh_after_busy'] = True
@@ -2042,7 +2056,8 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
                                 or not isinstance(raw['task'],str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',raw['task'])):
                             raise ValueError()
                     elif raw != {} and not (self.path == '/api/flow-readiness' and isinstance(raw, dict)
-                            and set(raw) == {'account'} and isinstance(raw['account'], str)
+                            and (set(raw) == {'account'} or (set(raw) == {'account', 'reset_draft'} and raw['reset_draft'] is True))
+                            and isinstance(raw['account'], str)
                             and re.fullmatch(r'flow-account-[0-9a-f]{64}', raw['account'])):
                         raise ValueError()
                     self.connection.settimeout(None)
@@ -2060,6 +2075,7 @@ def make_handler(sources, deployment="local", coordinator=None, real_pool=None, 
                         result = sources.flow_readiness(repair=True, manual_review=(raw['account'], raw['task']))
                     else:
                         result = sources.flow_readiness(repair=True, account_key=raw.get('account'),
+                                                        reset_draft=raw.get('reset_draft', False),
                                                         prepare_project=real_pool.prepare_readiness_project)
                     if manual and not result.get('released'):
                         return self.json_response(409,{'error':'原任务或账号状态已变化，未放行；请重新检查。'})

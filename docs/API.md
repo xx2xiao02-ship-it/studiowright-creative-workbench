@@ -358,7 +358,9 @@ Flow 确认接收视频后释放派发名额，其他账号可以继续上传和
 
 单图或单视频（`count: 1`，含参考素材）默认允许最多 3 次自动换号重试。仅在后台确认符合重试条件时继续。Flow 返回已确认的异常活动错误码 7 或结果不明时，停止自动重试。在请求顶层传布尔值 `"auto_retry": false` 可关闭该任务的自动重试。查询和下载始终使用原 `task_id`，用 `retry.auto_retry` 核对设置，用 `retry.attempts` 核对尝试记录。同一请求编号沿用原设置。
 
-在 `params` 里填写 `prompt`、`model`、`aspect` 和 `count`。视频还需要 `resolution` 和 `duration`。账号和项目由工作台安排。积分按 Flow 实际报价计费。`max_credits` 可省略，旧调用携带该字段仍可兼容。
+在 `params` 里填写 `prompt`、`model`、`aspect` 和 `count`。视频还需要 `resolution` 和 `duration`。工作台先选账号，再复用该账号下名为 `FLOW+邮箱前缀` 的项目。邮箱前缀取 `@` 前的部分，例如 `alice@example.com` 对应 `FLOW+alice`。没有同名项目时自动创建。
+
+视频可传 `params.max_credits` 限制本次生成允许消耗的积分，取值为 0～10000 的整数，省略时默认为 10000。设为 0 只允许报价为 0 的任务。每次提交前（含换号后）都要核对 Flow 当前报价。无法读取报价或报价超出上限时不提交。已核实且仍有效的余额低于报价时，跳过该账号的提交。过期或未知的余额不会被当成余额不足。图片请求忽略此字段。
 
 ### Flow 生图模型
 
@@ -437,7 +439,7 @@ ref = call(f"/api/real-pool/flow-references/auto/{uuid4()}/{ext}",
            request_id=rid, file=file)
 payload = {
     "kind": "video", "confirm": False,
-    "params": {"prompt": "镜头平稳前推", "model": "veo-fast", "aspect": "16:9",
+    "params": {"prompt": "镜头平稳前推", "model": "omni-flash-1.2", "aspect": "16:9",
                "count": 1, "resolution": "720p", "duration": 8,
                "mode": "frames", "start_reference_id": ref["reference_id"]}
 }
@@ -446,6 +448,8 @@ print(call("/api/real-pool/flow-validate", payload, rid))
 ```
 
 ## 结果与下载
+
+Flow 图片或视频提交后超时，请继续查询原 `request_id` 或 `task_id`，不要用新编号重发。后台只核对原账号的原项目，凭本次已核对的素材编号，或对照提交前完整的项目素材快照找回结果。无法唯一匹配或数量不足时不会将部分结果当作成功，也不会再次生成。详见[自动恢复说明](AUTO_RECOVERY.md)。
 
 **`GET /api/real-pool/requests/{请求编号}`** · 查询文字或识图。status 为 completed 时，response 是回复；处理中继续查，失败或未知时读 note。
 

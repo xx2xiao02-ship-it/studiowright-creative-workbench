@@ -354,11 +354,11 @@ class RenderingStudio(Studio):
             self._session.configure_task(self._task_id,self.profile,self._coordinator)
         return self
 
-    def _progress(self, job_id, stage, media_ids):
+    def _progress(self, job_id, stage, media_ids, *, flow=None):
         # Save the conservative boundary before any submit action can execute.
         if hasattr(self,'_coordinator'):
             self._coordinator.progress(self.profile,self._task_id,stage)
-        return super()._progress(job_id,stage,media_ids)
+        return super()._progress(job_id, stage, media_ids, flow=flow)
 
     async def __aexit__(self, exc_type, exc, tb):
         try:

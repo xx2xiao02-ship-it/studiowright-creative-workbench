@@ -169,21 +169,34 @@ def context_excerpt(text, limit):
     text = (text or '').strip()
     if len(text) <= limit:
         return text
+    if limit <= 1:
+        return '…' if limit else ''
     head = limit // 2
     return text[:head] + '…' + text[-(limit-head-1):]
 
 
-def older_context_decisions(rows):
+def decision_excerpts(text):
+    """Retain the actual instruction, even when it sits in the middle of a long line."""
+    for line in text.splitlines():
+        end = 0
+        for match in CONTEXT_DECISION.finditer(line):
+            if match.end() <= end:
+                continue
+            start = max(0, min(match.start()-100, len(line)-500))
+            end = start+500
+            yield '用户要求：'+('…' if start else '')+line[start:end]+('…' if end<len(line) else '')
+
+
+def older_context_decisions(rows, confirmed=False):
     decisions = []
     seen = set()
     remaining = CONTEXT_BRIDGE_DECISION_CHARS
-    confirmed = False
     for row in rows:
         user = (row['prompt'] or '').strip()
         candidates = []
         if confirmed and row['response']:
             candidates.append('用户确认的上一轮方案：'+context_excerpt(row['response'], 1000))
-        candidates.extend('用户要求：'+context_excerpt(line, 500) for line in user.splitlines() if CONTEXT_DECISION.search(line))
+        candidates.extend(decision_excerpts(user))
         confirmed = bool(CONTEXT_CONFIRMATION.fullmatch(user))
         block = '\n'.join(candidate for candidate in reversed(candidates) if candidate not in seen)[:remaining-2]
         if block:
@@ -284,22 +297,43 @@ class OfficialPool:
                               FROM conversation_turns t JOIN requests r USING(request_id)
                               WHERE t.conversation_id=? AND t.request_id<>? AND r.status='completed'
                               ORDER BY r.created DESC,r.rowid DESC""", (conversation_id,request_id))
-            blocks=[]; remaining=CONTEXT_BRIDGE_MAX_CHARS-CONTEXT_BRIDGE_DECISION_CHARS
             answered=(row for row in history if not individual_quota_notice(row['response']))
             recent=list(islice(answered,CONTEXT_BRIDGE_MAX_TURNS))
+            if not recent:
+                return None
+            # Keep the newest complete turns first. Reserve space for commitments from
+            # older turns, then give any unused space back to recent conversation.
+            remaining=CONTEXT_BRIDGE_MAX_CHARS-160  # framing, labels and omission notice
+            blocks=[]
             for row in recent:
-                per_turn=min(remaining-16,640)
-                prompt=context_excerpt(row['prompt'],per_turn//2)
-                response=context_excerpt(row['response'],per_turn-len(prompt))
-                block='用户：'+prompt+'\n助手：'+response
+                block='用户：'+(row['prompt'] or '')+'\n助手：'+(row['response'] or '')
+                if len(block)+2 > remaining-CONTEXT_BRIDGE_DECISION_CHARS:
+                    break
                 blocks.append(block); remaining-=len(block)+2
-            decisions=older_context_decisions(chain(recent,answered))
+            omitted=recent[len(blocks):]
+            older=next(answered,None)
+            confirmed=bool(blocks and CONTEXT_CONFIRMATION.fullmatch((recent[len(blocks)-1]['prompt'] or '').strip()))
+            decisions=older_context_decisions(chain(omitted, [older] if older else [], answered),confirmed)
+            remaining-=len(decisions)
+            truncated=older is not None
+            for row in omitted:
+                user,answer=row['prompt'] or '',row['response'] or ''
+                if len(user)+len(answer)+10 > remaining:
+                    truncated=True
+                    if not blocks:
+                        # For one oversized turn protect user instructions before answer text.
+                        budget=remaining-10
+                        user=context_excerpt(user,budget-min(len(answer),budget//4))
+                        answer=context_excerpt(answer,budget-len(user))
+                        blocks.append('用户：'+user+'\n助手：'+answer)
+                    break
+                blocks.append('用户：'+user+'\n助手：'+answer)
+                remaining-=len(user)+len(answer)+10
         except (sqlite3.Error,TypeError,ValueError) as exc:
             raise RuntimeError('无法读取原对话上下文，本轮未发送。') from exc
-        if not blocks and not decisions:
-            return None
         earlier=('较早确认的要求和方案摘录：\n'+decisions+'\n\n') if decisions else ''
-        return ('以下是同一对话的历史背景。沿用仍有效的用户要求；有冲突时，以较新的确认和当前用户消息为准。'
+        notice='历史较长，部分内容已省略。\n' if truncated else ''
+        return (notice+'以下是同一对话的历史背景。沿用仍有效的用户要求；有冲突时，以较新的确认和当前用户消息为准。'
                 '不要复述背景，只回答当前用户消息。\n\n'+earlier+'最近问答（按时间顺序）：\n'+'\n\n'.join(reversed(blocks)))
 
     def quota_switch_candidates(self, db, job, available, models, quota):

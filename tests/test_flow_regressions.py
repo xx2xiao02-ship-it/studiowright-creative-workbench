@@ -387,11 +387,11 @@ class FlowReceiptRecovery(unittest.TestCase):
 
 class FlowDailyCreditDispatch(unittest.TestCase):
     def test_automatic_dispatch_uses_confirmed_daily_credits_without_waiting_on_busy_accounts(self):
-        accounts = [{'profile': profile, 'flow_login': 'verified', 'flow_health': 'ready',
+        accounts = [{'profile': profile, 'email': profile + '@example.org', 'flow_login': 'verified', 'flow_health': 'ready',
                      'flow_balance_fresh': True, 'flow_risk_known': True, 'flow_risk_paused': False,
                      'flow_pacing_known': True, 'flow_cooling': False}
                     for profile in ('account-a', 'account-b')]
-        projects = [{'key': a['profile'], 'source_profile': a['profile'], 'source_id': str(uuid.uuid4())}
+        projects = [{'key': a['profile'], 'title': 'FLOW+' + a['profile'], 'source_profile': a['profile'], 'source_id': str(uuid.uuid4())}
                     for a in accounts]
         payload = dict(kind='image', confirm=True, params=dict(prompt='Local fixture only',
             model='nano-banana-2.1', aspect='16:9', count=1, resolution='360p', duration=4))

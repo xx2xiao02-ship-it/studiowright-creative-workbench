@@ -340,7 +340,7 @@ function flowAccountReason(account, snapshot, row, pageState, activity) {
   if (page === 'draft' && !row?.review && !account.flow_risk_paused && !account.flow_cooling)
     return {label:'Flow 草稿或附件待清理',
       text:row?.draftResetAttempted ? '刷新后仍有草稿或附件，请核对原任务页。'
-        : '原任务页空闲时会自动刷新。也可点「Flow 一键就绪」立即复查。'};
+        : '已保留草稿和附件。请先核对原任务页，确认不再需要后可点「清除草稿」。'};
   if (!row?.review && !account.flow_risk_paused && !account.flow_cooling) {
     const needsProject = ['binding','unique','project'].includes(page)
       || (!page && row?.issues?.some(issue => issue.key === 'flow_binding'));
@@ -509,7 +509,7 @@ function accountIssues(account, snapshot = state.snapshot, geminiRow = null,
   else if (pageState === 'unique')
     add('flow_page_state', '固定任务窗口待复查', '算力中心会保留已绑定的任务页，只关闭同项目确认空的副本。', '');
   else if (pageState === 'draft')
-    add('flow_draft', '固定任务窗口有草稿或附件', '后台会在原任务页空闲时刷新并复查。', '使用一键就绪立即复查。');
+    add('flow_draft', '固定任务窗口有草稿或附件', '已保留草稿和附件。', '核对原任务页后可点「清除草稿」。');
   else if (pageState && !['ok','busy'].includes(pageState))
     add('flow_page_state', '页面未就绪：' + ({overlay:'页面有弹窗待关闭', binding:'窗口绑定待核对', project:'页面停在非标准项目', unconfirmed:'页面状态待确认', busy:'页面忙', draft:'有草稿待核对', load_failed:'固定任务页加载失败'}[pageState] || pageState), '点一键就绪，算力中心会把页面带回标准项目并复查。', '使用一键就绪。');
   const windowIssue = flowWindowIssue(account.profile, snapshot);
@@ -524,6 +524,14 @@ function geminiAccountAvailability(account, partner = false) {
     const item = officialAccount(account).data;
     const permitted = !channelReadFailed && state.channelStatus?.production_send_available === true &&
       (partner ? item?.partner_dispatch_eligible : item?.dispatch_eligible) === true;
+    if (permitted && !partner) {
+      const quota = officialQuotaReadFailed ? null : officialQuotaData?.accounts?.[item.account_key];
+      const restriction = item.advanced_quota_restriction;
+      if (restriction === 'verification_required' || restriction === 'authorization_required')
+        return {manual:false, auto:false, reason:restriction === 'verification_required' ? '待 Google 验证' : '需要重新授权'};
+      if (geminiQuotaCooldown(quota, Date.now()/1000, restriction)?.exhausted)
+        return {manual:false, auto:false, reason:'Gemini 额度冷却中'};
+    }
     const reasons = {dispatch_paused:'已手动暂停', unresolved_request:'官方通道有结果待核对', official_call_blocked:'官方授权或调用受限', authorization_not_ready:'官方授权未就绪'};
     return {manual:permitted, auto:permitted, reason:permitted ? (account.gemini_busy ? '可排队 · 官方调用' : '官方授权就绪') : reasons[item?.restriction] || '官方调用暂不可用'};
   }
@@ -547,9 +555,10 @@ function geminiSelectionReady(value, model) {
   const data = state.snapshot?.real_accounts;
   if (!data?.available || !Array.isArray(data.items)) return false;
   const partner = /^(claude-|gpt-oss-)/.test(model || '');
-  const allowed = item => (!partner || item.gemini_model_options?.some(option=>option.id===model))
-    && geminiAccountAvailability(item, partner).manual;
-  if (value === 'auto') return partner ? data.items.some(allowed) : data.items.some(item=>geminiAccountAvailability(item).auto);
+  const mode = value === 'auto' ? 'auto' : 'manual';
+  const allowed = item => (!model || item.gemini_model_options?.some(option=>option.id===model))
+    && geminiAccountAvailability(item, partner)[mode];
+  if (value === 'auto') return data.items.some(allowed);
   const account = data.items.find((item) => item.key === 'flow-account-' + value);
   return !!account && allowed(account);
 }
@@ -1407,7 +1416,7 @@ function flowGovernance(snapshot, fresh = state.snapshotFresh, verifiedEmpty = n
       add('flow_binding','任务窗口运行状态待核对','打开 Flow 页的「账号检查记录」核对固定窗口。');
     if (window?.state==='blocked_draft' && !issues.some(i=>i.key==='flow_draft') &&
         !(verifiedEmpty.has(account.profile) && window.updated <= probeStartedAt))
-      add('flow_draft','固定任务窗口有草稿或附件','点「Flow 一键就绪」立即复查。');
+      add('flow_draft','固定任务窗口有草稿或附件','已保留未提交内容。核对原任务页后可点「清除草稿」。');
     if (!pageVerified && !issues.some(issue=>issue.key.startsWith('flow_window_') || issue.key==='flow_draft')) {
       const life=lifecycle.get(account.profile);
       if (c?.window_lifecycle_available!==true || life?.unique_ok!==1)
@@ -1548,7 +1557,7 @@ function renderAccountInsights(snapshot, target) {
     const readiness = `<strong>${count}<small> / ${capacity}</small></strong>`;
     const center = metric ? `<strong>${esc(metric.value)}${metric.unit ? `<small> ${esc(metric.unit)}</small>` : ''}</strong><span>${esc(metric.label)}</span>${metric.change ? `<span class="ring-credit-detail">${esc(metric.change)}</span>` : ''}`
       : readiness + '<span>就绪账号</span>';
-    const resetHint = service === 'FLOW' ? '刷新有草稿的空闲任务页，清除未提交内容' : '';
+    const resetHint = service === 'FLOW' ? '保留未提交的草稿和附件' : '';
     const accessibleName = [name + ' 一键就绪', description, label && label !== description ? label : '', resetHint,
       metric && `${metric.label} ${metric.value}${metric.unit || ''}`, metric?.note, metric?.change].filter(Boolean).join('，');
     return `<button type="button" class="dashboard-ring-item governance-entry" ${action} aria-label="${esc(accessibleName)}" ${resetHint ? `title="${esc(resetHint)}"` : ''}>
@@ -1684,7 +1693,7 @@ function auditFlowAccounts(snapshot, dispatch, pageChecks, probeStartedAt) {
       unique:['固定任务窗口待复查','算力中心保留已绑定的任务页，自动关闭确认空闲的多余首页和空副本。'],
       project:['任务窗口不在该账号的已登记项目','核对对应项目与固定窗口绑定。'],
       load_failed:['固定任务页加载失败','点 Flow 一键就绪，刷新原任务页并复查。'],
-      draft:['固定任务窗口有草稿或附件','点 Flow 一键就绪可刷新空闲任务页，清除未提交的内容。'],
+      draft:['固定任务窗口有草稿或附件','已保留草稿和附件。请核对原任务页，确认不再需要后可点「清除草稿」。'],
       overlay:['任务页有弹窗挡住输入','在原窗口核对提示；如需验证，请按官方提示完成。'],
       editor:['任务页未确认可用的输入框','核对页面是否加载完成或是否需要更新。']};
     const signIn = flowLoginNotice(page);
@@ -1756,8 +1765,11 @@ function auditGeminiAccounts(snapshot, channel, quotaData, expected = null) {
     const key=account.key?.replace(/^flow-account-/,'');
     const current=byKey.get(key);
     const quota=quotaData?.accounts?.[key];
+    const now=Date.now()/1000;
+    const restriction=current?.advanced_quota_restriction;
+    const cooldown=geminiQuotaCooldown(quota, now, restriction);
     const callable=channel?.available===true && channel.production_send_available===true &&
-      current?.dispatch_eligible===true && account.gemini_enabled!==false;
+      current?.dispatch_eligible===true && account.gemini_enabled!==false && !restriction && !cooldown?.exhausted;
     const issues=[];
     const add=(title,action)=>issues.push({title,action});
     const reasons={
@@ -1768,9 +1780,8 @@ function auditGeminiAccounts(snapshot, channel, quotaData, expected = null) {
       authorization_not_ready:['官方授权未就绪','到账号详情核对授权身份。']};
     reasons.authorization_in_progress=['正在等待本人授权','到 Ubuntu 的授权窗口完成 Google 登录。'];
     if (channel?.production_send_available===false) add('Gemini 官方通道不可用','核对服务连接及账号授权。');
-    const now=Date.now()/1000;
-    const quotaCooldown = current?.restriction==='official_call_blocked' && current?.block_reason==='quota_or_rate_limit'
-      ? geminiQuotaCooldown(quota,now) : null;
+    const quotaCooldown = (current?.dispatch_eligible===true && cooldown?.exhausted) ||
+      (current?.restriction==='official_call_blocked' && current?.block_reason==='quota_or_rate_limit') ? cooldown : null;
     if (quotaCooldown) {
       issues.push({key:'quota_cooling',title:quotaCooldown.label,action:'额度重置后，系统会自动复查。'});
     } else if (current && current.dispatch_eligible!==true) add(...(reasons[current.restriction] || ['账号暂不具备派发资格','查看账号详情。']));
@@ -2256,28 +2267,31 @@ function updateAccountCooldowns() {
 
 setInterval(updateAccountCooldowns, 1000);
 
-function geminiQuotaCooldown(quota, now) {
-  if (quota?.status !== 'ok' || !Number.isFinite(quota.checked_at) || quota.checked_at > now) return null;
-  const fresh = now-quota.checked_at <= 600;
+function geminiQuotaCooldown(quota, now, restriction) {
+  if (restriction === 'quota_exhausted') return {label:'额度冷却中', exhausted:true};
+  if (quota?.status !== 'ok' || restriction) return null;
+  const fresh = Number.isFinite(quota.checked_at) && quota.checked_at <= now && now-quota.checked_at <= 600;
   const windows = ['five_hour','weekly'].map(name=>quota[name]).filter(window=>window?.remaining_percent===0);
   if (windows.some(window=>Number.isFinite(window.reset_at) ? window.reset_at > now : fresh))
-    return {label:'额度冷却中'};
+    return {label:'额度冷却中', exhausted:true};
   if (windows.some(window=>Number.isFinite(window.reset_at) && window.reset_at <= now))
     return {label:'额度重置待复查'};
   return null;
 }
 
-function geminiCardStatus(canCall, callBlocked, quota, now, recovery, blockReason) {
-  if (blockReason === 'verification_required' || quota?.status === 'verification_required')
+function geminiCardStatus(canCall, callBlocked, quota, now, recovery, blockReason, restriction) {
+  if (restriction === 'verification_required' || blockReason === 'verification_required' || quota?.status === 'verification_required')
     return {label:'Google 验证限制 · 非额度耗尽', attention:true};
-  if (blockReason === 'authorization_required' || quota?.status === 'authorization_required')
+  if (restriction === 'authorization_required' || blockReason === 'authorization_required' || quota?.status === 'authorization_required')
     return {label:'需要重新授权 · 非额度耗尽', attention:true};
+  const cooldown = geminiQuotaCooldown(quota,now,restriction);
+  if (cooldown?.exhausted && (!callBlocked || recovery))
+    return {...cooldown, attention:false, cooling:true, automaticQuotaRecovery:true};
   if (quota?.status === 'eligibility_failed')
     return {label:'Google 资格检查失败 · 未确认封禁', attention:true};
   if (quota?.status === 'network_error') return {label:'额度读取网络失败 · 无法判断额度或封禁', attention:true};
   if (quota?.status === 'unavailable') return {label:'额度读取失败 · 无法判断额度或封禁', attention:true};
   if (callBlocked && recovery && quota?.status !== 'authorization_required') {
-    const cooldown = geminiQuotaCooldown(quota,now);
     if (cooldown) return {...cooldown, attention:false, cooling:true, automaticQuotaRecovery:true};
     const label = quota?.status === 'ok' ? (recovery === 'checking' ? '正在复查调用' : '调用受限 · 等待复查')
       : recovery === 'checking' ? '正在核对额度' : '额度或频率受限 · 等待读取确认';
@@ -2811,7 +2825,7 @@ function renderAccounts() {
       callState.data?.block_reason === 'quota_or_rate_limit' && (geminiRow?.checking ? 'checking' : 'waiting');
     const geminiCard = geminiCardStatus(geminiReady, callBlocked,
       officialQuotaReadFailed ? null : officialQuotaData?.accounts?.[quotaKey], Date.now()/1000, quotaRecovery,
-      callState.data?.block_reason);
+      callState.data?.block_reason, callState.data?.advanced_quota_restriction);
     const flowIssues = flowRow?.issues || [];
     const geminiIssues = issues.filter(issue => !issue.key.startsWith('flow_') && !['quota_stale','gemini_confirmed_verification','gemini_quota_cooling'].includes(issue.key));
     const windowIssue = flowWindowIssue(item.profile, state.snapshot);
@@ -2829,7 +2843,8 @@ function renderAccounts() {
     const geminiNeedsAttention = !item.gemini_removed && geminiCard.attention;
     const needsAttention = flow ? flowNeedsAttention : geminiNeedsAttention;
     const geminiLastCheck = item.gemini_enabled === false ? '已暂停' : item.gemini === 'verified' ? '上次已核对' : '待核对';
-    const geminiStatusText = item.gemini_removed ? '已从号池删除' : geminiCard.label;
+    const geminiStatusText = item.gemini_removed ? '已从号池删除' : geminiCard.label +
+      (geminiCard.cooling && callState.data?.partner_dispatch_eligible && state.channelStatus?.production_send_available ? ' · 合作模型可用' : '');
     const cardState = (flowOperatorPaused ? ' is-flow-operator-paused'
       : flow && flowPaused ? ' is-flow-paused' : flow && cooling ? ' is-flow-cooling' : '') + (needsAttention ? ' is-account-issue' : '');
     const flowStatusText = pageIncident ? '已停派' : item.flow_operator_paused ? '手动暂停' : signIn ? '暂不派发'
@@ -2866,6 +2881,8 @@ function renderAccounts() {
       ? `<button class="button button-light" type="button" data-remove-gemini="${accountKey}" aria-label="从 Gemini 号池删除 ${esc(identity)}"${item.gemini_busy ? ' disabled title="该账号正在处理 Gemini 请求"' : ''}>删除 Gemini 账号</button>` : '';
     const activeFlowTask = ownFlow.some(task => ['queued','running'].includes(task.status)
       || task.retry?.state === 'pending_switch');
+    const clearDraft = flow && flowRow?.page === 'draft' && !activeFlowTask && !flowRow.review && !flowPaused && !flowOperatorPaused
+      ? `<button class="button button-light" type="button" data-flow-clear-draft="${esc(item.key)}" data-account-name="${esc(identity)}">清除草稿</button>` : '';
     const remoteFlow = flow && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(item.profile || '')
       ? `<a class="button button-light" href="http://127.0.0.1:18888/remote#profile=${encodeURIComponent(item.profile)}" target="_blank" rel="noopener noreferrer" aria-label="远程登录 ${esc(identity)}">远程登录</a>` : '';
     const removeFlow = flow && item.email
@@ -2891,7 +2908,7 @@ function renderAccounts() {
       ${verificationFeedback ? `<p class="account-check-status" role="status" data-gemini-verify-feedback="${accountKey}">${esc(verificationFeedback)}</p>` : ''}
       ${diagnostics ? `<details class="account-alert" data-account-fold="alert-${accountKey}"><summary><strong>${needsAttention || flow && flowPaused ? '异常详情' : '状态说明'}</strong><span>${flow ? 'Flow' : 'Gemini'}</span></summary><div class="account-alert-body">${diagnostics}</div></details>` : ''}
       <div class="account-card-toolbar">${flow ? `<div class="account-card-footer"><details class="account-retry" data-account-fold="retry-${accountKey}"><summary>切号备用项目</summary><p class="subtle">切号重试将在此账号选定的项目生成，可能消耗积分。未指定时不会用此账号切号。</p><select aria-label="切号备用项目" data-retry-project="${accountKey}"><option value="">不指定</option>${accountProjects.map(p => `<option value="${esc(p.key)}" ${p.key === selectedRetryProject ? 'selected' : ''}>${esc(p.title)} · ${esc(shortId(p.source_id))}</option>`).join('')}</select><button class="text-link" type="button" data-save-retry-project="${accountKey}">保存备用项目</button></details>${removeFlow ? `<details class="account-preferences" data-account-fold="flow-actions-${accountKey}"><summary>账号操作</summary><div class="account-card-actions">${pauseFlow}${removeFlow}</div><p class="account-check-status account-pause-feedback" data-flow-pause-feedback="${accountKey}" role="status"></p></details>` : ''}</div>` : removeGemini ? `<div class="account-card-footer"><details class="account-preferences" data-account-fold="actions-${accountKey}"><summary>账号操作</summary><div class="account-card-actions">${removeGemini}</div></details></div>` : ''}
-      <div class="account-card-actions">${flow ? remoteFlow+govRelease : authControl+geminiVerify}${flow && flowRiskReview ? `<button class="button button-light" type="button" data-resume-flow="${accountKey}"${pageIncident ? ` data-incident="${esc(pageIncident.id)}"` : ''}>已核查，恢复 Flow</button>` : ''}</div></div></article>`;
+      <div class="account-card-actions">${flow ? remoteFlow+clearDraft+govRelease : authControl+geminiVerify}${flow && flowRiskReview ? `<button class="button button-light" type="button" data-resume-flow="${accountKey}"${pageIncident ? ` data-incident="${esc(pageIncident.id)}"` : ''}>已核查，恢复 Flow</button>` : ''}</div></div></article>`;
     return {key: accountKey, markup, cooldownEnd};
   });
   if (flow) syncFlowAccountCards(table, issueSummary, cards);
@@ -3401,6 +3418,22 @@ async function startGeminiVerification(account) {
 
 $("realAccountTable").addEventListener("click", async (event) => {
   if (event.target.closest('[data-govern-reauth]')) return handleGovernanceClick(event);
+  const clearDraft = event.target.closest('[data-flow-clear-draft]');
+  if (clearDraft) {
+    if (!window.confirm(`确认刷新 ${clearDraft.dataset.accountName} 的原任务页并清除未提交的草稿和附件？此操作无法撤销。`)) return;
+    clearDraft.disabled = true;
+    try {
+      const result = await postJson('/api/flow-readiness', {account:clearDraft.dataset.flowClearDraft, reset_draft:true});
+      // The reply describes one account only. Refresh the full pool separately.
+      flowReadinessReadAt = 0;
+      const cleared = Object.entries(result.repairs || {}).some(([profile, repair]) =>
+        repair?.actions?.includes('reset_draft') && result.accounts?.[profile] === 'ok');
+      $('accountActionMessage').textContent = cleared ? '已清除草稿，原任务页已就绪。' : '未确认清除。请核对原任务页是否正在编辑或忙碌。';
+      await refresh();
+    } catch (error) { $('accountActionMessage').textContent = error.message || '清除草稿未完成，请核对原任务页。'; }
+    finally { clearDraft.disabled = false; }
+    return;
+  }
   const govReleaseButton = event.target.closest('[data-govern-review]');
   if (govReleaseButton) {
     if (!window.confirm(`已核对任务 ${govReleaseButton.dataset.governReview}，现在放行账号并删除本次警告截图？原任务不会重发。`)) return;

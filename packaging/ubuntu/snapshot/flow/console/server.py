@@ -187,6 +187,11 @@ class Console:
         try:
             before = [dict(r)["id"] for r in self.adapter.source_jobs(task["profile"])]
             account = self.store.account(task["profile"])
+            if task["kind"] == "video" and account and account["state"] == "verified":
+                observations = self.store.rows(
+                    "SELECT balance,observed,status FROM account_balances WHERE profile=?", (task["profile"],))
+                if observations:
+                    account["balance_observation"] = observations[0]
             if on_video_submitted is None:
                 result = await self.adapter.run(task, account)
             else:
@@ -213,6 +218,7 @@ class Console:
             raise
         except Exception as exc:
             provenance = []
+            lookup = None
             retry_evidence = None
             with contextlib.suppress(Exception):
                 exact = getattr(self.adapter, 'source_jobs_for_task', None)
@@ -253,6 +259,9 @@ class Console:
                             evidence = 'transient_before_submit'
                     if self.model_selection_failed_before_submit(task, source, raw):
                         evidence = 'transient_before_submit'
+                    if (evidence == 'insufficient_credits_before_submit' and stage == 'preparing'
+                            and not raw.get('verified_media_ids') and not raw.get('provider_rejection')):
+                        evidence = 'transient_before_submit'
                     if (source['status'] == 'failed' and source['project_id'] == task['project']
                             and source['profile'] == task['profile'] and source['kind'] == task['kind'] and not raw.get('media_ids') and not raw.get('files')
                             and ((evidence in ('transient_before_submit', 'confirmed_before_submit') and stage == 'preparing'
@@ -260,6 +269,9 @@ class Console:
                                  or (evidence in PROVIDER_REFUSALS and stage == 'submitting'
                                      and task['params'].get('count') == 1))):
                         retry_evidence = evidence
+                    elif evidence == 'not_safe_to_repeat' and stage in ('submitting', 'submitted', 'generated'):
+                        from result_recovery import lookup_marker
+                        lookup = lookup_marker(task, source, raw, account)
                 elif (not linked and self.store.retry_detail(task['id']) and (
                         isinstance(exc, PreSubmissionTransient) or (
                             type(exc).__module__ == 'task_coordinator'
@@ -274,11 +286,15 @@ class Console:
                         task["profile"], account["email"], "attention", safe_error(exc)
                     )
             result = {"source_jobs": provenance}
+            if lookup:
+                result['lookup'] = lookup
             if isinstance(exc, PreSubmissionFailure) and not provenance:
                 result["submission"] = {"status":"not_submitted","stage":"preparing"}
                 retry_evidence = "confirmed_before_submit"
             elif retry_evidence == 'transient_before_submit':
                 result['submission'] = {'status':'not_submitted','stage':'preparing'}
+            if task['kind'] == 'video' and type(task.get('required_credits')) is int:
+                result['required_credits'] = task['required_credits']
             if task['kind'] in ('image','video'):
                 from task_coordinator import Coordinator
                 result['self_recovery'] = [e for e in Coordinator().events(task['id']) if e['created'] >= (task.get('started') or 0)]
@@ -513,9 +529,10 @@ class Console:
             allowed -= {w['profile'] for w in Coordinator().status()['windows']
                         if w['state'] not in ('idle',)}
             allowed = {profile for profile, reasons in self.dispatch_preflight(allowed).items() if not reasons}
+        from account_insights import FRESH_SECONDS, number
         balances = {r['profile']:r['balance'] for r in self.store.rows(
             "SELECT profile,balance FROM account_balances WHERE status='ready' AND observed BETWEEN ? AND ?",
-            (now-900,now))}
+            (now-FRESH_SECONDS,now)) if number(r['balance']) is not None}
         projects = []
         for profile in allowed & balances.keys():
             account = self.store.account(profile)
@@ -538,6 +555,14 @@ class Console:
             used = {a['profile'] for a in attempts}
             ordinal = attempts[-1]['ordinal'] + 1
             minimum = 1
+            if original['kind'] == 'video':
+                # A later attempt may fail before reading its own price.
+                for attempt in reversed(attempts):
+                    execution = self.store.execution(attempt['id'], attempt['attempt_ordinal'])
+                    required = ((execution or {}).get('result') or {}).get('required_credits')
+                    if type(required) is int and required >= 0:
+                        minimum = max(1, required)
+                        break
             eligible = [p for p in projects if p[0] not in used and p[3] >= minimum]
             if not eligible:
                 # Keep waiting for a distinct eligible account and its own project.
@@ -754,7 +779,10 @@ class Console:
 
     def task_view(self, row, *, load_retry=True):
         # Keep the public ID and submission metadata; resolve the current attempt separately.
+        from result_recovery import pending
         out = dict(row)
+        if pending(row):
+            out.update(status='running', lookup_pending=True, result=None, error=None, finished=None)
         retry = self.store.retry_detail(row['id']) if load_retry else None
         if not retry or retry['ordinal'] != 0 or not retry['attempts']:
             return out, retry
@@ -769,7 +797,9 @@ class Console:
         out['submission'] = (current.get('result') or {}).get('submission')
         out.update(effective_profile=current['profile'], effective_project=current['project'],
                    result=current['result'],error=current['error'],finished=current['finished'])
-        if state == 'pending_switch':
+        if state == 'needs_review' and pending(current):
+            out.update(status='running', lookup_pending=True, result=None, error=None, finished=None)
+        elif state == 'pending_switch':
             out.update(status='queued',result=None,error=None,finished=None)
         elif state == 'active':
             out.update(status='queued' if latest['status']=='queued' else 'running',
@@ -832,6 +862,8 @@ def create_app(root, adapter, test=False):
         balance_worker = asyncio.create_task(c.balance_worker())
         from flow_window_maintenance import worker as maintain_windows
         maintenance_worker = asyncio.create_task(maintain_windows(c)) if not test else None
+        from result_recovery import worker as recover_outputs
+        lookup_worker = asyncio.create_task(recover_outputs(c)) if not test else None
         yield
         c.worker.cancel()
         if c.keyboard_warmup and not c.keyboard_warmup.done():
@@ -841,6 +873,10 @@ def create_app(root, adapter, test=False):
         archive_worker.cancel()
         index_worker.cancel()
         balance_worker.cancel()
+        if lookup_worker:
+            lookup_worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await lookup_worker
         if maintenance_worker:
             maintenance_worker.cancel()
             with contextlib.suppress(asyncio.CancelledError):await maintenance_worker
@@ -1234,6 +1270,8 @@ def create_app(root, adapter, test=False):
         data['task_id'] = data['id']
         if ident != root:
             data['requested_task_id'] = ident
+        if public.get('lookup_pending'):
+            data['lookup_pending'] = True
         if public.get('error'): data['failure_reason'] = public['error']
         data['submission'] = public.get('submission')
         data['downloads'] = [{'path':item['url'],'name':item['name']} for item in data['downloads']]

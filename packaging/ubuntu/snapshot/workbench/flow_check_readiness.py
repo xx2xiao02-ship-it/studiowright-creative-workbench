@@ -50,7 +50,7 @@ def composer_expression(email):
         overlay:[...document.querySelectorAll('[role=dialog],[aria-modal=true],flow-change-log-modal')].some(visible),
         draft:[...document.querySelectorAll('flow-prompt-box [contenteditable=true],flow-base-prompt-box [contenteditable=true]')]
           .some(e=>(e.textContent||'').trim() || (e.innerText||'').trim()) ||
-          !!document.querySelector('flow-prompt-box button.chip-container img,flow-prompt-box .mention-chip,flow-base-prompt-box button.chip-container img,flow-base-prompt-box .mention-chip') ||
+          !!document.querySelector(':is(flow-prompt-box,flow-base-prompt-box) :is(.chip-container,.mention-chip,video,audio,[contenteditable=true] img)') ||
           [...document.querySelectorAll('input[type=file]')].some(e=>e.files?.length),
         // A costly preset replaces the arrow with a credit warning. This only proves
         // editor presence. The worker still checks the requested settings before submit.

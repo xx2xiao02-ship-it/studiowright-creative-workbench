@@ -1189,7 +1189,7 @@ class RealPool:
                         or time.time() - directory.stat().st_mtime < 24 * 3600):
                     continue
                 with self.connection() as db:
-                    active = db.execute("SELECT 1 FROM requests WHERE request_id=? AND status='dispatching'", (directory.name,)).fetchone()
+                    active = db.execute("SELECT 1 FROM requests WHERE request_id=? AND status IN ('queued','dispatching','running')", (directory.name,)).fetchone()
                 files = list(directory.iterdir())
                 if active or any(path.is_symlink() or not path.is_file() or
                                  not re.fullmatch(r'[0-3]\.(jpg|jpeg|png|webp|mp4|mov|webm|pdf)', path.name) for path in files):
@@ -1415,7 +1415,7 @@ class RealPool:
                 and a.get('flow_risk_paused') is False and a.get('flow_pacing_known') is True
                 and a.get('flow_cooling') is False and a['profile'] not in blocked}
 
-    def _auto_flow_project(self, snapshot, request_id, intent, *, named_only=False):
+    def _auto_flow_project(self, snapshot, request_id, intent, video=None):
         if not snapshot.get('flow_state', {}).get('available') or not snapshot.get('real_accounts', {}).get('available'):
             raise Conflict('Flow 账号或项目列表暂不可用，无法自动安排。')
         unique = self._flow_dispatch_accounts(snapshot)
@@ -1439,21 +1439,44 @@ class RealPool:
         pending = {profile: sum(1 for t in snapshot.get('tasks', []) if t.get('source_profile') == profile
                                 and t.get('status') in ('queued', 'running')) for profile in unique}
 
+        # A recent quote only ranks candidates. Each chosen account must re-price
+        # the actual settings before submitting, including after a switch.
+        quote = None
+        if video:
+            signature = [video['model'], video.get('mode', 'frames'), video['resolution'],
+                         video['duration'], video['aspect'], video['count']]
+            now = time.time()
+            quotes = [(t['finished'], t['video_price']) for t in snapshot.get('tasks', [])
+                      if t.get('video_options') == signature and type(t.get('video_price')) is int
+                      and t['video_price'] >= 0 and type(t.get('finished')) in (int, float)
+                      and 0 <= now - t['finished'] <= 900]
+            if quotes:
+                quote = max(quotes)[1]
+
         def account_priority(profile):
             account = unique[profile]
             remaining = account.get('flow_daily_credits_remaining')
             has_daily_credits = (account.get('flow_balance_fresh') is True
                                  and type(remaining) is int and remaining > 0)
-            return pending[profile], not has_daily_credits, last.get(profile) or 0, profile
+            rank = ()
+            if video:
+                balance = account.get('flow_balance')
+                fresh = account.get('flow_balance_fresh') is True and type(balance) in (int, float)
+                if quote is not None:
+                    rank = (0 if fresh and balance >= quote else 2 if fresh else 1,)
+                else:
+                    rank = (0 if fresh and balance > 0 else 2 if fresh else 1,)
+                    # With no reliable quote, prefer more headroom among idle accounts.
+                    rank += (pending[profile], -balance if fresh else 0)
+            return (*rank, pending[profile], not has_daily_credits, last.get(profile) or 0, profile)
 
         projects = snapshot.get('projects', [])
         # Choose the account first; lack of a project must not skip its turn.
         profile = min(unique, key=account_priority)
         owned = [p for p in projects if p.get('source_profile') == profile]
-        if named_only:
-            from flow_references import normalized_owner
-            title = 'FLOW+' + normalized_owner(unique[profile].get('email')).split('@', 1)[0]
-            owned = [p for p in owned if p.get('title') == title]
+        from flow_references import normalized_owner
+        title = 'FLOW+' + normalized_owner(unique[profile].get('email')).split('@', 1)[0]
+        owned = [p for p in owned if p.get('title') == title]
         rows = [p for p in owned if isinstance(p.get('key'), str)
                 and isinstance(p.get('source_id'), str)
                 and re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', p['source_id'])
@@ -1561,7 +1584,7 @@ class RealPool:
                 return profile, project_id, key
             intent = hashlib.sha256(json.dumps({'kind': kind, 'params': params}, ensure_ascii=False,
                                                sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-            selected = self._auto_flow_project(snapshot, request_id, intent, named_only=True)
+            selected = self._auto_flow_project(snapshot, request_id, intent, params if kind == 'video' else None)
             profile, project_id = selected['source_profile'], selected['source_id']
             owner = normalized_owner(self._flow_dispatch_accounts(snapshot)[profile].get('email'))
             store.auto_scope(ids, request_id, allow_video=allow_video, bind=(profile, project_id, owner))
@@ -1609,30 +1632,37 @@ class RealPool:
         prompt, model, aspect = params['prompt'], params['model'], params['aspect']
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 10000:
             raise ValueError('请输入不超过 10000 字的提示词。')
-        models = [m for m in snapshot.get('flow_models', {}).get(kind, []) if m.get('id') == model]
-        if kind == 'image' and model == 'nano-banana-pro':
-            raise ValueError('工作台已停止提供 Nano Banana Pro，请改用 Nano Banana 3 或 Nano Banana 2.1。')
-        if not isinstance(model, str) or len(models) != 1:
-            raise ValueError('模型不可用，请刷新后选择。')
-        aspects = models[0].get('aspects', ('16:9', '4:3', '1:1', '3:4', '9:16')) if kind == 'image' else ('16:9', '9:16')
-        if aspect not in aspects:
-            raise ValueError('画面比例不正确。')
-        resolutions = ['360p', '720p']
-        if kind == 'image':
-            resolutions.extend(models[0].get('resolutions', []))
-            if 'effort' in params and params['effort'] not in models[0].get('efforts', []):
-                raise ValueError('该图片模型不支持所选思考档位。')
-        if (type(params['count']) is not int or params['count'] not in (1, 2, 3, 4)
-                or type(params['duration']) is not int or params['duration'] not in (tuple(range(3, 16)) if params.get('model') == 'omni-flash-2' else (4, 6, 8, 10))
-                or params['resolution'] not in resolutions):
-            raise ValueError('数量、清晰度或时长不正确。')
+        prior = None
+        if not validate_only:
+            with self.connection() as db:
+                if db.execute('SELECT 1 FROM requests WHERE request_id=?', (request_id,)).fetchone():
+                    raise Conflict('该请求编号属于 Gemini，不能在 Flow 提交或重试。')
+                prior = db.execute('SELECT * FROM flow_requests WHERE request_id=?', (request_id,)).fetchone()
+        if not prior:
+            models = [m for m in snapshot.get('flow_models', {}).get(kind, []) if m.get('id') == model]
+            if kind == 'image' and model == 'nano-banana-pro':
+                raise ValueError('工作台已停止提供 Nano Banana Pro，请改用 Nano Banana 3 或 Nano Banana 2.1。')
+            if not isinstance(model, str) or len(models) != 1:
+                raise ValueError('模型不可用，请刷新后选择。')
+            aspects = models[0].get('aspects', ('16:9', '4:3', '1:1', '3:4', '9:16')) if kind == 'image' else ('16:9', '9:16')
+            if aspect not in aspects:
+                raise ValueError('画面比例不正确。')
+            resolutions = ['360p', '720p']
+            if kind == 'image':
+                resolutions.extend(models[0].get('resolutions', []))
+                if 'effort' in params and params['effort'] not in models[0].get('efforts', []):
+                    raise ValueError('该图片模型不支持所选思考档位。')
+            if (type(params['count']) is not int or params['count'] not in (1, 2, 3, 4)
+                    or type(params['duration']) is not int or params['duration'] not in (tuple(range(3, 16)) if params.get('model') == 'omni-flash-2' else (4, 6, 8, 10))
+                    or params['resolution'] not in resolutions):
+                raise ValueError('数量、清晰度或时长不正确。')
         flow_params = dict(params)
         if kind == 'image':
             flow_params.pop('max_credits', None)
         else:
-            # Production runs without a per-task credit cap; the console internals
-            # still expect the field, so pin the uncapped default.
-            flow_params['max_credits'] = 10000
+            cap = flow_params.setdefault('max_credits', 10000)
+            if type(cap) is not int or not 0 <= cap <= 10000:
+                raise ValueError('视频积分上限必须是 0～10000 的整数。')
         # Reject an oversized payload before the optional project-creation side effect.
         estimate = {'profile': 'x' * 64, 'project': '0' * 36, 'kind': kind, 'params': flow_params,
                     'confirm_generation': True, 'request_key': request_id, 'auto_retry': auto_retry}
@@ -1652,10 +1682,6 @@ class RealPool:
                 store.check(ids, profile, project_id, owner, allow_video=allow_video, explicit_only=True)
             return {'valid': True, 'submitted': False, 'project_key': None if auto else project_key, 'kind': kind,
                     'mode': params['mode'], 'reference_count': len(ids)}, False
-        with self.connection() as db:
-            if db.execute('SELECT 1 FROM requests WHERE request_id=?', (request_id,)).fetchone():
-                raise Conflict('该请求编号属于 Gemini，不能在 Flow 提交或重试。')
-            prior = db.execute('SELECT * FROM flow_requests WHERE request_id=?', (request_id,)).fetchone()
         if prior:
             if not auto and project_key != prior['project_key']:
                 raise Conflict('该请求编号已用于其他任务。')
@@ -1668,7 +1694,7 @@ class RealPool:
                 raise Conflict('工作台正在更新。')
             intent = hashlib.sha256(json.dumps({'kind': kind, 'params': params}, ensure_ascii=False,
                                                sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-            project = self._auto_flow_project(snapshot, request_id, intent)
+            project = self._auto_flow_project(snapshot, request_id, intent, params if kind == "video" else None)
             profile, project_id, project_key = project['source_profile'], project['source_id'], project['key']
         elif with_references:
             profile, project_id, owner = self.reference_scope(snapshot, project_key)

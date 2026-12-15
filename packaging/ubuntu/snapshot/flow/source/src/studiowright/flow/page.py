@@ -97,6 +97,10 @@ class SubmissionRejectedUnusual(UnusualActivity):
     """A generation submit was explicitly rejected before any accepted item was observed."""
 
 
+class InsufficientCredits(FlowError):
+    """Confirmed account balance warning before clicking Generate."""
+
+
 class GenerationRefused(FlowError):
     """Flow refused the generation, e.g. for its content policy."""
 
@@ -404,6 +408,7 @@ class FlowPage:
         #: the prompt box's picker can find them by search instead of scrolling the grid.
         self.names: dict[str, str] = {}
         self.recovered_images: dict[str, bytes] = {}
+        self.before_media_ids: set[str] | None = None
         #: Where media sit in the newest-first grid (0 top, 1 bottom), where known.
         self.positions: dict[str, float] = {}
         #: Flow's credit balance after the last video submit, when its reply says.
@@ -474,13 +479,15 @@ class FlowPage:
                 if await page.locator(selector).count():
                     raise FlowError('existing_flow_attachments')
 
+        baseline = None
         async def refresh_before_activation(page):
             async def refresh():
+                nonlocal baseline
                 await require_empty_editor(page)
                 if page.url.split('?')[0].split('#')[0].rstrip('/') != url:
                     raise FlowError('task_window_project_unconfirmed')
                 try:
-                    response = await page.reload(wait_until='domcontentloaded', timeout=15000)
+                    response, baseline = await cls._reload_baseline(page, project_id)
                 except PlaywrightTimeout as exc:
                     raise TimeoutError('project_page_not_ready') from exc
                 if hasattr(type(session), 'check_page_activity'):
@@ -507,6 +514,7 @@ class FlowPage:
         record('flow_page_activated')
         await require_empty_editor(page)
         flow = cls(page, project_id, session)
+        flow.before_media_ids = baseline
         flow._foreground_lease, flow._foreground_driver, flow._foreground_target = lease, driver, target
         async def ready_once():
             try:
@@ -1028,6 +1036,9 @@ class FlowPage:
         reserved = bool(lease and lease.active)
         if reserved:
             await self.dismiss_flow_changelog()
+        warning = self.page.locator(s.CREDITS_WARNING).first
+        if await warning.is_visible():
+            raise InsufficientCredits("flow_insufficient_credits")
         # Opt in explicitly; without this local marker the original path is unchanged.
         from pathlib import Path
         marker = Path.home() / '.local/state/creative-unified-workbench/foreground-input-enabled'
@@ -1038,9 +1049,11 @@ class FlowPage:
             await self.page.keyboard.insert_text(prompt)
             submit = self.page.locator(s.SUBMIT).first
             deadline = time.monotonic() + 5
-            while await submit.is_disabled():
-                if await self.page.locator(s.CREDITS_WARNING).count():
-                    raise FlowError("Flow reports there are not enough credits for this generation")
+            while True:
+                if await warning.is_visible():
+                    raise InsufficientCredits("flow_insufficient_credits")
+                if await submit.is_visible() and not await submit.is_disabled(timeout=500):
+                    break
                 if time.monotonic() > deadline:
                     raise FlowError("the generate button stayed disabled")
                 await asyncio.sleep(0.05)
@@ -1079,6 +1092,7 @@ class FlowPage:
     async def generate_images(
         self, prompt: str, count: int = 1, timeout_s: float | None = None,
         *, on_submit: Callable[[], None] | None = None,
+        on_ids: Callable[[list[str]], None] | None = None,
     ) -> list[replies.ImageResult]:
         """Submit and return the new images.
 
@@ -1088,7 +1102,8 @@ class FlowPage:
         """
         if timeout_s is None:
             timeout_s = env_seconds("STUDIOWRIGHT_IMAGE_TIMEOUT_S", 240)
-        before = await self.grid_media_ids()
+        before = await self._before_generation()
+        accepted = set()
         submitted = time.time()
         async with ReplyWatch(self.page, [IMAGE_RPC]) as watch:
             def before_submit() -> None:
@@ -1100,24 +1115,33 @@ class FlowPage:
             await self._type_and_submit(prompt, before_submit)
             log.info("image submitted; waiting for Flow's reply")
             deadline = time.monotonic() + timeout_s
-            while not watch.bodies and not watch.unreadable and time.monotonic() < deadline:
+            def verified_index():
+                return next((i for i, (rpc, _, _) in enumerate(watch.bodies)
+                             if rpc == IMAGE_RPC and watch.verified_submit(i, rpc)), None)
+
+            while verified_index() is None and not watch.unreadable and time.monotonic() < deadline:
                 await watch.wait(1.0)
-        if watch.bodies:
-            _rpc_id, status, text = watch.bodies[0]
+        index = verified_index()
+        if index is not None:
+            _rpc_id, status, text = watch.bodies[index]
             try:
                 payload = be.parse_reply(text, IMAGE_RPC)
             except be.RpcError as exc:
-                verified = getattr(watch, 'verified_submit', lambda *_: False)
-                if count == 1 and verified(0, IMAGE_RPC) and any(UNUSUAL in reason for reason in exc.reasons):
+                if count == 1 and any(UNUSUAL in reason for reason in exc.reasons):
                     raise SubmissionRejectedUnusual(str(exc), reply=exc, http_status=status) from exc
                 _raise_for_refusal(exc, status)
                 raise
             except be.MissingReply:
                 watch.unreadable.append(IMAGE_RPC)
             else:
-                results = replies.image_results(payload)
-                if results:
-                    return results
+                results = [item for item in replies.image_results(payload)
+                           if item.media_id not in before and replies.is_uuid(item.media_id)]
+                if 200 <= status < 300 and results:
+                    accepted = {item.media_id for item in results}
+                    if on_ids:
+                        on_ids(sorted(accepted))
+                    if len(accepted) == count:
+                        return results
                 if not payload:
                     raise GenerationRefused("Flow answered without any image")
                 # Response format changed. Look up the original, never submit again.
@@ -1130,10 +1154,14 @@ class FlowPage:
         log.warning("%s; looking for the new image in the project", why)
         record_recovery('original_image_result_lookup')
         async with self.foreground_interaction():
-            return await self.recover_project_images(prompt, before, submitted, time.time(), count, why)
+            return await self.recover_project_images(prompt, self.before_media_ids, submitted, time.time(),
+                                                     count, why, media_ids=accepted)
 
-    async def recover_project_images(self, prompt, before, submitted, until, count, why):
+    async def recover_project_images(self, prompt, before, submitted, until, count, why, *, media_ids=()):
         """Read an existing result only. No prompt input, generation or retry here."""
+        accepted = set(media_ids)
+        if before is None and len(accepted) != count:
+            raise FlowError(f"{why}, missing project baseline, do not resubmit")
         captured = {}
         def observe(response):
             if response.request.resource_type == "image" and response.status == 200:
@@ -1148,14 +1176,18 @@ class FlowPage:
                 while not watch.bodies and not watch.unreadable and time.monotonic() < deadline:
                     await watch.wait(.5)
             matches = {}
-            for _, _, text in watch.bodies:
+            for _, status, text in watch.bodies:
+                if not 200 <= status < 300:
+                    continue
                 try:
                     payload = be.parse_reply(text, LIST_RPC)
                 except (be.RpcError, be.MissingReply):
                     continue
-                matches.update(replies.matching_images(payload, self.project_id, prompt, before,
+                matches.update(replies.matching_images(payload, self.project_id, prompt, before or set(),
                                                       submitted - CLOCK_SLACK_S, until + CLOCK_SLACK_S))
-            if not matches or len(matches) != count:
+            if accepted:
+                matches = {mid: item for mid, item in matches.items() if mid in accepted}
+            if not matches or len(matches) != count or (accepted and set(matches) != accepted):
                 raise FlowError(f"{why}, cannot uniquely match project images, do not resubmit")
             # Capture all grid images before navigating to any legacy edit view.
             for item in matches.values():
@@ -1218,6 +1250,35 @@ class FlowPage:
             image.load()
         return data
 
+    @staticmethod
+    async def _reload_baseline(page: Page, project_id: str):
+        """Observe the normal pre-submit refresh. A visible grid alone is incomplete."""
+        async with ReplyWatch(page, [LIST_RPC]) as watch:
+            response = await page.reload(wait_until="domcontentloaded", timeout=15000)
+            if response is not None and not response.ok:
+                return response, None
+            deadline = time.monotonic() + 5
+            while not watch.bodies and not watch.unreadable and time.monotonic() < deadline:
+                await watch.wait(.5)
+        if watch.unreadable:
+            return response, None
+        payloads = []
+        for _, status, text in watch.bodies:
+            if not 200 <= status < 300:
+                return response, None
+            try:
+                payloads.append(be.parse_reply(text, LIST_RPC))
+            except (be.RpcError, be.MissingReply):
+                return response, None
+        return response, replies.project_snapshot_ids(payloads, project_id)
+
+    async def _before_generation(self) -> set[str]:
+        visible = await self.grid_media_ids()
+        if self.before_media_ids is not None:
+            self.before_media_ids.update(visible)
+            return self.before_media_ids
+        return visible
+
     async def grid_media_ids(self) -> set[str]:
         """The media ids of the tiles the grid shows now (the newest, near the top)."""
         return {media_id for media_id, _kind, _title in await self.page.evaluate(GRID_TILES_JS)}
@@ -1261,12 +1322,14 @@ class FlowPage:
     ) -> list[VideoClip]:
         """Submit and follow the clips until Flow offers the files or reports completion.
 
-        Flow's submit RPC differs per mode and can change, so the new clips are recognised
-        by shape: any record of this project that appears queued or running after the click.
+        Only this click's verified submit response can establish clip identity. Polls
+        may update those IDs, but must never introduce a second task's media.
         ``on_ids`` receives a snapshot whenever a new media id is accepted, before URLs
         arrive. ``on_accepted`` requires a verified reply to this click. Observer
         errors are logged without interrupting the generation.
         """
+        before = await self._before_generation()
+        submitted = time.time()
         async with ReplyWatch(self.page, None) as watch:
             def before_submit() -> None:
                 if on_submit is not None:
@@ -1285,32 +1348,36 @@ class FlowPage:
                 await watch.wait(2.0)
                 for rpc_id, http_status, text in watch.bodies[seen:]:
                     seen += 1
+                    submission = rpc_id in VIDEO_SUBMIT_RPCS
+                    if submission and not watch.verified_submit(seen - 1, rpc_id):
+                        continue
+                    if not submission and not new_ids:
+                        continue
                     try:
                         payload = be.parse_reply(text, rpc_id)
                     except be.RpcError as exc:
-                        if rpc_id in VIDEO_SUBMIT_RPCS or not new_ids:
+                        if submission:
                             log.info("refusal in %s: %s", rpc_id, exc)
                             if any(UNUSUAL in reason for reason in exc.reasons):
-                                verified = getattr(watch, 'verified_submit', lambda *_: False)
-                                if rpc_id in VIDEO_SUBMIT_RPCS and not new_ids and verified(seen - 1, rpc_id):
+                                if not new_ids:
                                     raise SubmissionRejectedUnusual(str(exc), reply=exc, http_status=http_status) from exc
                                 raise UnusualActivity(str(exc), reply=exc, http_status=http_status) from exc
-                            if rpc_id in VIDEO_SUBMIT_RPCS:
-                                raise GenerationRefused(str(exc)) from exc
+                            raise GenerationRefused(str(exc)) from exc
                         continue
                     except be.MissingReply:
                         continue
-                    if rpc_id in VIDEO_SUBMIT_RPCS:
+                    if not 200 <= http_status < 300:
+                        continue
+                    if submission:
                         balance = replies.credit_balance(payload)
                         if balance is not None:
                             self.credits_left = balance
                             log.info("credits left: %s", balance)
-                    video_records = replies.video_records(payload, self.project_id)
+                    video_records = [record for record in replies.video_records(payload, self.project_id)
+                                     if record.media_id not in before]
                     for record in video_records:
-                        active = record.status in (replies.STATUS_QUEUED, replies.STATUS_RUNNING)
-                        if record.media_id not in new_ids and (
-                            active or rpc_id in VIDEO_SUBMIT_RPCS
-                        ):
+                        if submission and record.media_id not in new_ids and record.status in (
+                                replies.STATUS_QUEUED, replies.STATUS_RUNNING, replies.STATUS_DONE):
                             new_ids.add(record.media_id)
                             log.info("clip %s accepted via %s", record.media_id, rpc_id)
                             if on_ids is not None:
@@ -1323,24 +1390,23 @@ class FlowPage:
                             if previous is None or previous.status != record.status:
                                 log.info("clip %s status %s", record.media_id, record.status)
                             records[record.media_id] = record
-                    if (on_accepted is not None and rpc_id in VIDEO_SUBMIT_RPCS and 200 <= http_status < 300
-                            and watch.verified_submit(seen - 1, rpc_id)):
-                        accepted = [record.media_id for record in video_records if record.status in (
-                            replies.STATUS_QUEUED, replies.STATUS_RUNNING, replies.STATUS_DONE,
-                        )]
-                        if accepted:
-                            try:
-                                on_accepted(accepted)
-                            except Exception:
-                                log.exception("could not hand off accepted video")
-                            else:
-                                on_accepted = None
+                    if on_accepted is not None and submission and len(new_ids) == expected_count:
+                        try:
+                            on_accepted(sorted(new_ids))
+                        except Exception:
+                            log.exception("could not hand off accepted video")
+                        else:
+                            on_accepted = None
                     for media_id, found in replies.media_urls(payload).items():
                         urls.setdefault(media_id, {}).update(found)
-                done = len(new_ids) >= expected_count and all(
-                    records.get(i) and records[i].status == replies.STATUS_DONE for i in new_ids
-                )
-                if done or (new_ids and all("video" in urls.get(i, {}) for i in new_ids)):
+                if len(new_ids) > expected_count:
+                    raise FlowError("More clips than requested, do not resubmit")
+                if len(new_ids) == expected_count and all(
+                    records[i].status == replies.STATUS_DONE or (
+                        records[i].status in (None, replies.STATUS_QUEUED, replies.STATUS_RUNNING)
+                        and "video" in urls.get(i, {})
+                    ) for i in new_ids
+                ):
                     return [
                         VideoClip(
                             i,
@@ -1375,7 +1441,35 @@ class FlowPage:
                     )
         pending = " ".join(sorted(new_ids))
         hint = f"; it may still finish: sw download {pending}" if pending else ""
-        raise FlowError(f"the clip was not ready within {timeout_s:.0f} s{hint}")
+        why = f"the clip was not ready within {timeout_s:.0f} s{hint}"
+        record_recovery("original_video_result_lookup")
+        async with self.foreground_interaction():
+            return await self.recover_project_videos(prompt, self.before_media_ids, submitted, time.time(),
+                                                     expected_count, why, media_ids=new_ids)
+
+    async def recover_project_videos(self, prompt, before, submitted, until, count, why, *, media_ids=()):
+        """Read existing clips only, retaining the caller's account and project."""
+        accepted = set(media_ids)
+        if (accepted and len(accepted) != count) or (not accepted and before is None):
+            raise FlowError(f"{why}, missing project baseline or incomplete IDs, do not resubmit")
+        async with ReplyWatch(self.page, [LIST_RPC]) as watch:
+            await self.page.goto(self.url, wait_until="domcontentloaded", timeout=20000)
+            await self.page.locator(s.READY).first.wait_for(timeout=20000)
+            deadline = time.monotonic() + 15
+            while not watch.bodies and not watch.unreadable and time.monotonic() < deadline:
+                await watch.wait(.5)
+        matches = {}
+        for _, status, text in watch.bodies:
+            if 200 <= status < 300:
+                with contextlib.suppress(be.RpcError, be.MissingReply):
+                    payload = be.parse_reply(text, LIST_RPC)
+                    matches.update(replies.matching_videos(payload, self.project_id, prompt, before or set(),
+                                                           submitted - CLOCK_SLACK_S, until + CLOCK_SLACK_S, accepted))
+        if not matches or len(matches) != count or (accepted and set(matches) != accepted):
+            raise FlowError(f"{why}, cannot uniquely match project videos, do not resubmit")
+        record_recovery("original_video_result_matched", count=count)
+        return [VideoClip(mid, replies.media_urls([record.video_url]).get(mid, {}).get("video"),
+                          record.poster_url, record.workflow_id) for mid, record in matches.items()]
 
     async def project_video_posters(self, media_ids: set[str]) -> dict[str, str]:
         """Read the project's normal list reply, without bringing its window forward."""

@@ -39,6 +39,8 @@ from studiowright.flow.page import (
     FlowError,
     FlowPage,
     FrameSelectionError,
+    GenerationRefused,
+    InsufficientCredits,
     PartialUpload,
     ReferenceUploadBlocked,
     SubmissionRejectedUnusual,
@@ -496,6 +498,8 @@ class Studio:
         rejection = exc.reply_diagnostics if isinstance(exc, UnusualActivity) else None
         error_code = (rejection["flow_code"]
                       if rejection and rejection["reason"] == "PUBLIC_ERROR_UNUSUAL_ACTIVITY" else None)
+        if site == FLOW_ROOT and isinstance(exc, GenerationRefused):
+            result['generation_refused'] = True
         if site == FLOW_ROOT and rejection is not None:
             result["provider_rejection"] = rejection
         try:
@@ -503,6 +507,8 @@ class Studio:
             local_input_stop = (site == FLOW_ROOT and stage == "preparing"
                                 and type(exc).__module__ == "foreground_input"
                                 and type(exc).__name__ == "InputNotSubmitted")
+            insufficient = isinstance(exc, InsufficientCredits) or (
+                local_input_stop and exc.args == ("pre_submit_failed:flow_insufficient_credits",))
             shot = None if local_input_stop else await self._capture_failure_page(job_id, site, project_id, page)
             detail = f"{type(exc).__name__}: {exc}"
             if shot is not None:
@@ -518,6 +524,9 @@ class Studio:
                 result["retry_evidence"] = (
                     "provider_rejected_error_7" if error_code == 7 else "provider_rejected_unusual"
                 )
+            elif (stage == "preparing" and insufficient and not media and not result.get("files")
+                  and not result.get("verified_media_ids") and result.get("submit_checkpoint_at") is None):
+                result["retry_evidence"] = "insufficient_credits_before_submit"
             elif (stage == "preparing" and not media
                   and isinstance(exc, (FrameSelectionError, ReferenceUploadBlocked, PlaywrightTimeout,
                                        TimeoutError, ConnectionError))):
@@ -588,7 +597,8 @@ class Studio:
                     await capture.detach()
 
     # --- generation -------------------------------------------------------------------
-    def _progress(self, job_id: str, stage: str, media_ids: Sequence[str]) -> None:
+    def _progress(self, job_id: str, stage: str, media_ids: Sequence[str], *,
+                  flow: FlowPage | None = None) -> dict:
         """Merge Flow progress into the existing result under the profile's job lock."""
         job = self.store.job(job_id)
         result = json.loads(job["result"]) if job and job["result"] else {}
@@ -598,8 +608,13 @@ class Studio:
             result["stage"] = stage
             if stage == "submitting":
                 result["submit_checkpoint_at"] = time.time()
+                baseline = getattr(flow, "before_media_ids", None)
+                result["before_media_ids"] = sorted(baseline) if baseline is not None else None
+        if stage in ("submitted", "generated"):
+            result["verified_media_ids"] = list(dict.fromkeys([*result.get("verified_media_ids", []), *media_ids]))
         result["media_ids"] = list(dict.fromkeys([*result.get("media_ids", []), *media_ids]))
         self.store.update_job(job_id, result=result)
+        return result
 
     def _out_dir(self, requested: Path | None) -> Path:
         out = requested or paths.output_dir()
@@ -720,7 +735,10 @@ class Studio:
         state = Path.home() / '.local/state/creative-unified-workbench'
         marker = state / 'foreground-input-enabled'
         if not marker.is_file() or marker.is_symlink():
-            return None, await FlowPage.open(self.session, project_id)
+            flow = await FlowPage.open(self.session, project_id)
+            _, flow.before_media_ids = await flow._reload_baseline(flow.page, project_id)
+            await flow.ready()
+            return None, flow
         # Account pacing must not occupy the shared desktop while waiting.
         await self.governor.wait_turn()
         shared = str(Path.home() / '.local/share/creative-unified-workbench')
@@ -775,10 +793,13 @@ class Studio:
             results = await self._submit_guarded(
                 lambda: flow.generate_images(
                     request.prompt, request.options.count,
-                    on_submit=lambda: self._progress(job_id, "submitting", []),
+                    on_submit=lambda: self._progress(job_id, "submitting", [], flow=flow),
+                    on_ids=lambda ids: self._progress(job_id, "submitted", ids),
                 ), paced=foreground_lease is not None
             )
-            self._progress(job_id, "generated", [r.media_id for r in results])
+            if len(results) != request.options.count or len({r.media_id for r in results}) != len(results):
+                raise FlowError("Image count does not match the request, do not resubmit")
+            checkpoint = self._progress(job_id, "generated", [r.media_id for r in results])
             stem = time.strftime("%Y%m%d-%H%M%S") + f"-image-{job_id[:6]}"
             notes: list[str] = []
             if any(r.recovered for r in results):
@@ -801,7 +822,7 @@ class Studio:
             }
             if notes:
                 result["notes"] = notes
-            self.store.update_job(job_id, status="done", result=result, finished=time.time())
+            self.store.update_job(job_id, status="done", result={**checkpoint, **result}, finished=time.time())
             return result
         except BaseException as exc:
             await self._fail(job_id, exc, FLOW_ROOT, page=flow.page if flow is not None else None)
@@ -874,6 +895,8 @@ class Studio:
                 self.store.update_job(job_id, status="dry-run", result=result, finished=time.time())
                 await flow.reset()
                 return result
+            if credits is None and request.max_credits is not None:
+                raise FlowError("Flow did not show a price to check against the limit; nothing was submitted")
             if (
                 request.max_credits is not None
                 and credits is not None
@@ -896,12 +919,14 @@ class Studio:
             clips = await self._submit_guarded(
                 lambda: flow.generate_video(
                     request.prompt, on_ids=lambda ids: self._progress(job_id, "submitted", ids),
-                    on_submit=lambda: self._progress(job_id, "submitting", []),
+                    on_submit=lambda: self._progress(job_id, "submitting", [], flow=flow),
                     on_accepted=confirm_submission if on_submitted is not None else None,
                     expected_count=options.count,
                 ), paced=foreground_lease is not None
             )
-            self._progress(job_id, "generated", [c.media_id for c in clips])
+            if len(clips) != options.count or len({c.media_id for c in clips}) != len(clips):
+                raise FlowError("Video count does not match the request, do not resubmit")
+            checkpoint = self._progress(job_id, "generated", [c.media_id for c in clips])
             stem = time.strftime("%Y%m%d-%H%M%S") + f"-video-{job_id[:6]}"
             notes: list[str] = []
             if request.size:
@@ -931,7 +956,7 @@ class Studio:
                     f"flow.credits.{self.profile}",
                     json.dumps({"credits": flow.credits_left, "at": time.time()}),
                 )
-            self.store.update_job(job_id, status="done", result=result, finished=time.time())
+            self.store.update_job(job_id, status="done", result={**checkpoint, **result}, finished=time.time())
             return result
         except BaseException as exc:
             await self._fail(job_id, exc, FLOW_ROOT, page=flow.page if flow is not None else None)

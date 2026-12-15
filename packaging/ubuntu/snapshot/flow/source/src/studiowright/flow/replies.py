@@ -269,6 +269,32 @@ def project_media(payload: Any, project_id: str) -> list[MediaItem]:
     return sorted(items.values(), key=lambda item: item.created or 0.0, reverse=True)
 
 
+def project_snapshot_ids(payload: Any, project_id: str) -> set[str] | None:
+    """Only a joined project listing can exclude pre-existing, off-screen media.
+
+    A partial list can include a workflow without its media row or vice versa.
+    Uploads may omit the generation id, but must still have a media id.
+    """
+    workflows: set[tuple[str, str]] = set()
+    records: set[tuple[str, str]] = set()
+    for row in walk(payload):
+        if not isinstance(row, list) or len(row) < 2 or not is_uuid(row[0]):
+            continue
+        if row[1] == project_id:
+            if len(row) < 6 or not is_uuid(row[2]):
+                return None
+            records.add((row[0], row[2]))
+        elif len(row) >= 5 and row[4] == project_id:
+            info = row[3]
+            if not isinstance(info, list) or len(info) < 5 or not is_uuid(info[4]):
+                return None
+            workflows.add((info[4], row[0]))
+    ids = {mid for mid, _ in records}
+    if not ids or workflows != records or len(ids) != len(records):
+        return None
+    return ids
+
+
 def matching_images(payload: Any, project: str, prompt: str, before: set[str],
                     since: float, until: float) -> dict[str, ImageResult]:
     """Only trust the prompt on the same media record, never a project-wide text hit."""
@@ -287,6 +313,29 @@ def matching_images(payload: Any, project: str, prompt: str, before: set[str],
         width, height = next(iter(sizes)) if len(sizes) == 1 else (None, None)
         matches[row[0]] = ImageResult(row[0], "", width, height, row[2], recovered=True)
     return matches
+
+
+def matching_videos(payload: Any, project: str, prompt: str, before: set[str],
+                    since: float, until: float, media_ids: set[str]) -> dict[str, VideoRecord]:
+    """Join a completed video to its own project record, never to unrelated polling traffic."""
+    candidates = {item.media_id for item in project_media(payload, project)
+                  if item.kind == "video" and item.media_id not in before
+                  and item.created is not None and since <= item.created <= until}
+    result = {}
+    for row in walk(payload):
+        if not (isinstance(row, list) and len(row) > 7 and is_uuid(row[0])
+                and row[0] in candidates and row[1] == project and is_uuid(row[2])
+                and isinstance(row[7], list)):
+            continue
+        if media_ids:
+            if row[0] not in media_ids:
+                continue
+        elif not prompt or prompt not in strings([row[5], row[7]]):
+            continue
+        for record in video_records(row, project):
+            if record.media_id == row[0] and record.status == STATUS_DONE:
+                result[record.media_id] = record
+    return result
 
 
 def new_media(

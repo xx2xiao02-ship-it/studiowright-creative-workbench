@@ -94,6 +94,43 @@ test('automatic Gemini chats only offer models with an eligible account', () => 
   assert.equal(options('limited'), JSON.stringify([opus.id]));
 });
 
+test('a Gemini cooldown applies to the card, readiness and exact model without hiding partner models', () => {
+  const now = Date.now()/1000;
+  const gemini = 'gemini-4-hydrogen-medium';
+  const partner = 'claude-opus-5-5-medium';
+  const item = {key:'flow-account-a', gemini_channel:'official_antigravity_cli',
+    gemini_model_options:[{id:gemini},{id:partner,quota_group:'partner'}]};
+  const current = {account_key:'a', dispatch_eligible:true, partner_dispatch_eligible:true};
+  const snapshot = {real_accounts:{available:true,items:[item]}};
+  const channel = {available:true,production_send_available:true,accounts:[current],
+    dispatch:{account_dispatch:{available:true,maximum:1,active:0}}};
+  const quota = {status:'ok',checked_at:now-100,five_hour:{remaining_percent:0,reset_at:now+60},
+    weekly:{remaining_percent:72}};
+  const context = vm.createContext({state:{snapshot,channelStatus:channel},channelReadFailed:false,geminiProbeReasons:{},
+    officialQuotaReadFailed:false, officialQuotaData:{accounts:{a:quota}}, officialAccount:()=>({data:current})});
+  for (const name of ['geminiQuotaCooldown','geminiCardStatus','geminiAccountAvailability',
+    'geminiSelectionReady','auditDispatchState','auditGeminiAccounts']) load(name,context);
+  const audit = () => context.auditGeminiAccounts(snapshot,channel,context.officialQuotaData)[0];
+  const card = () => context.geminiCardStatus(true,false,context.officialQuotaData?.accounts.a,now,false,null,current.advanced_quota_restriction);
+  assert.equal(card().label,'额度冷却中');
+  assert.equal(audit().status,'blocked');
+  assert.equal(audit().issues[0].key,'quota_cooling');
+  for (const key of ['a','auto']) {
+    assert.equal(context.geminiSelectionReady(key,gemini),false);
+    assert.equal(context.geminiSelectionReady(key,partner),true);
+  }
+  quota.five_hour.reset_at = now - 5;
+  assert.equal(audit().status,'ready');
+  assert.equal(context.geminiSelectionReady('auto',gemini),true);
+  assert.equal(context.geminiSelectionReady('auto','gemini-4-neon-high'),false);
+  current.advanced_quota_restriction = 'quota_exhausted';
+  context.officialQuotaData = null;
+  assert.equal(card().label,'额度冷却中');
+  assert.equal(audit().status,'blocked');
+  assert.equal(context.geminiSelectionReady('auto',gemini),false);
+  assert.equal(context.geminiSelectionReady('auto',partner),true);
+});
+
 test('overview distribution applies segment widths through the browser style API', () => {
   let segments = [];
   const target = {
@@ -989,14 +1026,14 @@ test('unlinked busy state is rechecked before reporting a persistent problem', (
   assert.equal(stale.label, '正在复查');
 });
 
-test('an idle Flow draft is shown as a refreshable state with the result of a completed refresh', () => {
+test('idle Flow drafts are preserved until manual confirmation', () => {
   const context = vm.createContext({});
   load('flowLoginNotice', context);
   load('flowAccountReason', context);
   const reasonFor = (row) => vm.runInContext(
     `flowAccountReason({profile:'a'},{tasks:[]},${JSON.stringify(row)},'draft')`, context);
   assert.equal(reasonFor({recovering:true}).label, '自动恢复中');
-  assert.match(reasonFor({status:'blocked'}).text, /空闲时会自动刷新/);
+  assert.match(reasonFor({status:'blocked'}).text, /已保留草稿和附件/);
   assert.match(reasonFor({status:'blocked',draftResetAttempted:true}).text, /刷新后仍有/);
 });
 

@@ -188,6 +188,9 @@ class RealAdapter:
             try:
                 async with generation_lease(task['profile']):
                     return await self._run(task, account, phase)
+            except PreSubmissionTransient:
+                # Preserve the preflight signal instead of making it terminal.
+                raise
             except (PlaywrightTimeout, TimeoutError, ConnectionError) as exc:
                 if not phase['generation_invoked']:
                     raise PreSubmissionTransient(str(exc)) from exc
@@ -383,11 +386,26 @@ class RealAdapter:
             quote = await studio.video(
                 VideoRequest(p["prompt"], options, project=project, dry_run=True)
             )
-            if quote.get("credits") is None:
+            required = quote.get("credits")
+            if type(required) is not int or required < 0:
                 raise ValueError(
                     "原项目未能读取当前视频报价（中文界面可能出现此情况）；本次未提交生成。可在任务详情查看报价检查结果。"
                 )
-            # The credit price is informational; production runs uncapped.
+            limit = p["max_credits"]
+            if type(limit) is not int or not 0 <= limit <= 10000 or required > limit:
+                raise ValueError(f"视频报价为 {required} 积分，超出本次允许的积分上限或上限无效，未提交生成。")
+            # Recheck freshness after the dry run. Only the console's verified
+            # balance may rule out this account, never a cached or stale value.
+            from account_insights import FRESH_SECONDS, number
+            task["required_credits"] = required
+            observation = account.get("balance_observation") or {}
+            balance, observed = number(observation.get("balance")), number(observation.get("observed"))
+            if (account.get("state") == "verified" and observation.get("status") == "ready"
+                    and observed is not None and 0 <= time.time() - observed <= FRESH_SECONDS
+                    and balance is not None and balance < required):
+                raise PreSubmissionTransient(
+                    f"视频需要 {required} 积分，当前账号剩余 {balance:g} 积分，未提交生成。"
+                )
             studio.console_task_id = task["id"]
             if phase is not None:
                 phase['generation_invoked'] = True
