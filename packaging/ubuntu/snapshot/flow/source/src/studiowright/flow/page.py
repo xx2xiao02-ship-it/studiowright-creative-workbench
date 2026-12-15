@@ -292,8 +292,10 @@ class ReplyWatch:
     or changed. ``unreadable`` lists wanted replies whose body was lost all the same.
     """
 
-    def __init__(self, page: Page, rpcs: Sequence[str] | None) -> None:
+    def __init__(self, page: Page, rpcs: Sequence[str] | None, *, after_navigation_to: str | None = None) -> None:
         self.page = page
+        self._expected_document = after_navigation_to
+        self._loader_id: str | None = None
         #: None means every batchexecute reply.
         self.rpcs = set(rpcs) if rpcs is not None else None
         self.bodies: list[tuple[str, int, str]] = []
@@ -310,6 +312,10 @@ class ReplyWatch:
         self._submit_mark_wall = time.time()
 
     def _on_request(self, event: dict[str, Any]) -> None:
+        if self._expected_document and event.get("type") == "Document":
+            url = event.get("request", {}).get("url", "")
+            if url.split("?")[0].split("#")[0].rstrip("/") == self._expected_document:
+                self._loader_id = event.get("loaderId")
         # An old in-flight reply can arrive after a new click. Only a request
         # actually started after the click boundary can establish rejection.
         started = event.get('wallTime')
@@ -331,6 +337,10 @@ class ReplyWatch:
         return self.rpcs is None or rpc in self.rpcs
 
     def _on_response(self, event: dict[str, Any]) -> None:
+        # The old document can finish (or lose) its list request during a
+        # refresh. Neither kind of reply says anything about the new grid.
+        if self._expected_document and (not self._loader_id or event.get("loaderId") != self._loader_id):
+            return
         rpcs = [rpc for rpc in _rpcs(event["response"]["url"]) if self._wanted(rpc)]
         if not rpcs:
             return
@@ -1153,7 +1163,9 @@ class FlowPage:
         failures = 0
         # A hidden or virtualized grid may not render a new tile at all.
         next_list = start + 40
-        while time.monotonic() < deadline and not watch.unreadable:
+        # A cancelled response can precede the first rendered tile. Continue
+        # watching the original project even if the old RPC body was lost.
+        while time.monotonic() < deadline:
             if self._verified_image_reply(watch) is not None:
                 break
             now = time.monotonic()
@@ -1276,14 +1288,14 @@ class FlowPage:
         def observe(response):
             if response.request.resource_type == "image" and response.status == 200:
                 captured[response.url] = response
-            elif not accepted and LIST_RPC in response.url:
+            elif require_load and LIST_RPC in response.url:
                 offset = _server_offset_upper(response)
                 if offset is not None:
                     offsets.append(offset)
 
         self.page.on("response", observe)
         try:
-            async with ReplyWatch(self.page, [LIST_RPC]) as watch:
+            async with ReplyWatch(self.page, [LIST_RPC], after_navigation_to=self.url) as watch:
                 await self.page.goto(self.url, wait_until="domcontentloaded")
                 await self.page.locator(s.READY).first.wait_for(timeout=20000)
                 deadline = time.monotonic() + 15
@@ -1293,7 +1305,9 @@ class FlowPage:
                 raise FlowError("task_window_project_unconfirmed")
             if require_load and not offsets:
                 raise FlowError(f"{why}, server time unconfirmed, do not resubmit")
-            since = submitted + max(offsets) if offsets else submitted - CLOCK_SLACK_S
+            # With a full inventory or verified IDs, a slow list request must
+            # not move the lower bound past an already identified image.
+            since = submitted + max(offsets) if require_load else submitted - CLOCK_SLACK_S
             matches = {}
             for _, status, text in watch.bodies:
                 if not 200 <= status < 300:
@@ -1375,11 +1389,14 @@ class FlowPage:
     @staticmethod
     async def _reload_baseline(page: Page, project_id: str):
         """Observe the normal pre-submit refresh. A visible grid alone is incomplete."""
-        async with ReplyWatch(page, [LIST_RPC]) as watch:
+        url = f"{FLOW_ROOT}project/{project_id}"
+        async with ReplyWatch(page, [LIST_RPC], after_navigation_to=url) as watch:
             response = await page.reload(wait_until="domcontentloaded", timeout=15000)
             if response is not None and not response.ok:
                 return response, None
-            deadline = time.monotonic() + 5
+            # The grid shell may finish loading well before large inventories.
+            # Stop immediately on a response and bound the wait for slow projects.
+            deadline = time.monotonic() + 15
             while not watch.bodies and not watch.unreadable and time.monotonic() < deadline:
                 await watch.wait(.5)
         if watch.unreadable:

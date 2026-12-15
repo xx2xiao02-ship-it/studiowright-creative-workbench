@@ -76,7 +76,10 @@ class ImageProjectRecovery(unittest.IsolatedAsyncioTestCase):
         self.direct = SimpleNamespace(bodies=[], unreadable=[], mark_submit=Mock(),
                                       wait=self.tick, verified_submit=Mock(return_value=False))
 
-        def replies(_tab, rpcs):
+        self.Watch = page.ReplyWatch
+        def replies(_tab, rpcs, *, after_navigation_to=None):
+            if rpcs == [page.LIST_RPC]:
+                self.assertEqual(after_navigation_to, self.original.url)
             manager = MagicMock()
             manager.__aenter__.return_value = (self.direct if rpcs == [page.IMAGE_RPC] else
                 SimpleNamespace(bodies=[(page.LIST_RPC, 200, 'project')], unreadable=[]))
@@ -129,6 +132,62 @@ class ImageProjectRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.flow.recovered_images, {self.fresh: b'original'})
         self.original.goto.assert_not_awaited()
         self.tab.close.assert_awaited_once()
+
+    async def test_old_document_cannot_supply_or_cancel_the_new_inventory(self):
+        watch = self.Watch(self.original, [self.mod.LIST_RPC], after_navigation_to=self.original.url)
+        watch._stream = AsyncMock()
+        old = dict(loaderId='old', requestId='old-request', response=dict(url=self.source_url, status=200))
+        watch._on_response(old)
+        self.assertFalse(watch._replies)
+        watch._on_request(dict(type='Document', loaderId='fresh', request=dict(url=self.original.url)))
+        watch._on_response(old)
+        watch._on_end(old, False)
+        self.assertFalse(watch._replies)
+        self.assertFalse(watch.unreadable)
+        self.assertFalse(watch.bodies)
+        watch._on_response(dict(old, loaderId='fresh', requestId='fresh-request'))
+        self.assertEqual(list(watch._replies), ['fresh-request'])
+        await watch._replies['fresh-request'].stream
+        watch._stream.assert_awaited_once()
+
+    async def test_lost_reply_body_does_not_end_the_wait_before_new_tile(self):
+        self.direct.unreadable.append(self.mod.IMAGE_RPC)
+        result = await self.run_image()
+        self.assertEqual([item.media_id for item in result], [self.fresh])
+        self.assertEqual(self.elapsed, 28)
+        self.assertEqual(self.submits, [0])
+        self.assertEqual(self.tab.close.await_count, 1)
+
+    async def test_slow_list_does_not_disqualify_newly_added_image_in_full_inventory(self):
+        self.offset = -25  # Response dated several seconds into a slow request.
+        result = await self.run_image(timeout=30)
+        self.assertEqual([item.media_id for item in result], [self.fresh])
+        self.assertEqual(self.ids, [[self.fresh]])
+        self.assertEqual(self.submits, [0])
+
+    async def test_full_pre_submit_inventory_can_arrive_late_but_wait_is_bounded(self):
+        response = SimpleNamespace(ok=True)
+        self.tab.reload = AsyncMock(return_value=response)
+        watch = SimpleNamespace(bodies=[], unreadable=[])
+        async def delayed(seconds):
+            await self.tick(seconds)
+            if self.elapsed >= 7:
+                watch.bodies.append((self.mod.LIST_RPC, 200, 'project'))
+        watch.wait = delayed
+        manager = MagicMock()
+        manager.__aenter__.return_value = watch
+        self.rows_after = self.before_rows
+        with patch.object(self.mod, 'ReplyWatch', return_value=manager):
+            _, snapshot = await self.flow._reload_baseline(self.tab, self.project)
+            self.assertEqual(snapshot, {self.old, self.upload, self.alternate})
+            self.assertEqual(self.elapsed, 7)
+            watch.bodies.clear()
+            watch.wait = self.tick
+            self.elapsed = 0
+            _, snapshot = await self.flow._reload_baseline(self.tab, self.project)
+            self.assertIsNone(snapshot)
+            self.assertEqual(self.elapsed, 15)
+        self.assertEqual(self.submits, [])
 
     async def test_project_list_is_checked_when_grid_is_virtualized(self):
         self.observed = set()
