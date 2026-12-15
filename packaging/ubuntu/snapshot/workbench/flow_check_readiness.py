@@ -30,8 +30,17 @@ def composer_expression(email):
       const loadFailed=status>=400 || (!account && !window.WIZ_global_data && boxes.length===0 &&
         document.readyState==='complete' &&
         (!bodyText || /^(failed to load (?:the )?project|项目加载失败)[.!。]?$/i.test(bodyText)));
+      // The new home has one empty ProseMirror editor even before a project is opened.
+      const homes=document.querySelectorAll('flow-base-prompt-box');
+      const editors=document.querySelectorAll('[contenteditable=true]');
+      const blankComposer=account && emails.length===1 && homes.length===1 && editors.length===1 &&
+        homes[0].contains(editors[0]) && visible(editors[0]) && editors[0].matches('.ProseMirror') &&
+        !editors[0].textContent.trim() && !editors[0].querySelector(':not(p,br)') &&
+        !homes[0].querySelector('img,video,audio,.chip-container,.mention-chip,[aria-busy=true]') &&
+        !homes[0].contains(document.activeElement);
       const emptyHome=FLOW_HOME_URLS.includes(location.href) && document.readyState==='complete' &&
-        !document.querySelector('flow-prompt-box,flow-base-prompt-box,[contenteditable=true],textarea,input[type=file]') &&
+        !document.querySelector('flow-prompt-box,textarea,input[type=file]') &&
+        ((!homes.length && !editors.length) || blankComposer) &&
         ![...document.querySelectorAll('input')].some(e=>visible(e) &&
           (['checkbox','radio'].includes(e.type) ? e.checked!==e.defaultChecked : e.value.trim()));
       return {origin:true,path:location.pathname,account,login,loadFailed,emptyHome,

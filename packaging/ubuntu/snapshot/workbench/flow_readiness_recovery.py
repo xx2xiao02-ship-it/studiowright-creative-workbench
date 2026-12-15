@@ -516,7 +516,7 @@ async def reopen_redirected_project(ws, account, expected, project, actions, *, 
     actions.append('return_to_project')
     if result.get('errorText'):
         return {'loadFailed': True}
-    for _ in range(16):
+    for _ in range(32):
         await asyncio.sleep(.5)
         loaded = (await command(ws, 'Page.getFrameTree'))['frameTree']['frame']
         if loaded.get('loaderId') == frame.get('loaderId'):
@@ -662,6 +662,9 @@ async def repair(account, initial, actions, safe_only=False, reset_draft=False, 
                     return 'binding', None
                 before = await reopen_redirected_project(ws, account, expected, desired, actions, home_url=home_url)
                 navigated_once = 'return_to_project' in actions
+                if navigated_once and before.get('path', '').rstrip('/') == urlsplit(desired).path:
+                    same = True
+                    project = desired
             else:
                 before = await evaluate(ws,expected)
             verdict = page_verdict(before)

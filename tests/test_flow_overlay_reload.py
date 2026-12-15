@@ -15,6 +15,29 @@ STATE = dict(origin=True, account=True, path=PROJECT.removeprefix('https://flow.
 
 
 class FlowOverlayReload(unittest.IsolatedAsyncioTestCase):
+    async def test_flow_home_blank_editor_only(self):
+        import shutil
+        from playwright.async_api import async_playwright
+        chrome = shutil.which('google-chrome') or shutil.which('chromium') or r'C:\Program Files\Google\Chrome\Application\chrome.exe'
+        if not Path(chrome).is_file():
+            self.skipTest('requires Chrome')
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(executable_path=chrome)
+            try:
+                page = await browser.new_page()
+                html = """<script>window.WIZ_global_data={oPEP7c:'test@example.org',SNlM0e:1,FdrFJe:1}</script>
+                <flow-base-prompt-box><div class="ProseMirror" contenteditable="true"><p><br></p></div></flow-base-prompt-box>"""
+                await page.route('**/*', lambda route: route.fulfill(content_type='text/html', body=html))
+                for change in ('', 'e.focus()', 'e.textContent="draft"', 'e.innerHTML="<img>"',
+                               'e.parentElement.append(document.createElement("video"))',
+                               'e.parentElement.append(e.cloneNode(true))', 'window.WIZ_global_data.oPEP7c="other@example.org"'):
+                    await page.goto('https://flow.google.com/')
+                    await page.evaluate("()=>{const e=document.querySelector('.ProseMirror');" + change + "}")
+                    state = await page.evaluate(readiness.composer_expression('test@example.org'))
+                    self.assertEqual(bool(recovery.idle_flow_home(state)), not change, change)
+            finally:
+                await browser.close()
+
     async def test_reopened_browser_reports_login_only_for_the_accounts_original_project(self):
         account = dict(profile='profile-a', key='flow-account-key', projects=[PROJECT.rsplit('/', 1)[1]])
         binding = dict(binding_state='unconfirmed', account_key='key', browser_pid=100, port=9222,
