@@ -272,8 +272,9 @@ def project_media(payload: Any, project_id: str) -> list[MediaItem]:
 def project_snapshot_ids(payload: Any, project_id: str) -> set[str] | None:
     """Only a joined project listing can exclude pre-existing, off-screen media.
 
-    A partial list can include a workflow without its media row or vice versa.
-    Uploads may omit the generation id, but must still have a media id.
+    A workflow names its primary item. Older uploads can also have sibling
+    media pointing to that workflow. Exclude all of them from future matches.
+    An orphan workflow or an unknown parent still makes the listing incomplete.
     """
     workflows: set[tuple[str, str]] = set()
     records: set[tuple[str, str]] = set()
@@ -290,7 +291,9 @@ def project_snapshot_ids(payload: Any, project_id: str) -> set[str] | None:
                 return None
             workflows.add((info[4], row[0]))
     ids = {mid for mid, _ in records}
-    if not ids or workflows != records or len(ids) != len(records):
+    parents = {wid for _, wid in workflows}
+    if (not ids or not workflows.issubset(records) or len(parents) != len(workflows)
+            or len(ids) != len(records) or any(wid not in parents for _, wid in records)):
         return None
     return ids
 
@@ -301,10 +304,18 @@ def matching_images(payload: Any, project: str, prompt: str, before: set[str],
     candidates = {item.media_id for item in project_media(payload, project)
                   if item.kind == "image" and item.media_id not in before
                   and item.created is not None and since <= item.created <= until}
+    # Only the primary generated image may match. A sibling with a reused
+    # workflow, a conflicting parent or an uploaded reference is not an output.
+    owners: dict[str, set[str]] = {}
+    for row in walk(payload):
+        if (isinstance(row, list) and len(row) >= 5 and is_uuid(row[0]) and row[4] == project
+                and isinstance(row[3], list) and len(row[3]) >= 6 and is_uuid(row[3][4])):
+            owners.setdefault(row[3][4], set()).add(row[0])
     matches = {}
     for row in walk(payload):
         if not (isinstance(row, list) and len(row) >= 7 and is_uuid(row[0])
                 and row[0] in candidates and row[1] == project and is_uuid(row[2])
+                and owners.get(row[0]) == {row[2]}
                 and isinstance(row[6], list) and row[6] and isinstance(row[6][0], list)
                 and len(row[6][0]) > 7 and row[6][0][7] == prompt and prompt):
             continue

@@ -263,6 +263,23 @@ def model_rows(state):
     return result
 
 
+def image_lookup_reason(error):
+    timeout = re.search(r'no image reply within (\d{1,6}) s\b', error)
+    if not timeout:
+        return ''
+    if 'missing project baseline' in error:
+        detail = '提交前的项目记录不足，无法确认原图归属'
+    elif 'no new image is in the project' in error:
+        detail = '当时在原项目中未找到匹配的新图'
+    elif 'server time unconfirmed' in error:
+        detail = '无法核实原图的生成时间'
+    elif 'download unavailable' in error:
+        detail = '已匹配原图，下载暂未完成'
+    else:
+        detail = '未能唯一确认原图'
+    return f'等待 {timeout[1]} 秒仍未收到图片回执。{detail}，请勿重复提交。'
+
+
 def task_failure_reason(row):
     """Display a stored failure without inspecting the browser or running a task."""
     if row.get('status') != 'failed':
@@ -270,6 +287,8 @@ def task_failure_reason(row):
     error = clean_text(row.get('error'), 4000)
     if not error:
         return '后台未提供具体失败原因。'
+    if reason := image_lookup_reason(error):
+        return reason
     known = {
         'pasted_text_mismatch': '提示词粘贴后校验不一致，任务在发送前停止。',
         'prompt_input_timeout': '输入提示词超时，任务未发送。当时的记录未细分粘贴和核对步骤。',
@@ -342,7 +361,10 @@ def task_rows(state, projects):
                 path = item.get('url')
                 if isinstance(path, str) and re.fullmatch(r'/api/tasks/' + re.escape(ident) + r'/files/[0-9]+', path):
                     downloads.append({'path': path, 'name': clean_text(item.get('name'), 180) or '下载文件'})
-        note = '正在原项目核对迟到的生成结果，不会重复提交。' if row.get('lookup_pending') else ''
+        looking_up = row.get('lookup_pending') is True and row.get('status') == 'running'
+        note = '正在原项目核对迟到的生成结果，不会重复提交。' if looking_up else ''
+        if row.get('status') == 'interrupted':
+            note = image_lookup_reason(clean_text(row.get('error'), 4000))
         result = row.get('result')
         if isinstance(result, dict) and result.get('recovered') and result.get('files'):
             note = '已从原项目找回生成结果。'
@@ -419,6 +441,7 @@ def task_rows(state, projects):
                 if isinstance(e,dict)
             ],
             "note": note,
+            **({"lookup_pending": True} if looking_up else {}),
             "failure_reason": task_failure_reason(row),
             "recoverable": recoverable,
             "manual_retry_ordinal": manual_retry_ordinal,

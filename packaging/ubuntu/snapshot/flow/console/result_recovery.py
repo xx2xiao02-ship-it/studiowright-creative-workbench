@@ -23,6 +23,8 @@ def evidence(task, source, raw):
     submitted = raw.get('submit_checkpoint_at')
     before = raw.get('before_media_ids')
     accepted = raw.get('verified_media_ids') or []
+    visible = raw.get('visible_before_media_ids')
+    check_rendered = task['kind'] == 'image' and isinstance(visible, list)
     if (source['status'] != 'failed' or source['kind'] not in ('image', 'video')
             or (source['profile'], source['project_id'], source['kind']) != (task['profile'], task['project'], task['kind'])
             or p.get('origin_console_task') != task['id']
@@ -34,9 +36,9 @@ def evidence(task, source, raw):
             or raw.get('generation_refused') or raw.get('files') or type(submitted) not in (int, float)
             or not source['started'] <= submitted <= source['finished']
             or (before is not None and not isinstance(before, list))
-            or not isinstance(accepted, list) or not (accepted or before is not None)
+            or not isinstance(accepted, list) or not (accepted or before is not None or check_rendered)
             or (accepted and (len(accepted) != count or len(set(accepted)) != count))
-            or set(accepted).intersection(before or [])
+            or set(accepted).intersection(before or visible or [])
             or (raw.get('media_ids') and set(raw['media_ids']) != set(accepted))):
         return False
     return True
@@ -131,16 +133,23 @@ def original_receipt(console, task, account):
     return raw
 
 
-async def download_original(console, task, flow, raw):
+async def download_original(console, task, flow, raw, *, observed=()):
     image = task['kind'] == 'image'
     p = task['params']
     before = raw.get('before_media_ids')
     accepted = raw.get('verified_media_ids') or []
     method = flow.recover_project_images if image else flow.recover_project_videos
+    extra = {}
+    if before is None and not accepted:
+        if not image or len(observed) < p['count'] or not isinstance(raw.get('visible_before_media_ids'), list):
+            raise ValueError('missing_new_image_evidence')
+        extra['observed'] = observed
     items = await method(p['prompt'], set(before) if before is not None else None,
-                         raw['submit_checkpoint_at'], time.time(), p['count'], 'late result', media_ids=accepted)
+                         raw['submit_checkpoint_at'], time.time(), p['count'], 'late result', media_ids=accepted, **extra)
     ids = [r.media_id for r in items]
-    if (len(ids) != p['count'] or len(set(ids)) != len(ids) or set(ids).intersection(before or [])
+    excluded = before if before is not None else raw.get('visible_before_media_ids', [])
+    if (len(ids) != p['count'] or len(set(ids)) != len(ids) or set(ids).intersection(excluded)
+            or (extra and not set(ids).issubset(observed))
             or (accepted and set(ids) != set(accepted)) or flow.project_id != task['project']):
         raise ValueError('media_identity')
     out = console.root / 'output' / task['id']
@@ -201,10 +210,22 @@ async def read_project(console, task, account, raw):
             raise ValueError('account_mismatch')
         if console.remote.for_profile(profile) or console.dispatch_limit.paused():
             raise ValueError('lookup_deferred')
+        observed = set()
+        if raw.get('before_media_ids') is None and not raw.get('verified_media_ids'):
+            # Missing list evidence is recoverable only while the original document
+            # still proves that a new, complete image loaded after this submission.
+            visible = raw.get('visible_before_media_ids')
+            if task['kind'] != 'image' or not isinstance(visible, list):
+                raise ValueError('missing_snapshot')
+            original = FlowPage(pages[0], task['project'], session)
+            observed = await original.ready_image_ids(raw['submit_checkpoint_at'], require_load=True) - set(visible)
+            if len(observed) < task['params']['count']:
+                raise ValueError('missing_new_image_evidence')
         # Never refresh, edit or close the user's tab. Only our temporary page navigates.
         page = await ctx.new_page()
         try:
-            return await download_original(console, task, FlowPage(page, task['project'], session), raw)
+            return await download_original(console, task, FlowPage(page, task['project'], session), raw,
+                                           observed=observed)
         finally:
             await page.close()
 

@@ -18,6 +18,7 @@ import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -60,6 +61,23 @@ UPLOAD_RPC = "maseQ"
 VIDEO_SUBMIT_RPCS = ("YhhmEf", "eb1hJf", "MZZa6b", "nprQif")
 VIDEO_STATUS_RPCS = ("jwpduf", "as29s")
 UNUSUAL = "UNUSUAL_ACTIVITY"
+
+
+def _server_offset_upper(response) -> float | None:
+    """Conservative upper bound on Flow time minus local time for this list fetch."""
+    if (response.status != 200 or urlsplit(response.url).netloc != "flow.google.com"
+            or urlsplit(response.url).scheme != "https" or LIST_RPC not in _rpcs(response.url)):
+        return None
+    try:
+        if response.from_service_worker or int(response.headers.get("age", 0)) > 0:
+            return None
+        sent = response.request.timing["startTime"] / 1000
+        # Date is truncated to whole seconds. Using request start, not response
+        # arrival, prevents round-trip latency from admitting an older image.
+        upper = parsedate_to_datetime(response.headers["date"]).timestamp() + 1 - sent
+        return upper if abs(upper) <= CLOCK_SLACK_S else None
+    except (AttributeError, KeyError, OSError, ValueError, TypeError, OverflowError):
+        return None
 
 
 class FlowError(RuntimeError):
@@ -409,6 +427,7 @@ class FlowPage:
         self.names: dict[str, str] = {}
         self.recovered_images: dict[str, bytes] = {}
         self.before_media_ids: set[str] | None = None
+        self.visible_before_media_ids: set[str] | None = None
         #: Where media sit in the newest-first grid (0 top, 1 bottom), where known.
         self.positions: dict[str, float] = {}
         #: Flow's credit balance after the last video submit, when its reply says.
@@ -1089,39 +1108,122 @@ class FlowPage:
         if reserved:
             await lease.release()
 
+    async def ready_image_ids(self, submitted: float, *, require_load: bool = False) -> set[str]:
+        """A rendered tile is a signal to verify, never a receipt by itself."""
+        if self.page.url.split('?')[0].split('#')[0].rstrip('/') != self.url:
+            return set()
+        ids = await self.page.evaluate("""({selector, since, requireLoad}) => {
+          const origin = performance.timeOrigin;
+          if (requireLoad && origin > since) return [];
+          return [...document.querySelectorAll(selector)].filter(img => {
+            if (!img.complete || !img.naturalWidth || !img.naturalHeight) return false;
+            if (!requireLoad) return true;
+            const src = new URL(img.currentSrc, location.href);
+            return src.origin === location.origin && src.pathname.startsWith('/asb/') &&
+              performance.getEntriesByName(img.currentSrc, 'resource').some(r =>
+                origin + r.startTime >= since && r.responseEnd > 0 && r.responseStatus === 200);
+          }).map(img => img.getAttribute('data-media-id'));
+        }""", {"selector": s.IMAGE_TILE + " img[data-media-id]", "since": submitted * 1000,
+               "requireLoad": require_load})
+        return {mid for mid in ids if replies.is_uuid(mid)}
+
+    async def _probe_image_project(self, prompt, submitted, count, observed, on_ids, *, media_ids=(), why="checking project"):
+        """Read the same project in a disposable tab. Never reload the generating tab."""
+        if self.page.url.split('?')[0].split('#')[0].rstrip('/') != self.url:
+            raise FlowError("task_window_project_unconfirmed")
+        async with self.foreground_interaction():
+            tab = await self.page.context.new_page()
+            try:
+                other = FlowPage(tab, self.project_id, self._session)
+                items = await other.recover_project_images(
+                    prompt, self.before_media_ids, submitted, time.time(), count, why,
+                    media_ids=media_ids, observed=observed, on_ids=on_ids,
+                )
+                self.recovered_images.update(other.recovered_images)
+                return items
+            finally:
+                with contextlib.suppress(PlaywrightError):
+                    await tab.close()
+
+    async def _wait_for_images(self, watch, prompt, count, submitted, before, timeout_s, on_ids):
+        """Race the old direct reply against evidence in the current Flow project."""
+        start = time.monotonic()
+        deadline = start + timeout_s
+        next_probe = start
+        failures = 0
+        # A hidden or virtualized grid may not render a new tile at all.
+        next_list = start + 40
+        while time.monotonic() < deadline and not watch.unreadable:
+            if self._verified_image_reply(watch) is not None:
+                break
+            now = time.monotonic()
+            if now >= next_probe:
+                next_probe = now + 1
+                observed = set()
+                with contextlib.suppress(PlaywrightError, asyncio.TimeoutError):
+                    async with asyncio.timeout(2):
+                        observed = await self.ready_image_ids(
+                            submitted, require_load=self.before_media_ids is None) - before
+                if len(observed) >= count or (now >= next_list and self.before_media_ids is not None):
+                    next_list = now + 60
+                    if self._verified_image_reply(watch) is not None:
+                        break
+                    try:
+                        async with asyncio.timeout(min(25, max(0, deadline - time.monotonic()))):
+                            items = await self._probe_image_project(
+                                prompt, submitted, count, observed, on_ids)
+                        if self._verified_image_reply(watch) is not None:
+                            break
+                        record_recovery("original_image_early_delivery", count=len(items))
+                        return items
+                    except (FlowError, PlaywrightError, OSError, ValueError, asyncio.TimeoutError) as exc:
+                        # Project updates can lag the first thumbnail. Keep waiting on
+                        # this one submission; never interpret a failed read as refusal.
+                        failures += 1
+                        next_probe = time.monotonic() + min(8 * failures, 45)
+                        log.info("image verification deferred (%s)", type(exc).__name__)
+            await watch.wait(min(1.0, max(0, deadline - time.monotonic())))
+        return None
+
+    @staticmethod
+    def _verified_image_reply(watch):
+        return next((i for i, (rpc, _, _) in enumerate(watch.bodies)
+                     if rpc == IMAGE_RPC and watch.verified_submit(i, rpc)), None)
+
     async def generate_images(
         self, prompt: str, count: int = 1, timeout_s: float | None = None,
         *, on_submit: Callable[[], None] | None = None,
         on_ids: Callable[[list[str]], None] | None = None,
     ) -> list[replies.ImageResult]:
-        """Submit and return the new images.
-
-        Flow answers with ``ogiZ0b``. If no readable answer arrives in time (the page can
-        cancel it once read, which once looked like a lost reply), the new images are taken
-        from the project's media list instead and marked ``recovered``.
-        """
+        """Submit once. Accept a verified reply or a checked result in the same project."""
         if timeout_s is None:
             timeout_s = env_seconds("STUDIOWRIGHT_IMAGE_TIMEOUT_S", 240)
         before = await self._before_generation()
+        self.visible_before_media_ids = set(before)
         accepted = set()
         submitted = time.time()
+
+        def remember(ids):
+            if accepted and set(ids) != accepted:
+                raise FlowError("conflicting image receipts, do not resubmit")
+            if not accepted:
+                accepted.update(ids)
+                if on_ids:
+                    on_ids(sorted(accepted))
+
         async with ReplyWatch(self.page, [IMAGE_RPC]) as watch:
             def before_submit() -> None:
+                nonlocal submitted
+                submitted = time.time()
                 if on_submit is not None:
                     on_submit()
-                marker = getattr(watch, 'mark_submit', None)
-                if marker is not None:
-                    marker()
+                watch.mark_submit()
             await self._type_and_submit(prompt, before_submit)
-            log.info("image submitted; waiting for Flow's reply")
-            deadline = time.monotonic() + timeout_s
-            def verified_index():
-                return next((i for i, (rpc, _, _) in enumerate(watch.bodies)
-                             if rpc == IMAGE_RPC and watch.verified_submit(i, rpc)), None)
-
-            while verified_index() is None and not watch.unreadable and time.monotonic() < deadline:
-                await watch.wait(1.0)
-        index = verified_index()
+            log.info("image submitted; waiting for Flow's reply or verified project output")
+            early = await self._wait_for_images(watch, prompt, count, submitted, before, timeout_s, remember)
+            if early is not None:
+                return early
+        index = self._verified_image_reply(watch)
         if index is not None:
             _rpc_id, status, text = watch.bodies[index]
             try:
@@ -1137,9 +1239,7 @@ class FlowPage:
                 results = [item for item in replies.image_results(payload)
                            if item.media_id not in before and replies.is_uuid(item.media_id)]
                 if 200 <= status < 300 and results:
-                    accepted = {item.media_id for item in results}
-                    if on_ids:
-                        on_ids(sorted(accepted))
+                    remember({item.media_id for item in results})
                     if len(accepted) == count:
                         return results
                 if not payload:
@@ -1153,19 +1253,33 @@ class FlowPage:
         )
         log.warning("%s; looking for the new image in the project", why)
         record_recovery('original_image_result_lookup')
-        async with self.foreground_interaction():
-            return await self.recover_project_images(prompt, self.before_media_ids, submitted, time.time(),
-                                                     count, why, media_ids=accepted)
+        observed = set()
+        if self.before_media_ids is None and not accepted:
+            observed = await self.ready_image_ids(submitted, require_load=True) - before
+            if len(observed) < count:
+                raise FlowError(f"{why}, missing project baseline, do not resubmit")
+        # Retain the original document even on timeout. A late load on that
+        # document is evidence for the background lookup.
+        return await self._probe_image_project(prompt, submitted, count, observed, remember,
+                                               media_ids=accepted, why=why)
 
-    async def recover_project_images(self, prompt, before, submitted, until, count, why, *, media_ids=()):
+    async def recover_project_images(self, prompt, before, submitted, until, count, why, *,
+                                     media_ids=(), observed=(), on_ids=None):
         """Read an existing result only. No prompt input, generation or retry here."""
         accepted = set(media_ids)
-        if before is None and len(accepted) != count:
-            raise FlowError(f"{why}, missing project baseline, do not resubmit")
+        require_load = before is None and not accepted
+        if (accepted and len(accepted) != count) or (require_load and len(observed) < count):
+            raise FlowError(f"{why}, missing project baseline or incomplete IDs, do not resubmit")
         captured = {}
+        offsets = []
+
         def observe(response):
             if response.request.resource_type == "image" and response.status == 200:
                 captured[response.url] = response
+            elif not accepted and LIST_RPC in response.url:
+                offset = _server_offset_upper(response)
+                if offset is not None:
+                    offsets.append(offset)
 
         self.page.on("response", observe)
         try:
@@ -1175,6 +1289,11 @@ class FlowPage:
                 deadline = time.monotonic() + 15
                 while not watch.bodies and not watch.unreadable and time.monotonic() < deadline:
                     await watch.wait(.5)
+            if self.page.url.split('?')[0].split('#')[0].rstrip('/') != self.url:
+                raise FlowError("task_window_project_unconfirmed")
+            if require_load and not offsets:
+                raise FlowError(f"{why}, server time unconfirmed, do not resubmit")
+            since = submitted + max(offsets) if offsets else submitted - CLOCK_SLACK_S
             matches = {}
             for _, status, text in watch.bodies:
                 if not 200 <= status < 300:
@@ -1184,11 +1303,14 @@ class FlowPage:
                 except (be.RpcError, be.MissingReply):
                     continue
                 matches.update(replies.matching_images(payload, self.project_id, prompt, before or set(),
-                                                      submitted - CLOCK_SLACK_S, until + CLOCK_SLACK_S))
+                                                      since, until + CLOCK_SLACK_S))
             if accepted:
                 matches = {mid: item for mid, item in matches.items() if mid in accepted}
-            if not matches or len(matches) != count or (accepted and set(matches) != accepted):
+            if (not matches or len(matches) != count or (accepted and set(matches) != accepted)
+                    or (require_load and not set(matches).issubset(observed))):
                 raise FlowError(f"{why}, cannot uniquely match project images, do not resubmit")
+            if on_ids:
+                on_ids(sorted(matches))
             # Capture all grid images before navigating to any legacy edit view.
             for item in matches.values():
                 try:

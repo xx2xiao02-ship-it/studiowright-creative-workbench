@@ -449,7 +449,7 @@ print(call("/api/real-pool/flow-validate", payload, rid))
 
 ## 结果与下载
 
-Flow 图片或视频提交后超时，请继续查询原 `request_id` 或 `task_id`，不要用新编号重发。后台只核对原账号的原项目，凭本次已核对的素材编号，或对照提交前完整的项目素材快照找回结果。无法唯一匹配或数量不足时不会将部分结果当作成功，也不会再次生成。详见[自动恢复说明](AUTO_RECOVERY.md)。
+Flow 图片会在等待回执期间同步检查原项目。图片或视频提交后超时，请继续查询原 `request_id` 或 `task_id`。若 `status` 为 `running` 且 `lookup_pending` 为 `true`，表示正在补查原项目，不要用新编号重发。缺少提交前清单时，图片仍可通过原页面加载记录与服务器时间交叉核对。无法唯一匹配或数量不足时不会将部分结果当作成功，也不会再次生成。详见[自动恢复说明](AUTO_RECOVERY.md)。
 
 **`GET /api/real-pool/requests/{请求编号}`** · 查询文字或识图。status 为 completed 时，response 是回复；处理中继续查，失败或未知时读 note。
 

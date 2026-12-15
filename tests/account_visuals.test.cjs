@@ -1060,12 +1060,28 @@ test('a running account is queued rather than marked failed, while real blockers
   assert.equal(vm.runInContext("auditFlowAccounts(snapshot,{available:true},{accounts:{a:'busy'}},0)[0].status",context),'blocked');
 });
 
+test('Flow shows the project match and early delivery in task history', () => {
+  const context=vm.createContext({esc:String});
+  load('taskFailureMarkup',context);
+  context.item={status:'succeeded',self_recovery:[{action:'original_image_result_matched'},
+    {action:'original_image_early_delivery'}]};
+  const text=vm.runInContext('taskFailureMarkup(item)',context);
+  assert.match(text,/已核对原项目的图片/);
+  assert.match(text,/提前找回图片/);
+  assert.doesNotMatch(text,/失败原因/);
+});
+
 test('Flow distinguishes results awaiting review from exhausted retry failures', () => {
   const context=vm.createContext({statusBadge:value=>value});
   load('flowTaskStatusBadge',context);
   context.item={kind:'image',status:'interrupted',retry:{state:'needs_review',attempts:[{
     failure_reason:'no image reply within 240 s, and no new image is in the project'}]}};
   assert.equal(vm.runInContext('flowTaskStatusBadge(item)',context),'review');
+  context.item.status='running';context.item.lookup_pending=true;
+  assert.equal(vm.runInContext('flowTaskStatusBadge(item)',context),'running');
+  context.item.status='interrupted';
+  assert.equal(vm.runInContext('flowTaskStatusBadge(item)',context),'review');
+  delete context.item.lookup_pending;
   context.item.status='queued';context.item.retry.state='pending_switch';
   assert.equal(vm.runInContext('flowTaskStatusBadge(item)',context),'waiting_retry');
   context.item.status='running';context.item.retry.state='active';

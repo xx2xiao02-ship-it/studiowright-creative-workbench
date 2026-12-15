@@ -610,6 +610,10 @@ class Studio:
                 result["submit_checkpoint_at"] = time.time()
                 baseline = getattr(flow, "before_media_ids", None)
                 result["before_media_ids"] = sorted(baseline) if baseline is not None else None
+                visible = getattr(flow, "visible_before_media_ids", None)
+                if baseline is None and isinstance(visible, set):
+                    # Never treat a partial grid as a complete pre-submit snapshot.
+                    result["visible_before_media_ids"] = sorted(visible)
         if stage in ("submitted", "generated"):
             result["verified_media_ids"] = list(dict.fromkeys([*result.get("verified_media_ids", []), *media_ids]))
         result["media_ids"] = list(dict.fromkeys([*result.get("media_ids", []), *media_ids]))

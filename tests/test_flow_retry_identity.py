@@ -185,6 +185,28 @@ class RetryIdentity(unittest.TestCase):
         self.assertEqual(self.retry(ident).status_code, 409)
         self.assertIsNone(self.store.claim(set()))
 
+    def test_pending_lookup_and_legacy_image_timeouts_are_distinct(self):
+        row = dict(id='sample', kind='image', status='running', lookup_pending=True,
+                   retry=dict(root_id='sample', ordinal=0, reason='original', state='needs_review'))
+        def view():
+            return workbench.task_rows(dict(tasks=[row]), [])[0]
+        pending = view()
+        self.assertTrue(pending['lookup_pending'])
+        self.assertIn('不会重复提交', pending['note'])
+        self.assertIsNone(pending['manual_retry_ordinal'])
+        row.update(status='failed', error='no image reply within 240 s, and no new image is in the project (screenshot: /local/data/path)')
+        failure = view()
+        self.assertNotIn('lookup_pending', failure)
+        self.assertIn('240 秒', failure['failure_reason'])
+        self.assertIn('当时', failure['failure_reason'])
+        self.assertNotIn('/local/', failure['failure_reason'])
+        row.update(status='interrupted', error='no image reply within 240 s, missing project baseline')
+        self.assertIn('记录不足', view()['note'])
+        self.assertIsNone(view()['manual_retry_ordinal'])
+        row.update(status='succeeded', result=dict(files=['one.webp'], recovered=True))
+        self.assertIn('已从原项目找回', view()['note'])
+        self.assertEqual(view()['failure_reason'], '')
+
     def test_workbench_retry_forwards_only_the_original_task_and_attempt(self):
         ident = self.fail_original()
         snapshot = {'tasks': [self.client.get('/api/tasks/' + ident, headers=self.headers()).json()]}

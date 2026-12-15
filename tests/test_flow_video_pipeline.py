@@ -63,9 +63,11 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
             raw = buf.getvalue()
             for count in (0, 1, 2):
                 project = str(uuid.uuid4())
-                page = Mock(goto=AsyncMock())
-                flow = mod.FlowPage(page, project)
-                page.url = flow.url
+                page = Mock(goto=AsyncMock(), close=AsyncMock())
+                original = Mock(goto=AsyncMock())
+                original.context.new_page = AsyncMock(return_value=page)
+                flow = mod.FlowPage(original, project)
+                original.url = page.url = flow.url
                 flow.grid_media_ids = AsyncMock(return_value=set())
                 flow.before_media_ids = set()
                 flow.foreground_interaction = lambda: nullcontext()
@@ -100,10 +102,12 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(Path(files[0]).read_bytes(), raw)
                             self.assertEqual(Path(files[0]).suffix, '.webp')
                         tile.evaluate.return_value = ('https://flow.google.com/asb/abc', 128, 128)
-                        self.assertIsNone(await flow._grid_image_bytes(result[0], {}))
+                        self.assertIsNone(await mod.FlowPage(page, project)._grid_image_bytes(result[0], {}))
                 flow._type_and_submit.assert_awaited_once()
                 flow.edit_view_urls.assert_not_awaited()
                 page.remove_listener.assert_called_once()
+                original.goto.assert_not_awaited()
+                page.close.assert_awaited_once()
 
     def test_timeout_receipt_is_reconciled_once_without_new_attempt(self):
         import hashlib
@@ -143,7 +147,7 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
                 flow.grid_media_ids = AsyncMock(return_value=set())
                 flow.before_media_ids = {old}
                 flow._type_and_submit = AsyncMock()
-                flow.recover_project_images = AsyncMock(side_effect=mod.FlowError('review'))
+                flow._probe_image_project = AsyncMock(side_effect=mod.FlowError('review'))
                 watcher = MagicMock()
                 watch = watcher.__aenter__.return_value
                 watch.unreadable = []
@@ -158,7 +162,7 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
                     else:
                         with self.assertRaisesRegex(mod.FlowError, 'review'):
                             await flow.generate_images('same', count, timeout_s=0)
-                        self.assertEqual(flow.recover_project_images.await_args.kwargs['media_ids'], {new})
+                        self.assertEqual(flow._probe_image_project.await_args.kwargs['media_ids'], {new})
                     flow._type_and_submit.assert_awaited_once()
 
     async def test_media_identity_persists_baseline_and_verified_ids(self):

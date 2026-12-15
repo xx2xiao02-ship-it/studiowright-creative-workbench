@@ -141,6 +141,23 @@ class LateResult(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.due())
         self.assertEqual(self.public()['status'], 'interrupted')
 
+    async def test_incomplete_list_requires_independent_proof_in_original_tab(self):
+        await self.submit_once(before_media_ids=None, visible_before_media_ids=['old'])
+        row, = self.due()
+        self.assertTrue(self.public()['lookup_pending'])
+        task = self.store.decode(dict(row))
+        raw = self.recovery.original_receipt(self.console, task, self.account)
+        flow = SimpleNamespace(project_id=task['project'], recover_project_images=AsyncMock())
+        with self.assertRaisesRegex(ValueError, 'missing_new_image_evidence'):
+            await self.recovery.download_original(self.console, task, flow, raw)
+        flow.recover_project_images.assert_not_awaited()
+        for mid in ['old', 'unrelated']:
+            flow.recover_project_images.return_value = [SimpleNamespace(media_id=mid)]
+            with self.assertRaisesRegex(ValueError, 'media_identity'):
+                await self.recovery.download_original(self.console, task, flow, raw, observed={self.mid})
+        self.assertEqual(self.store.task(self.ident)['status'], 'failed')
+        self.console.adapter.run.assert_awaited_once()
+
     async def test_same_prompt_collision_must_not_open_browser_and_checks_are_bounded(self):
         await self.submit_once()
         self.db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?)', (
