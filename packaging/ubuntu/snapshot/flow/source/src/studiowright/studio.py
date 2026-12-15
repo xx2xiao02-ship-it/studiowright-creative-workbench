@@ -654,12 +654,17 @@ class Studio:
             else:
                 target = out / f"{stem}-{number}{default_suffix}"
                 from studiowright.flow.page import DownloadAddressExpired
-                if url:
+                recovered = getattr(flow, "recovered_images", {}).pop(media_id, None)
+                if recovered:
+                    target = _unique(target.with_suffix(suffix_for(recovered[:12], default_suffix)))
+                    with target.open("xb") as output:
+                        output.write(recovered)
+                elif url:
                     try:
                         await flow.download(url, target)
                     except DownloadAddressExpired:
                         url = None
-                from_grid = False
+                from_grid = bool(recovered)
                 if not url and original_video:
                     if grid_posters is None:
                         grid_posters = await flow.project_video_posters({item[0] for item in items})
@@ -681,7 +686,7 @@ class Studio:
                         raise FlowError('original_media_download_address_missing')
                     await flow.download(addresses[key],target)
                 real_suffix = suffix_for(target.read_bytes()[:12], default_suffix)
-                if real_suffix != default_suffix:
+                if real_suffix != target.suffix:
                     target = target.rename(target.with_suffix(real_suffix))
             files.append(str(target))
             # The content hash lets a copy of this file (say, a chosen frame) be passed back

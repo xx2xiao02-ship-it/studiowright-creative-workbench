@@ -395,6 +395,45 @@ class Store:
                 (time.time(),ident,ident,finished,ident,ident))
             return changed.rowcount==1
 
+    def reconcile_image_timeout(self, ident, job_id, profile, project, prompt, media_id, path, digest):
+        """Attach verified existing output to the original attempt without queueing a retry."""
+        import re
+        if not re.fullmatch(r'[a-f0-9]{16}', ident) or not re.fullmatch(r'[a-f0-9-]{36}', media_id):
+            raise ValueError('任务或图片编号无效。')
+        output = self.root.parent / 'output'
+        folder = output / ident
+        path = Path(path)
+        if (folder.is_symlink() or path.is_symlink() or path.resolve().parent != folder.resolve()
+                or path.name not in {media_id + ext for ext in ('.webp', '.jpg', '.png')}
+                or not path.is_file() or not 0 < path.stat().st_size <= 30 * 1024 * 1024
+                or hashlib.sha256(path.read_bytes()).hexdigest() != digest):
+            raise ValueError('找回文件与任务不匹配。')
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("""SELECT t.* FROM tasks t JOIN flow_retry_roots r ON r.root_id=t.id
+                WHERE t.id=? AND t.profile=? AND t.project=? AND t.kind='image'
+                AND t.status='failed' AND r.state='needs_review'
+                AND (SELECT count(*) FROM flow_task_execution_rows WHERE root_id=t.id)=1""",
+                (ident, profile, project)).fetchone()
+            if not row or 'no image reply within' not in (row['error'] or ''):
+                raise ValueError('原任务状态已变化，停止找回。')
+            params = json.loads(row['params'])
+            result = json.loads(row['result'] or '{}')
+            jobs = result.get('source_jobs') or []
+            if (params.get('count') != 1 or not prompt or params.get('prompt') != prompt
+                    or result.get('files') or result.get('media_ids') or len(jobs) != 1
+                    or jobs[0].get('job_id') != job_id or jobs[0].get('project_id') != project
+                    or jobs[0].get('stage') != 'submitting' or jobs[0].get('status') != 'failed'
+                    or jobs[0].get('files') or jobs[0].get('media_ids')):
+                raise ValueError('原提交记录与找回结果不匹配。')
+            now = time.time()
+            result.update(files=[str(path.resolve())], media_ids=[media_id], stage='delivered',
+                          job_id=job_id, project_id=project, recovered=True, sha256=digest,
+                          original_error=row['error'], original_finished=row['finished'])
+            db.execute("UPDATE tasks SET status='succeeded',result=?,error=NULL,finished=? WHERE id=?",
+                       (json.dumps(result, ensure_ascii=False), now, ident))
+            db.execute("UPDATE flow_retry_roots SET state='succeeded',updated=? WHERE root_id=?", (now, ident))
+
     def retry_detail(self, ident):
         with closing(self.connect()) as db, db:
             db.execute('BEGIN')

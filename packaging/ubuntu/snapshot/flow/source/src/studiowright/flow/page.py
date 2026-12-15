@@ -403,6 +403,7 @@ class FlowPage:
         #: Flow's display names of media, where known (uploads keep their file name), so
         #: the prompt box's picker can find them by search instead of scrolling the grid.
         self.names: dict[str, str] = {}
+        self.recovered_images: dict[str, bytes] = {}
         #: Where media sit in the newest-first grid (0 top, 1 bottom), where known.
         self.positions: dict[str, float] = {}
         #: Flow's credit balance after the last video submit, when its reply says.
@@ -1111,12 +1112,16 @@ class FlowPage:
                     raise SubmissionRejectedUnusual(str(exc), reply=exc, http_status=status) from exc
                 _raise_for_refusal(exc, status)
                 raise
-            except be.MissingReply as exc:
-                raise FlowError(f"unreadable image reply (HTTP {status})") from exc
-            results = replies.image_results(payload)
-            if not results:
-                raise GenerationRefused("Flow answered without any image")
-            return results
+            except be.MissingReply:
+                watch.unreadable.append(IMAGE_RPC)
+            else:
+                results = replies.image_results(payload)
+                if results:
+                    return results
+                if not payload:
+                    raise GenerationRefused("Flow answered without any image")
+                # Response format changed. Look up the original, never submit again.
+                watch.unreadable.append(IMAGE_RPC)
         why = (
             "Flow's image reply could not be read"
             if watch.unreadable
@@ -1125,16 +1130,93 @@ class FlowPage:
         log.warning("%s; looking for the new image in the project", why)
         record_recovery('original_image_result_lookup')
         async with self.foreground_interaction():
-            found = replies.new_media(before, await self.list_media(), submitted - CLOCK_SLACK_S, count)
+            return await self.recover_project_images(prompt, before, submitted, time.time(), count, why)
+
+    async def recover_project_images(self, prompt, before, submitted, until, count, why):
+        """Read an existing result only. No prompt input, generation or retry here."""
+        captured = {}
+        def observe(response):
+            if response.request.resource_type == "image" and response.status == 200:
+                captured[response.url] = response
+
+        self.page.on("response", observe)
+        try:
+            async with ReplyWatch(self.page, [LIST_RPC]) as watch:
+                await self.page.goto(self.url, wait_until="domcontentloaded")
+                await self.page.locator(s.READY).first.wait_for(timeout=20000)
+                deadline = time.monotonic() + 15
+                while not watch.bodies and not watch.unreadable and time.monotonic() < deadline:
+                    await watch.wait(.5)
+            matches = {}
+            for _, _, text in watch.bodies:
+                try:
+                    payload = be.parse_reply(text, LIST_RPC)
+                except (be.RpcError, be.MissingReply):
+                    continue
+                matches.update(replies.matching_images(payload, self.project_id, prompt, before,
+                                                      submitted - CLOCK_SLACK_S, until + CLOCK_SLACK_S))
+            if not matches or len(matches) != count:
+                raise FlowError(f"{why}, cannot uniquely match project images, do not resubmit")
+            # Capture all grid images before navigating to any legacy edit view.
+            for item in matches.values():
+                try:
+                    data = await self._grid_image_bytes(item, captured)
+                except (PlaywrightError, OSError, ValueError, asyncio.TimeoutError):
+                    data = None
+                if data:
+                    self.recovered_images[item.media_id] = data
             results = []
-            for item in found:
-                urls = await self.edit_view_urls(item.media_id)
-                if "image" in urls:
-                    results.append(replies.ImageResult(item.media_id, urls["image"], recovered=True))
-            await self.reload()
-        if not results:
-            raise FlowError(f"{why}, and no new image is in the project")
-        return results
+            for item in matches.values():
+                if item.media_id in self.recovered_images:
+                    results.append(item)
+                    continue
+                urls = await self.edit_view_urls(item.media_id, workflow_id=item.workflow_id)
+                if not urls.get("image"):
+                    raise FlowError(f"{why}, matched image {item.media_id} but download unavailable, do not resubmit")
+                results.append(replies.ImageResult(item.media_id, urls["image"], item.width, item.height,
+                                                   item.workflow_id, recovered=True))
+            record_recovery("original_image_result_matched", count=len(results))
+            return results
+        finally:
+            self.page.remove_listener("response", observe)
+            if self.page.url != self.url:
+                with contextlib.suppress(FlowError, PlaywrightError):
+                    await self.reload()
+
+    async def _grid_image_bytes(self, item, captured):
+        from io import BytesIO
+        from PIL import Image
+
+        if not item.width or not item.height or item.width * item.height > 40000000:
+            return None
+        tile = self.page.locator(f"{s.IMAGE_TILE} {s.media_image(item.media_id)}")
+        await tile.first.wait_for(state="visible", timeout=6000)
+        if await tile.count() != 1:
+            return None
+        src, width, height = await asyncio.wait_for(tile.evaluate(
+            "async e=>{await e.decode();return [e.currentSrc,e.naturalWidth,e.naturalHeight]}"), 8)
+        url = urlsplit(src)
+        if ((width, height) != (item.width, item.height) or url.scheme != "https"
+                or url.netloc != "flow.google.com" or not url.path.startswith("/asb/")):
+            return None
+        response = captured.get(src)
+        if response:
+            data = await asyncio.wait_for(response.body(), 12)
+        else:
+            response = await self.page.context.request.get(src, timeout=12000, max_redirects=0)
+            try:
+                if response.status != 200:
+                    return None
+                data = await response.body()
+            finally:
+                await response.dispose()
+        if len(data) > 30 * 1024 * 1024:
+            return None
+        with Image.open(BytesIO(data)) as image:
+            if image.format not in ("PNG", "JPEG", "WEBP") or image.size != (width, height):
+                return None
+            image.load()
+        return data
 
     async def grid_media_ids(self) -> set[str]:
         """The media ids of the tiles the grid shows now (the newest, near the top)."""
@@ -1576,6 +1658,8 @@ def suffix_for(body_start: bytes, default: str) -> str:
         return ".png"
     if body_start[:2] == b"\xff\xd8":
         return ".jpg"
+    if body_start[:4] == b"RIFF" and body_start[8:12] == b"WEBP":
+        return ".webp"
     if body_start[4:8] == b"ftyp":
         return ".mp4"
     return default

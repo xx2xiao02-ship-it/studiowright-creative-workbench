@@ -269,6 +269,26 @@ def project_media(payload: Any, project_id: str) -> list[MediaItem]:
     return sorted(items.values(), key=lambda item: item.created or 0.0, reverse=True)
 
 
+def matching_images(payload: Any, project: str, prompt: str, before: set[str],
+                    since: float, until: float) -> dict[str, ImageResult]:
+    """Only trust the prompt on the same media record, never a project-wide text hit."""
+    candidates = {item.media_id for item in project_media(payload, project)
+                  if item.kind == "image" and item.media_id not in before
+                  and item.created is not None and since <= item.created <= until}
+    matches = {}
+    for row in walk(payload):
+        if not (isinstance(row, list) and len(row) >= 7 and is_uuid(row[0])
+                and row[0] in candidates and row[1] == project and is_uuid(row[2])
+                and isinstance(row[6], list) and row[6] and isinstance(row[6][0], list)
+                and len(row[6][0]) > 7 and row[6][0][7] == prompt and prompt):
+            continue
+        sizes = {(v[0], v[1]) for v in walk(row[6]) if isinstance(v, list) and len(v) == 2
+                 and all(type(n) is int and 128 <= n <= 16384 for n in v)}
+        width, height = next(iter(sizes)) if len(sizes) == 1 else (None, None)
+        matches[row[0]] = ImageResult(row[0], "", width, height, row[2], recovered=True)
+    return matches
+
+
 def new_media(
     before: set[str],
     listed: Sequence[MediaItem],

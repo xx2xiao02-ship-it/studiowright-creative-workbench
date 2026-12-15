@@ -9,7 +9,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 
 SNAPSHOT = Path(__file__).resolve().parents[1] / 'packaging/ubuntu/snapshot'
@@ -33,6 +33,106 @@ def flow_modules():
 
 
 class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
+    def test_recovery_requires_same_project_time_prompt_and_new_image(self):
+        with flow_modules():
+            from studiowright.flow.replies import matching_images
+            project, mid, wf, gen = [str(uuid.uuid4()) for _ in range(4)]
+            media = [mid, project, wf, None, None, None, [[[1376, 768]] + [None]*6 + ['rain']]]
+            payload = [[wf, None, None, ['title', [1797335518, 0], None, None, mid, gen], project], media]
+            def match(prompt='rain', before=None, since=1797335500):
+                return matching_images(payload, project, prompt, before or set(), since, 1797335800)
+            self.assertEqual(match()[mid].width, 1376)
+            self.assertFalse(match(before={mid}))
+            self.assertFalse(match(since=1797335555))
+            self.assertFalse(match(prompt='rai'))
+            media[1] = str(uuid.uuid4())
+            self.assertFalse(match())
+            media[1] = project
+            payload[0][3][5] = None
+            self.assertFalse(match())
+
+    async def test_timeout_recovers_original_once_or_stops_on_ambiguity(self):
+        with flow_modules():
+            from studiowright.flow import page as mod
+            from studiowright.studio import Studio
+            from PIL import Image
+            import io
+            from contextlib import nullcontext
+            buf = io.BytesIO()
+            Image.new('RGB', (256, 256)).save(buf, 'WEBP')
+            raw = buf.getvalue()
+            for count in (0, 1, 2):
+                project = str(uuid.uuid4())
+                page = Mock(goto=AsyncMock())
+                flow = mod.FlowPage(page, project)
+                page.url = flow.url
+                flow.grid_media_ids = AsyncMock(return_value=set())
+                flow.foreground_interaction = lambda: nullcontext()
+                flow._type_and_submit = AsyncMock()
+                flow.edit_view_urls = AsyncMock(return_value={})
+                tile = page.locator.return_value
+                tile.first.wait_for = AsyncMock()
+                tile.count = AsyncMock(return_value=1)
+                tile.evaluate = AsyncMock(return_value=('https://flow.google.com/asb/abc', 256, 256))
+                response = SimpleNamespace(status=200, body=AsyncMock(return_value=raw), dispose=AsyncMock())
+                page.context.request.get = AsyncMock(return_value=response)
+                watcher = MagicMock()
+                watcher.__aenter__.return_value = SimpleNamespace(bodies=[], unreadable=[])
+                listing = MagicMock()
+                listing.__aenter__.return_value = SimpleNamespace(bodies=[('list', 200, 'data')], unreadable=[])
+                matches = {}
+                for _ in range(count):
+                    mid = str(uuid.uuid4())
+                    matches[mid] = mod.replies.ImageResult(mid, '', 256, 256, recovered=True)
+                with patch.object(mod, 'ReplyWatch', side_effect=[watcher, listing]), \
+                        patch.object(mod.be, 'parse_reply', return_value=[]), \
+                        patch.object(mod.replies, 'matching_images', return_value=matches):
+                    if count != 1:
+                        with self.assertRaisesRegex(mod.FlowError, 'do not resubmit'):
+                            await flow.generate_images('rain', timeout_s=0)
+                    else:
+                        result = await flow.generate_images('rain', timeout_s=0)
+                        self.assertEqual(result[0].media_id, mid)
+                        with tempfile.TemporaryDirectory() as directory:
+                            files = await Studio._download_all(Mock(), flow, [(mid, '', None)],
+                                                               Path(directory), 'shot', '.jpg')
+                            self.assertEqual(Path(files[0]).read_bytes(), raw)
+                            self.assertEqual(Path(files[0]).suffix, '.webp')
+                        tile.evaluate.return_value = ('https://flow.google.com/asb/abc', 128, 128)
+                        self.assertIsNone(await flow._grid_image_bytes(result[0], {}))
+                flow._type_and_submit.assert_awaited_once()
+                flow.edit_view_urls.assert_not_awaited()
+                page.remove_listener.assert_called_once()
+
+    def test_timeout_receipt_is_reconciled_once_without_new_attempt(self):
+        import hashlib
+        with flow_modules() as runtime, tempfile.TemporaryDirectory() as directory:
+            store = runtime.Store(Path(directory) / 'console-data')
+            params = dict(prompt='rain', count=1)
+            task = store.create_task('profile', 'project', 'image', params, 'key', auto_retry=False)
+            tid = task['id']
+            with store.connect() as db:
+                db.execute("UPDATE tasks SET status='running' WHERE id=?", (tid,))
+            db.close()
+            job = dict(job_id='job', project_id='project', stage='submitting', status='failed',
+                       media_ids=[], files=[])
+            store.finish(tid, dict(source_jobs=[job]), 'no image reply within 240 s', 'not_safe_to_repeat')
+            mid = str(uuid.uuid4())
+            path = Path(directory) / 'output' / tid / (mid + '.webp')
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'verified')
+            def attach(prompt):
+                store.reconcile_image_timeout(tid, 'job', 'profile', 'project', prompt, mid, path,
+                                              hashlib.sha256(path.read_bytes()).hexdigest())
+            with self.assertRaises(ValueError):
+                attach('wrong')
+            attach('rain')
+            with self.assertRaises(ValueError):
+                attach('rain')
+            self.assertEqual(store.task(tid)['status'], 'succeeded')
+            self.assertEqual(len(store.retry_detail(tid)['attempts']), 1)
+            self.assertEqual(store.create_task('profile', 'project', 'image', params, 'key')['id'], tid)
+
     def test_live_omni_menu(self):
         with flow_modules():
             from studiowright.flow.options import DURATIONS, VideoModel, VideoOptions, OptionError
