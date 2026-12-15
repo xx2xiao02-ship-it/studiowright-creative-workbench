@@ -52,8 +52,12 @@ def composer_expression(email):
           .some(e=>(e.textContent||'').trim() || (e.innerText||'').trim()) ||
           !!document.querySelector('flow-prompt-box button.chip-container img,flow-prompt-box .mention-chip,flow-base-prompt-box button.chip-container img,flow-base-prompt-box .mention-chip') ||
           [...document.querySelectorAll('input[type=file]')].some(e=>e.files?.length),
+        // A costly preset replaces the arrow with a credit warning. This only proves
+        // editor presence. The worker still checks the requested settings before submit.
         editor:boxes.filter(e=>visible(e) && e.getAttribute('aria-disabled')!=='true').length===1 &&
-          [...document.querySelectorAll('flow-prompt-box button mat-icon')].some(i=>i.textContent.trim()==='arrow_forward'&&visible(i))};
+          ([...document.querySelectorAll('flow-prompt-box button mat-icon')].some(i=>i.textContent.trim()==='arrow_forward'&&visible(i)) ||
+           [...document.querySelectorAll('flow-prompt-box button.prompt-warning-button')].some(e=>visible(e) &&
+             [...e.closest('flow-prompt-box').querySelectorAll('button.settings-trigger-button')].some(visible)))};
     })()""".replace('FLOW_HOME_URLS', json.dumps(FLOW_HOME_URLS)).replace('EXPECTED', json.dumps(email.lower()))
 
 

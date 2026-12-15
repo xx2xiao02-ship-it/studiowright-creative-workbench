@@ -35,6 +35,14 @@ class FlowOverlayReload(unittest.IsolatedAsyncioTestCase):
                     await page.evaluate("()=>{const e=document.querySelector('.ProseMirror');" + change + "}")
                     state = await page.evaluate(readiness.composer_expression('test@example.org'))
                     self.assertEqual(bool(recovery.idle_flow_home(state)), not change, change)
+                await page.goto(PROJECT)
+                for button, verdict in (('prompt-warning-button', 'ok'), ('other', 'editor')):
+                    await page.evaluate('''name=>{document.body.innerHTML =
+                      '<flow-prompt-box><div contenteditable="true"><p><br></p></div>' +
+                      '<button class="settings-trigger-button">720p</button>' +
+                      '<button class="'+name+'">info</button></flow-prompt-box>'}''', button)
+                    state = await page.evaluate(readiness.composer_expression('test@example.org'))
+                    self.assertEqual(readiness.page_verdict(state), verdict)
             finally:
                 await browser.close()
 
