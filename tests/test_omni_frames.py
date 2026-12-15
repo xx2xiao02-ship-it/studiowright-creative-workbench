@@ -12,6 +12,12 @@ class OmniFrameContract(unittest.TestCase):
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             start, end = str(uuid.uuid4()), str(uuid.uuid4())
+            refs = dict(model='omni-flash-2', mode='ingredients', reference_ids=[start, end])
+            self.assertEqual(module.task_reference_ids('video', refs), [start, end])
+            with self.assertRaises(ValueError):
+                module.task_reference_ids('video', dict(refs, model='veo-lite'))
+            with self.assertRaises(ValueError):
+                module.task_reference_ids('video', dict(refs, reference_ids=[start, start]))
             for model in ['omni-flash', 'omni-flash-2']:
                 with self.subTest(service=index, model=model):
                     params = dict(model=model, mode='frames', start_reference_id=start)

@@ -395,10 +395,9 @@ print(call("/api/real-pool/flow", payload, rid))
 
 | 界面名称 | API 的 `params.model` | 支持的 `params.duration`（秒） |
 | --- | --- | --- |
-| Omni 1.1 Flash | `omni-flash-1.1` | 4、6、8、10 |
 | Omni 1.2 Flash | `omni-flash-1.2` | 3～15 的任意整数 |
 
-新调用推荐使用带版本号的 ID。旧 ID `omni-flash` 和 `omni-flash-2` 仍可调用，模型快照也可能沿用旧 ID。
+推荐使用 `omni-flash-1.2`，兼容 `omni-flash-2`。新版菜单未提供 Omni 1.1。请将旧请求中的 `omni-flash` 或 `omni-flash-1.1` 更新为 1.2，并核对积分上限。系统不会静默替换指定版本。
 
 **Omni 1.2 Flash · 15 秒纯文字生成（实际提交，可能消耗积分）**
 
@@ -422,8 +421,8 @@ print(call("/api/real-pool/flow", payload, rid))
 | 模式 | 在 params 中添加 |
 | --- | --- |
 | 图生图 | `model: "nano-banana-3"`（或其他可用图片模型）、`mode: "image-to-image"` 和 `reference_ids`（图片编号数组） |
-| Veo / Omni 1.1、1.2 首帧或首尾帧 | `mode: "frames"`、`start_reference_id`，可选 `end_reference_id`（图片编号） |
-| Omni 1.1 Flash 混合参考 | `model: "omni-flash-1.1"`、`mode: "ingredients"` 和 `reference_ids`（图片、MP4 编号数组） |
+| Omni 1.2 首帧或首尾帧 | `mode: "frames"`、`start_reference_id`，可选 `end_reference_id`（图片编号） |
+| Omni 1.2 Flash 混合参考 | `model: "omni-flash-1.2"`、`mode: "ingredients"` 和 `reference_ids`（图片、MP4 编号数组） |
 
 参考文件支持 JPG、PNG、WebP 和上述模式允许的 MP4，不接收独立音频。单文件最多 8 MiB、合计 64 MiB，编号 24 小时有效。只校验时发送 `POST /api/real-pool/flow-validate` 并设 `confirm: false`，返回 `valid`、`submitted: false` 和 `reference_count`。
 

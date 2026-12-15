@@ -43,7 +43,7 @@ from studiowright.store import Store
 from studiowright.studio import ImageRequest, Studio, VideoRequest
 
 IMAGE_MODELS = [m.value for m in ImageModel]
-VIDEO_MODELS = [m.value for m in VideoModel]
+VIDEO_MODELS = [m.value for m in VideoModel if m.offered]
 ASPECTS = [a.value for a in Aspect]
 
 
@@ -359,7 +359,7 @@ def image(
 @click.option(
     "--model",
     type=click.Choice(VIDEO_MODELS),
-    default=VideoModel.OMNI_FLASH.value,
+    default=VideoModel.OMNI_FLASH_2.value,
     show_default=True,
 )
 @click.option(

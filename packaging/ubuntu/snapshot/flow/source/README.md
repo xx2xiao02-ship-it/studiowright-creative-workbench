@@ -352,7 +352,7 @@ sw image "PROMPT" [--model nano-banana-2.1|nano-banana-pro|nano-banana-2-lite]
                   [--aspect 16:9|4:3|1:1|3:4|9:16] [--count 1-4] [--ref FILE_OR_ID ...]
                   [--size 1K|2K|4K] [--project ID] [--out DIR] [--json]
 
-sw video "PROMPT" [--model omni-flash|veo-lite|veo-fast|veo-quality] [--mode frames|ingredients]
+sw video "PROMPT" [--model omni-flash-2] [--mode frames|ingredients]
                   [--start FILE_OR_ID] [--end FILE_OR_ID] [--ref FILE_OR_ID ...]
                   [--aspect 16:9|9:16] [--resolution 360p|720p] [--duration 4|6|8|10]
                   [--size 720p|1080p|4K|270p] [--max-credits N] [--dry-run] [--json]

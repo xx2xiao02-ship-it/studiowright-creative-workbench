@@ -70,8 +70,8 @@ class VideoModel(Enum):
 
     @property
     def offered(self) -> bool:
-        """Only the two Omni Flash tiers are offered; Veo stays page-only."""
-        return self in (VideoModel.OMNI_FLASH, VideoModel.OMNI_FLASH_2)
+        """Only Omni 1.2 is active in the public catalog; retain older IDs for history."""
+        return self is VideoModel.OMNI_FLASH_2
 
 
 class Aspect(Enum):
@@ -120,7 +120,7 @@ class VideoMode(Enum):
 
 
 RESOLUTIONS = ("360p", "720p")
-DURATIONS = (4, 6, 8, 10)
+DURATIONS = tuple(range(3, 16))
 COUNTS = (1, 2, 3, 4)
 
 
@@ -168,7 +168,7 @@ class ImageOptions:
 
 @dataclass(frozen=True)
 class VideoOptions:
-    model: VideoModel = VideoModel.OMNI_FLASH
+    model: VideoModel = VideoModel.OMNI_FLASH_2
     mode: VideoMode = VideoMode.FRAMES
     aspect: Aspect = Aspect.LANDSCAPE
     resolution: str | None = "720p"
@@ -178,7 +178,7 @@ class VideoOptions:
     @classmethod
     def build(
         cls,
-        model: VideoModel | str = VideoModel.OMNI_FLASH,
+        model: VideoModel | str = VideoModel.OMNI_FLASH_2,
         mode: VideoMode | str = VideoMode.FRAMES,
         aspect: Aspect | str = Aspect.LANDSCAPE,
         resolution: str | None = "720p",
@@ -186,6 +186,8 @@ class VideoOptions:
         count: int = 1,
     ) -> VideoOptions:
         model_ = _parse_enum(VideoModel, model)
+        if model_ is VideoModel.OMNI_FLASH:
+            raise OptionError("当前 Flow 菜单未提供 Omni 1.1 Flash，请选择 Omni 1.2 Flash。")
         aspect_ = _parse_enum(Aspect, aspect)
         if aspect_ not in VIDEO_ASPECTS:
             raise OptionError(f"video aspect must be 16:9 or 9:16, got {aspect_.value}")
@@ -198,8 +200,8 @@ class VideoOptions:
             if span:
                 if not isinstance(duration, int) or not span[0] <= duration <= span[1]:
                     raise OptionError(f"duration must be within {span[0]}..{span[1]} s for {model_.label}, got {duration}")
-            elif duration not in DURATIONS:
-                raise OptionError(f"duration must be one of {DURATIONS} s, got {duration}")
+            elif duration not in (4, 6, 8, 10):
+                raise OptionError(f"duration must be one of (4, 6, 8, 10) s, got {duration}")
         else:
             resolution, duration = None, None
         return cls(model_, _parse_enum(VideoMode, mode), aspect_, resolution, duration, count)

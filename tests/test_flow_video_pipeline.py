@@ -33,6 +33,36 @@ def flow_modules():
 
 
 class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
+    def test_live_omni_menu(self):
+        with flow_modules():
+            from studiowright.flow.options import DURATIONS, VideoModel, VideoOptions, OptionError
+
+            self.assertEqual([m for m in VideoModel if m.offered], [VideoModel.OMNI_FLASH_2])
+            self.assertEqual(VideoOptions().model, VideoModel.OMNI_FLASH_2)
+            self.assertEqual(DURATIONS, tuple(range(3, 16)))
+            for seconds in DURATIONS:
+                self.assertEqual(VideoOptions.build(duration=seconds).model, VideoModel.OMNI_FLASH_2)
+            for args in (dict(duration=2), dict(duration=16), dict(model='omni-flash')):
+                with self.assertRaises(OptionError):
+                    VideoOptions.build(**args)
+
+    async def test_reference_confirmation_is_optional(self):
+        with flow_modules():
+            from studiowright.flow.page import FlowPage, PlaywrightTimeout
+
+            for mode in ('direct', 'confirm', 'detached'):
+                control = Mock(count=AsyncMock(return_value=1), is_enabled=AsyncMock(return_value=True),
+                               click=AsyncMock(), wait_for=AsyncMock(), fill=AsyncMock())
+                control.first = control
+                control.filter.return_value = control
+                if mode == 'detached':
+                    control.click.side_effect = [None, None, PlaywrightTimeout('closed')]
+                target = SimpleNamespace(page=Mock(), names={'asset': 'unique.png'},
+                    attachments=AsyncMock(side_effect=[1, 2] if mode == 'direct' else [1, 1, 2]))
+                target.page.locator.return_value = control
+                self.assertTrue(await FlowPage._pick_by_name(target, 'asset'))
+                self.assertEqual(control.click.await_count, 2 if mode == 'direct' else 3)
+
     async def test_tail_picker_handles_direct_bind_confirmation_and_disappearing_button(self):
         with flow_modules():
             from playwright.async_api import TimeoutError as PlaywrightTimeout

@@ -31,7 +31,8 @@ def reference_ids(value):
 
 
 def reference_mode(kind, model, mode, ids):
-    if (kind, mode) != ('image', 'image-to-image') and (kind, model, mode) != ('video', 'omni-flash', 'ingredients'):
+    if (kind, mode) != ('image', 'image-to-image') and not (
+            kind == 'video' and mode == 'ingredients' and model in ('omni-flash', 'omni-flash-2')):
         raise ValueError('参考图仅支持图生图或 Omni Flash 多参考模式。')
     return reference_ids(ids)
 

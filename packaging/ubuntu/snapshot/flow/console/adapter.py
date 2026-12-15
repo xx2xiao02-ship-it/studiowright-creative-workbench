@@ -433,7 +433,7 @@ class FakeAdapter:
         self.models = {
             "image": image_models(),
             "video": [
-                {"id": "omni-flash", "label": "Omni 1.1 Flash"},
+                {"id": "omni-flash-2", "label": "Omni 1.2 Flash"},
                 {"id": "veo-lite", "label": "Veo 3.1 - Lite"},
                 {"id": "veo-fast", "label": "Veo 3.1 - Fast"},
                 {"id": "veo-quality", "label": "Veo 3.1 - Quality"},

@@ -77,8 +77,8 @@ async def flow_options() -> dict[str, Any]:
             "counts": list(COUNTS),
         },
         "video": {
-            "models": [m.value for m in VideoModel],
-            "default_model": VideoModel.OMNI_FLASH.value,
+            "models": [m.value for m in VideoModel if m.offered],
+            "default_model": VideoModel.OMNI_FLASH_2.value,
             "modes": {
                 "frames": "optional start/end frames; text-only when none",
                 "ingredients": "up to several reference images",
@@ -128,7 +128,7 @@ async def flow_generate_image(
 @server.tool()
 async def flow_generate_video(
     prompt: str,
-    model: str = VideoModel.OMNI_FLASH.value,
+    model: str = VideoModel.OMNI_FLASH_2.value,
     mode: str = VideoMode.FRAMES.value,
     start: str | None = None,
     end: str | None = None,

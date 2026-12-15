@@ -889,14 +889,26 @@ class FlowPage:
         if await items.count() != 1:
             await self.page.keyboard.press("Escape")
             return False
-        await items.first.click()
-        add = self.page.locator(s.PICKER_ADD)
-        with contextlib.suppress(Exception):
-            await add.first.wait_for(state="visible", timeout=1500)
-        if await add.count():
-            await add.first.click()
-        log.info("attached %s (%s) from the picker", media_id, name)
-        return True
+        before = await self.attachments()
+        await items.first.click(timeout=5000)
+        add = self.page.locator(s.PICKER_ADD).filter(visible=True)
+        deadline = time.monotonic() + 8
+        confirmed = False
+        while time.monotonic() < deadline:
+            if await self.attachments() == before + 1:
+                log.info("attached %s (%s) from the picker", media_id, name)
+                return True
+            if not confirmed and await add.count() == 1:
+                try:
+                    if await add.is_enabled(timeout=500):
+                        await add.click(timeout=900)
+                        confirmed = True
+                except PlaywrightTimeout:
+                    # A direct bind can close the picker during the click.
+                    pass
+            await asyncio.sleep(0.12)
+        await self.page.keyboard.press("Escape")
+        raise FrameSelectionError('未确认参考素材已绑定，未提交生成。')
 
     async def _tile_menu(self, media_id: str, item_selector: str) -> None:
         img = await self._media_img(media_id)
