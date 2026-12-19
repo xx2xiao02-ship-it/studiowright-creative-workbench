@@ -3,6 +3,7 @@ MODELS={level:'gemini-3.8-flash-'+level for level in ('low','medium','high')}
 DEFAULT=MODELS['medium']
 FLASH_FAMILY='gemini-3.8-flash'
 NEON_FAMILY='gemini-4-neon'
+HELIUM_FAMILY='gemini-helium'
 HYDROGEN_FAMILY='gemini-4-hydrogen'
 CARBON_FAMILY='gemini-4-carbon'
 ARGON_FAMILY='gemini-4-argon'
@@ -14,6 +15,7 @@ STANDARD_LEVELS=('low','medium','high')
 THOUGHT_LEVELS=(*STANDARD_LEVELS,'xhigh')
 ADVANCED_FAMILIES={
     NEON_FAMILY: ('Gemini 4 Neon', 'high', THOUGHT_LEVELS),
+    HELIUM_FAMILY: ('Gemini Helium', 'high', THOUGHT_LEVELS),
     HYDROGEN_FAMILY: ('Gemini 4 Hydrogen', 'high', THOUGHT_LEVELS),
     CARBON_FAMILY: ('Gemini 4 Carbon', 'medium', STANDARD_LEVELS),
     ARGON_FAMILY: ('Gemini 4 Argon', 'medium', STANDARD_LEVELS),

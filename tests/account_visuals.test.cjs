@@ -43,6 +43,8 @@ test('Gemini history names stored models and thinking tiers without guessing mis
   const label = model => context.geminiRecordModelLabel(model);
   assert.equal(label('gemini-3.8-flash-medium'), 'Gemini 3.8 Flash · 中档');
   assert.equal(label('gemini-4-hydrogen-low'), 'Gemini 4 Hydrogen · 低档');
+  assert.equal(label('gemini-helium-xhigh'), 'Gemini Helium · 超高档');
+  assert.equal(label('gemini-helium'), 'Gemini Helium');
   assert.equal(label('gemini-4-neon-xhigh'), 'Gemini 4 Neon · 超高档');
   assert.equal(label('gemini-4-carbon-high'), 'Gemini 4 Carbon · 高档');
   assert.equal(label('gemini-4-carbon'), 'Gemini 4 Carbon');
@@ -74,12 +76,13 @@ test('automatic Gemini chats only offer models with an eligible account', () => 
   const flash = {id:'gemini-3.8-flash-medium', family:'gemini-3.8-flash', effort:'medium'};
   const hydrogen = {id:'gemini-4-hydrogen-medium', family:'gemini-4-hydrogen', effort:'medium'};
   const neon = {id:'gemini-4-neon-high', family:'gemini-4-neon', effort:'high'};
+  const helium = {id:'gemini-helium-high', family:'gemini-helium', effort:'high'};
   const opus = {id:'claude-opus-5-5-medium', family:'claude-opus-5-5', effort:'medium',quota_group:'partner'};
   const accounts = [
-    {key:'flow-account-ready', auto:true, gemini_model_options:[flash, hydrogen]},
+    {key:'flow-account-ready', auto:true, gemini_model_options:[flash, hydrogen, helium]},
     {key:'flow-account-duplicate', auto:true, gemini_model_options:[hydrogen]},
     {key:'flow-account-paused', auto:false, gemini_model_options:[neon]},
-    {key:'flow-account-limited', auto:false, partner:true, restriction:'quota_exhausted', gemini_model_options:[neon,opus]},
+    {key:'flow-account-limited', auto:false, partner:true, restriction:'quota_exhausted', gemini_model_options:[neon,helium,opus]},
     {key:'flow-account-unverified', auto:false, partner:false, gemini_model_options:[
       {...opus,id:'claude-opus-5-5-high',effort:'high'}
     ]}
@@ -89,8 +92,8 @@ test('automatic Gemini chats only offer models with an eligible account', () => 
     officialAccount: item => ({data:{advanced_quota_restriction:item.restriction}})});
   load('geminiChatModelChoices', context);
   const options = key => JSON.stringify(vm.runInContext(`geminiChatModelChoices('${key}', accounts).map(option => option.id)`, context));
-  assert.equal(options('auto'), JSON.stringify([hydrogen.id,opus.id]));
-  assert.equal(options('ready'), JSON.stringify([hydrogen.id]));
+  assert.equal(options('auto'), JSON.stringify([hydrogen.id,helium.id,opus.id]));
+  assert.equal(options('ready'), JSON.stringify([hydrogen.id,helium.id]));
   assert.equal(options('limited'), JSON.stringify([opus.id]));
 });
 
@@ -352,7 +355,7 @@ test('overview shows fresh Neon and Opus quotas from their own providers and enr
       advanced_pool: {
         total_accounts: 3,
         accounts: {
-          hydrogen: {...accounts.hydrogen,models:['gemini-4-hydrogen-medium','gemini-4-neon-high']},
+          hydrogen: {...accounts.hydrogen,models:['gemini-4-hydrogen-medium','gemini-4-neon-high','gemini-helium-high','gemini-helium-low']},
           neon: {...accounts.neon,models:['gemini-4-neon-high','claude-opus-5-5-high'],
             partner_quota:{five_hour:{remaining_percent:0},weekly:{remaining_percent:90}}},
           carbon: {...accounts.carbon,models:['gemini-4-carbon-medium','claude-opus-5-5-low'],
@@ -366,15 +369,16 @@ test('overview shows fresh Neon and Opus quotas from their own providers and enr
   for (const name of ['esc', 'savedQuotaValue', 'renderOfficialQuota']) load(name, context);
   vm.runInContext('renderOfficialQuota()', context);
   const cards = shared.innerHTML.split('</article>');
-  assert.equal(cards.length,3);
+  assert.equal(cards.length,4);
   assert.match(cards[0], /Gemini 4 Neon · 共享额度[^]*?aria-valuenow="87\.5"[^]*?>2 \/ 2 个账号已读/);
   assert.match(cards[0], /每周额度<\/span><strong>60%[^]*?>1 \/ 2 个账号已读/);
-  assert.match(cards[1], /Claude Opus 5\.5 · 共享额度[^]*?aria-valuenow="40"[^]*?>2 \/ 3 个账号已读/);
-  assert.match(cards[1], /每周额度<\/span><strong>90%[^]*?>1 \/ 3 个账号已读/);
+  assert.match(cards[1], /Gemini Helium · 共享额度[^]*?aria-valuenow="100"[^]*?>1 \/ 1 个账号已读/);
+  assert.match(cards[2], /Claude Opus 5\.5 · 共享额度[^]*?aria-valuenow="40"[^]*?>2 \/ 3 个账号已读/);
+  assert.match(cards[2], /每周额度<\/span><strong>90%[^]*?>1 \/ 3 个账号已读/);
   assert.match(breakdown.innerHTML, /账号额度明细/);
   context.officialQuotaReadFailed = true;
   vm.runInContext('renderOfficialQuota()', context);
-  assert.equal((shared.innerHTML.match(/<strong>待读取<\/strong>/g) || []).length, 4);
+  assert.equal((shared.innerHTML.match(/<strong>待读取<\/strong>/g) || []).length, 6);
   assert.doesNotMatch(shared.innerHTML, /aria-valuenow|个账号已读/);
 });
 

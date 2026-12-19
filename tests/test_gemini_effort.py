@@ -7,7 +7,7 @@ from threading import Thread
 from types import SimpleNamespace as S
 from unittest.mock import Mock,patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'packaging/ubuntu/snapshot/workbench'))
-from gemini_effort import resolve,DEFAULT,DEFAULT_TEXT_MODEL,NEON_FAMILY,HYDROGEN_FAMILY,CARBON_FAMILY,THOUGHT_LEVELS,text_model_options
+from gemini_effort import resolve,DEFAULT,DEFAULT_TEXT_MODEL,NEON_FAMILY,HELIUM_FAMILY,HYDROGEN_FAMILY,CARBON_FAMILY,THOUGHT_LEVELS,text_model_options
 from official_runtime import OfficialRuntime
 from official_pool import OfficialPool,account_quota_restriction
 from server import make_handler
@@ -214,7 +214,7 @@ class Effort(unittest.TestCase):
             self.assertEqual(resolve(effort=invalid),DEFAULT)
 
     def test_model_and_effort_resolve_and_only_configured_advanced_options_are_advertised(self):
-        for family in (NEON_FAMILY,HYDROGEN_FAMILY):
+        for family in (NEON_FAMILY,HELIUM_FAMILY,HYDROGEN_FAMILY):
             self.assertEqual(resolve(family),family+'-high')
             for effort in THOUGHT_LEVELS:
                 self.assertEqual(resolve(family,effort),family+'-'+effort)
@@ -227,6 +227,45 @@ class Effort(unittest.TestCase):
         self.assertEqual([row['id'] for row in text_model_options(configured)],[
             HYDROGEN_FAMILY+'-xhigh',
         ])
+
+    def test_helium_uses_official_ids_and_shared_gemini_quota(self):
+        self.assertEqual(resolve('gemini-helium'), 'gemini-helium-high')
+        self.assertEqual(DEFAULT_TEXT_MODEL, 'gemini-4-hydrogen-medium')
+        ids = ['gemini-helium-'+level for level in ('low','medium','high','xhigh')]
+        self.assertEqual([resolve(model) for model in ids],ids)
+        self.assertEqual(text_model_options(ids[3:]), [
+            {'id':ids[3],'family':'gemini-helium','label':'Gemini Helium','effort':'xhigh'}])
+        for invalid in ('gemini-4-helium','gemini-helium-minimal','gemini-helium-extra'):
+            with self.assertRaises(ValueError):
+                resolve(invalid)
+        quota={'status':'ok','checked_at':time.time(),'weekly':{'remaining_percent':0}}
+        self.assertEqual(account_quota_restriction(ids[2],quota,time.time()),'quota_exhausted')
+
+    @unittest.skipUnless(os.name=='posix','Workbench account pool requires Linux')
+    @patch('official_pool.reader_for')
+    def test_helium_exact_registration_dispatch_and_optional_fallback(self,reader_for):
+        a,b='a'*64,'b'*64
+        models={a:{DEFAULT_TEXT_MODEL}, b:{'gemini-helium-high'}}
+        reader_for.return_value.cached_accounts.return_value={}
+        with fixture_directory() as directory, closing(RealPool(directory,directory)) as pool:
+            official=pool.official
+            official.runtime=S(inventory=lambda:dict.fromkeys(models,True),text_models=lambda:models)
+            items=[{'key':'flow-account-'+key} for key in models]
+            catalog={r['model']:r['available_accounts'] for r in official.model_catalog(items)['models']}
+            self.assertEqual([catalog['gemini-helium-'+level] for level in THOUGHT_LEVELS],[0,0,1,0])
+            def request(**kwargs):
+                return official.generate('auto','fixture',str(uuid.uuid4()),items,public_request=True,
+                                         model='gemini-helium',**kwargs)[0]
+            with self.assertRaises(DispatchBusy):
+                request(effort='medium',fallback_model=False)
+            with self.assertRaisesRegex(ValueError,'仅支持 Hydrogen'):
+                request(image_analysis=True,attachments=[{'index':0,'extension':'jpg','sha256':'b'*64}])
+            result=request(fallback_model=False)
+            self.assertEqual((result['account_key'],result['model']),(b,'gemini-helium-high'))
+            self.assertNotIn('fallback',result)
+            fallback=request(effort='medium')
+            self.assertEqual((fallback['account_key'],fallback['model']),(a,DEFAULT_TEXT_MODEL))
+            self.assertTrue(fallback['fallback']['used'])
 
     def test_carbon_accepts_three_levels_and_advertises_only_enabled_levels(self):
         self.assertEqual(resolve(CARBON_FAMILY), CARBON_FAMILY+'-medium')

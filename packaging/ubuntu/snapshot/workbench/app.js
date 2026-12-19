@@ -649,12 +649,13 @@ let geminiRecordLoad = null;
 
 function geminiRecordModelLabel(model) {
   if (typeof model !== 'string' || !model.trim()) return '—';
-  const match = /^(gemini-3\.8-flash|gemini-4-(?:hydrogen|neon|carbon))(?:-(low|medium|high|xhigh))?$/.exec(model);
+  const match = /^(gemini-3\.8-flash|gemini-helium|gemini-4-(?:hydrogen|neon|carbon))(?:-(low|medium|high|xhigh))?$/.exec(model);
   if (!match) return model;
   const names = {
     'gemini-3.8-flash': 'Gemini 3.8 Flash',
     'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
     'gemini-4-neon': 'Gemini 4 Neon',
+    'gemini-helium': 'Gemini Helium',
     'gemini-4-carbon': 'Gemini 4 Carbon'
   };
   const effort = match[2] ? ' · ' + chatEffortLabels[match[2]] + '档' : '';
@@ -2625,7 +2626,8 @@ function accountAvatarMarkup(identity, modelOptions, membership) {
   const options = Array.isArray(modelOptions) ? modelOptions : [];
   const neon = options.some(option => option?.family === 'gemini-4-neon');
   const carbon = options.some(option => option?.family === 'gemini-4-carbon');
-  const models = [neon && 'Gemini 4 Neon', carbon && 'Gemini 4 Carbon'].filter(Boolean);
+  const helium = options.some(option => option?.family === 'gemini-helium');
+  const models = [neon && 'Gemini 4 Neon', helium && 'Gemini Helium', carbon && 'Gemini 4 Carbon'].filter(Boolean);
   const plan = /^Google AI (Pro|Ultra)$/.exec(membership)?.[1];
   const label = [plan && membership, models.length && `可用模型：${models.join('、')}`].filter(Boolean).join(' · ');
   const initial = esc(String(identity).slice(0, 1).toUpperCase());
@@ -3884,7 +3886,7 @@ function syncConversationControls(announce = false) {
   else if(choices.some(option=>option.id===hydrogenMedium)) modelSelect.value=hydrogenModel;
   const levels=choices.filter(option=>option.family===modelSelect.value);
   effortSelect.replaceChildren(...levels.map(option=>new Option(option.effort === null ? '固定' : chatEffortLabels[option.effort] || '原设置',option.id)));
-  const defaultEffort=modelSelect.value==='gemini-4-neon' ? 'high' : 'medium';
+  const defaultEffort=['gemini-4-neon','gemini-helium'].includes(modelSelect.value) ? 'high' : 'medium';
   effortSelect.value=levels.find(option=>option.id===previousEffort)?.id
     || levels.find(option=>option.id===item?.model)?.id
     || levels.find(option=>option.effort===defaultEffort)?.id
@@ -5532,6 +5534,7 @@ function renderOfficialQuota() {
   const advancedRows = Object.entries(data?.advanced_pool?.accounts || {});
   const groups = [
     {title:'Gemini 4 Neon', prefix:'gemini-4-neon-', note:'只统计开通 Neon 的账号，显示该账号的 Gemini 共享额度。'},
+    {title:'Gemini Helium', prefix:'gemini-helium-', note:'只统计开通 Helium 的账号。同一账号与 Neon 共用 Gemini 额度，不能相加。'},
     {title:'Claude Opus 5.5', prefix:'claude-opus-5-5-', partner:true, note:'只统计开通 Opus 5.5 的账号，显示该账号的 Claude / GPT 共享额度。'}
   ].map(group=>({...group, rows:advancedRows.filter(([,row])=>row.models?.some(model=>model.startsWith(group.prefix)))
     .map(([key,row])=>[key,group.partner ? {status:row.status,checked_at:row.checked_at,...row.partner_quota} : row])}));

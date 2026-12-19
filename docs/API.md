@@ -118,8 +118,11 @@ Gemini CLI 账号池默认总并发 50，可在操作台 Gemini 卡下设置 1�
 | 模型 | 可选 `effort` | 用途 |
 | --- | --- | --- |
 | `gemini-4-hydrogen` | `low`、`medium`、`high`、`xhigh` | 新请求主模型，参数全省略时使用 `medium` |
+| `gemini-helium` | `low`、`medium`、`high`、`xhigh` | 文字对话，指定此系列并省略档位时使用 `high` |
 | `gemini-4-neon` | `low`、`medium`、`high`、`xhigh` | 可显式选择的文字模型 |
 | `gemini-4-carbon` | `low`、`medium`、`high` | 可显式选择的文字模型，省略档位时用 `medium` |
+
+Helium 用于文字对话。完整型号为 `gemini-helium-low`、`gemini-helium-medium`、`gemini-helium-high`、`gemini-helium-xhigh`。只传 `model: "gemini-helium"` 使用高档。账号需在对应档位验证成功才会进入可用列表。 [官方档位说明](https://antigravity.google/docs/models/#gemini-helium)
 
 公共接口按账号池顺序选择开通对应型号、授权就绪且额度可用的账号。旧客户端用 Flash 型号发起新对话时，默认映射到同档 Hydrogen，回执的 `fallback.reason` 为 `model_retired`。若传 `fallback_model: false`，返回 HTTP 400。已绑定 Flash 的历史对话可查看，继续工作需新建 Hydrogen 对话。
 
@@ -176,6 +179,7 @@ print(call("/api/real-pool/chat", {
 
 | 任务特征 | 先选 | 下一步 |
 | --- | --- | --- |
+| 批量整理分镜、提取字段、按模板改写 | Gemini Helium 低档或中档 | 先抽查镜号、数量及约束。需要合并多项限制时用高档，难点再用超高档。 |
 | 结果好抽查，输入已经齐全 | Gemini 4 Hydrogen 低档 | 账号只开中档时用 Gemini 4 Hydrogen 中档。另接 Google API 做大批量时，可小样验证 3.5 Flash-Lite 的 `minimal` 档。 |
 | 要综合多篇资料、图片细节或已有分镜 | Gemini 4 Hydrogen 中档 | 输入完整但仍漏关系、因果或约束时，用 Gemini 4 Hydrogen 高档复核。 |
 | 要定方案，错了会重拍、重生成或影响发布 | Gemini 4 Neon 中档或高档 | 普通分镜、方案比较用中档。复杂场景调度、重要结论与终审用高档。 |
@@ -263,9 +267,9 @@ print(call("/api/real-pool/chat", {
 
 ### 算力中心选型与计费
 
-算力中心 API 可显式选择 Gemini 4 Hydrogen、Gemini 4 Neon 或 Gemini 4 Carbon 的文字模型。实际档位取决于账号已开通的选项。可使用 `gemini-4-hydrogen-low`、`gemini-4-neon-high` 或 `gemini-4-carbon-high` 等完整模型 ID。同时传 `effort` 时须与型号一致。首轮省略模型和档位使用 Gemini 4 Hydrogen 中档。没有已开通 Gemini 4 Hydrogen 低档的账号时，可选择 Gemini 4 Hydrogen 中档。切换模型系列要新建对话。
+算力中心 API 可显式选择 Gemini Helium、Gemini 4 Hydrogen、Gemini 4 Neon 或 Gemini 4 Carbon 等文字模型。实际档位取决于账号已开通的选项。可使用 `gemini-4-hydrogen-low`、`gemini-4-neon-high` 或 `gemini-4-carbon-high` 等完整模型 ID。同时传 `effort` 时须与型号一致。首轮省略模型和档位使用 Gemini 4 Hydrogen 中档。没有已开通 Gemini 4 Hydrogen 低档的账号时，可选择 Gemini 4 Hydrogen 中档。切换模型系列要新建对话。
 
-识图与视频抽帧使用同一个识别接口，支持 `effort` 和 `fallback_model`。识图默认使用 Hydrogen 中档。自动选账号时可显式指定另一个 Hydrogen 档位作为保底。Gemini 4 Neon 和 Gemini 4 Carbon 的文字请求可传整理好的识别结果、镜头笔记或转写。现有识图接口不接收 `model`。新闻搜索先由外部工具获取原文，再交给算力中心整理。
+识图与视频抽帧使用同一个识别接口，支持 `effort` 和 `fallback_model`。识图默认使用 Hydrogen 中档。自动选账号时可显式指定另一个 Hydrogen 档位作为保底。Gemini Helium、Gemini 4 Neon 和 Gemini 4 Carbon 的文字请求可传整理好的识别结果、镜头笔记或转写。现有识图接口不接收 `model`。新闻搜索先由外部工具获取原文，再交给算力中心整理。
 
 算力中心 CLI 使用账号的 Gemini Models 共享额度。下表是 Google Gemini 付费 API 标准价，单位为美元／百万 token，输出含思考用量。搜索调用、缓存和批处理另计。
 
@@ -273,6 +277,7 @@ print(call("/api/real-pool/chat", {
 | --- | --- | --- | --- |
 | Gemini 3.5 Flash-Lite | $0.30 | $2.50 | 另接 Google Gemini API，用于高频简单处理。 |
 | Gemini 3.8 Flash | $0.75 | $3.75 | 到 2026 年 12 月 31 日，2027 年起输入 $1.50、输出 $7.50。 |
+| Gemini Helium | $1.50 | $7.50 | 批量文本整理与结构化提取。[官方价格](https://aistudio.google.com/docs/pricing#gemini-helium) |
 | Gemini 4 Hydrogen | $1.50 | $7.50 | 算力中心常规主力。 |
 | Gemini 4 Neon | $3.00 | $15.00 | 复杂编导、判断和复核。 |
 | Gemini 4 Carbon | $2.00 | $10.00 | 到 2026 年 11 月 30 日，12 月 1 日起输入 $4.00、输出 $20.00。 |
@@ -283,9 +288,35 @@ print(call("/api/real-pool/chat", {
 
 算力中心按 CLI 实际消耗观察账号的 5 小时与每周共享额度，并记录完成量。测试期间若有其他任务并行或发生额度刷新，额度变化难以归到单一模型。
 
-另接 Google 付费 API 时，输入与输出按用量计算，输出用量包含思考。假设 1,000 单，每单固定 10,000 输入 token 与 500 计费输出 token，Gemini 4 Hydrogen 约 $18.75，Gemini 4 Neon 约 $37.50，Gemini 3.8 Flash 促销价约 $9.38，Gemini 4 Carbon 促销价约 $25.00、之后约 $50.00。示例按标准档估算，搜索、缓存、批处理和实际思考用量会影响费用。
+另接 Google 付费 API 时，输入与输出按用量计算，输出用量包含思考。假设 1,000 单，每单固定 10,000 输入 token 与 500 计费输出 token，Gemini Helium 和 Gemini 4 Hydrogen 各约 $18.75，Gemini 4 Neon 约 $37.50，Gemini 3.8 Flash 促销价约 $9.38，Gemini 4 Carbon 促销价约 $25.00、之后约 $50.00。示例按标准档估算，搜索、缓存、批处理和实际思考用量会影响费用。
 
 每条验收通过的成本等于首轮调用、后续复跑和人工返工的费用之和除以通过数量。定期抽查低档结果，有明显漏项时只升档复核相关任务。
+
+### 指定 Gemini Helium 高档的文字请求
+
+使用上文的 Python 公共准备。首轮传 `fallback_model: false` 可锁定型号，此时回执可能没有 `fallback` 字段。允许保底时，若首轮发送前 Helium 不可用，系统可改用同档 Hydrogen。以最终回执的 `model` 为准。若状态为 `unknown`，保留请求编号，避免重复提交。
+
+```python
+target = "gemini-helium-high"
+catalog = call("/api/gemini/models")
+entry = next((r for r in catalog["models"] if r["model"] == target), None)
+if catalog["dispatch_paused"] or not entry or not entry["available_accounts"]:
+    raise RuntimeError("Helium 高档暂不可用，请检查账号的型号验证和额度。")
+
+chat = call("/api/conversations", {"title": "Helium 分镜整理"})
+rid = str(uuid4())
+print("请求编号", rid, flush=True)
+call("/api/real-pool/chat", {
+    "conversation_id": chat["id"], "model": target, "fallback_model": False,
+    "prompt": "将以下镜头整理成主体、动作、景别三列。镜头一，近景，女孩翻开书。"
+}, rid)
+
+# 如仍在排队或执行，只需用原 rid 重复以下查询。
+result = call(f"/api/real-pool/requests/{rid}")
+print(result["status"], result.get("model"))
+if result["status"] == "completed" and result.get("model") == target:
+    print(result["response"])
+```
 
 ### 指定 Gemini 4 Neon 高档的文字请求
 

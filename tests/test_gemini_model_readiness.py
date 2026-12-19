@@ -127,18 +127,20 @@ class OfficialModelDiscovery(unittest.TestCase):
             requests.append((method,params))
             if method=='initialize': return {}
             family=params.get('value','gemini-4-hydrogen')
-            levels=['low','medium'] if family.endswith('hydrogen') else ['high']
+            levels={'gemini-4-hydrogen':['low','medium'],'gemini-helium':['low','xhigh']}.get(family,['high'])
             return {'sessionId':'in-memory',
                     '_meta':{'antigravity':{'tier':{'id':'g1-pro-tier','upgradeUri':'private'}}},
                     'configOptions':[
                         {'category':'model','id':'model','currentValue':family,
                          'options':[{'value':'gemini-4-hydrogen'},{'value':'gemini-4-neon'},
-                                    {'value':'gemini-4-carbon','disabled':True}]},
+                                    {'value':'gemini-helium'},{'value':'gemini-4-carbon','disabled':True}]},
                         {'category':'thought_level','options':[{'value':level} for level in levels]}]}
         result=collect_catalog(call,Path('/fixture'))
         self.assertEqual(result, {'tier_id':'g1-pro-tier','tier_name':'Google AI Pro','incomplete':False,
-            'models':['gemini-4-hydrogen-low','gemini-4-hydrogen-medium','gemini-4-neon-high']})
-        self.assertEqual([name for name,_ in requests], ['initialize','session/new','session/set_config_option'])
+            'models':['gemini-4-hydrogen-low','gemini-4-hydrogen-medium','gemini-4-neon-high',
+                      'gemini-helium-low','gemini-helium-xhigh']})
+        self.assertEqual([name for name,_ in requests], ['initialize','session/new','session/set_config_option',
+                                                      'session/set_config_option'])
 
     def test_discovery_is_per_identity_and_does_not_enable_a_model_before_real_reply(self):
         root=self.enterContext(fixture_directory())
