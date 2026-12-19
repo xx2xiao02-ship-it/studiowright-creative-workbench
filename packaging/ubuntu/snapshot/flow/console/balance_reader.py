@@ -13,6 +13,10 @@ from balance_browser import FixedBalancePage
 
 ACCOUNT_PANEL = re.compile(r'^(账号详情|帐号详情|帳戶詳細資料|Account details|アカウントの詳細)$', re.I)
 CLOSE_PANEL = re.compile(r'^(关闭账号面板|Close account panel)$', re.I)
+# Playwright waits for stable frames. A throttled tab can paint only once a second.
+PANEL_TIMEOUT_MS = 3000
+PANEL_RETRY_TIMEOUT_MS = 4500
+BALANCE_TIMEOUT_SECONDS = 20
 CREDIT_ACTIVITY_URL = 'https://one.google.com/ai/activity?g1_landing_page=0&utm_source=flow'
 CREDIT_ACTIVITY_PAGE = re.compile(r'^https://one\.google\.com/(?:u/\d+/)?ai/activity(?:[?#].*)?$')
 DAILY_CREDITS_TEXT = re.compile(
@@ -83,7 +87,7 @@ async def open_account_panel(page, panel, close, email, checked_url, foreground,
                 if count == 1:
                     restoration['opened'] = True
                     try:
-                        await panel.click(timeout=1600)
+                        await panel.click(timeout=PANEL_RETRY_TIMEOUT_MS if recovery else PANEL_TIMEOUT_MS)
                     except BrowserTimeout:
                         break
                     return True, scroll_top
@@ -221,7 +225,8 @@ async def read_balance(account, playwright, include_details=False, *, incident_r
     from studiowright import chrome,paths
     from adapter import READ_STATE
     loop=asyncio.get_running_loop()
-    details_deadline=loop.time()+18
+    # Leave time to close our own panel and restore the page before the worker times out.
+    details_deadline=loop.time()+BALANCE_TIMEOUT_SECONDS-PANEL_TIMEOUT_MS/1000-1
     lock=FileLock(str(paths.locks_dir()/f"{account['profile']}.lock"))
     try:lock.acquire(timeout=0)
     except Timeout:raise BalanceReadDeferred('账号正在执行任务，余额稍后更新。') from None
@@ -240,8 +245,13 @@ async def read_balance(account, playwright, include_details=False, *, incident_r
         panel=page.get_by_role('button',name=ACCOUNT_PANEL).filter(visible=True)
         close=page.get_by_role('button',name=CLOSE_PANEL).filter(visible=True)
         body=page.locator('body')
-        opened,scroll_top=await open_account_panel(
-            page,panel,close,email,checked_url,foreground,restoration)
+        try:
+            # Reserve the final three seconds of the reading window for the balance itself.
+            async with asyncio.timeout_at(details_deadline - 3):
+                opened,scroll_top=await open_account_panel(
+                    page,panel,close,email,checked_url,foreground,restoration)
+        except TimeoutError as exc:
+            raise BalancePanelUnavailable('Flow 账号详情打开超时，保留上次余额并稍后重读。') from exc
         for _ in range(12):
             if await page_url(page)!=checked_url:
                 raise ValueError('Flow 页面在读取时发生切换，保留上次余额。')
@@ -250,16 +260,17 @@ async def read_balance(account, playwright, include_details=False, *, incident_r
             panel_text=await body.inner_text(timeout=750)
             value=parse_balance(panel_text,branded_only=True)
             if value is not None:
-                if include_details and parse_credit_renewal(panel_text) is None:
+                if include_details and loop.time() < details_deadline and parse_credit_renewal(panel_text) is None:
                     credit_label=page.get_by_text(re.compile(r'^[\d,\s]+个?\s*Google\s*Flow\s*(?:点数|积分|點數|credits?)$',re.I)).filter(visible=True)
                     if await credit_label.count()==1:
                         try:
-                            await credit_label.hover(timeout=750)
-                            for _ in range(5):
-                                panel_text=await body.inner_text(timeout=750)
-                                if parse_credit_renewal(panel_text):break
-                                await asyncio.sleep(.15)
-                        except BrowserTimeout:
+                            async with asyncio.timeout_at(details_deadline):
+                                await credit_label.hover(timeout=PANEL_TIMEOUT_MS)
+                                for _ in range(5):
+                                    panel_text=await body.inner_text(timeout=750)
+                                    if parse_credit_renewal(panel_text):break
+                                    await asyncio.sleep(.15)
+                        except (BrowserTimeout, TimeoutError):
                             pass
                 if not verify_identity(await page.evaluate(READ_STATE),email) or await page_url(page)!=checked_url:
                     raise ValueError('Flow 页面或账号发生变化，未保存余额。')
@@ -267,7 +278,7 @@ async def read_balance(account, playwright, include_details=False, *, incident_r
                     return value
                 details = {'balance': value, 'next_credit_date': parse_credit_renewal(panel_text),
                            'daily_credits_remaining': None}
-                # Give the optional read a short window inside the caller's 20 second limit.
+                # Optional daily credits must not use the cleanup reserve.
                 budget = min(4, details_deadline - loop.time())
                 if budget > 0:
                     with suppress(TimeoutError):
@@ -282,8 +293,9 @@ async def read_balance(account, playwright, include_details=False, *, incident_r
         opened = opened or restoration.get('opened', False)
         scroll_top = restoration.get('scroll_top', scroll_top)
         try:
-            if opened and page and not page.is_closed() and await page_url(page)==checked_url:
-                if await close.count()==1:await close.click(timeout=750)
+            if (opened and page and not page.is_closed() and await page_url(page)==checked_url
+                    and await close.count()==1 and verify_identity(await page.evaluate(READ_STATE),email)):
+                await close.click(timeout=PANEL_TIMEOUT_MS)
         except Exception:pass
         finally:
             try:

@@ -604,7 +604,7 @@ class Console:
             await asyncio.sleep(5)
 
     async def read_balance_batch(self, profiles):
-        from balance_reader import read_balance, BalancePanelUnavailable, BalanceReadDeferred
+        from balance_reader import BALANCE_TIMEOUT_SECONDS, read_balance, BalancePanelUnavailable, BalanceReadDeferred
         from playwright.async_api import async_playwright
         self.balance_refreshing = True
         try:
@@ -631,7 +631,8 @@ class Console:
                     self.balance_busy.add(profile)
                     try:
                         balance = await asyncio.wait_for(
-                            read_balance(account, pw, include_details=True, incident_root=self.root), timeout=20)
+                            read_balance(account, pw, include_details=True, incident_root=self.root),
+                            timeout=BALANCE_TIMEOUT_SECONDS)
                         self.insights.record(profile, balance['balance'], next_credit_date=balance.get('next_credit_date'),
                                              daily_credits_remaining=balance.get('daily_credits_remaining'))
                     except BalanceReadDeferred:

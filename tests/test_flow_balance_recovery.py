@@ -7,11 +7,12 @@ import tempfile
 from types import SimpleNamespace as S
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+from playwright.async_api import TimeoutError as BrowserTimeout
 
 ROOT = Path(__file__).resolve().parents[1] / 'packaging/ubuntu/snapshot'
 sys.path[:0] = [str(ROOT/'flow/console'), str(ROOT/'workbench')]
 from account_insights import FRESH_SECONDS, Insights
-from balance_reader import fixed_flow_page, page_url, open_account_panel, BalancePanelUnavailable, BalanceReadDeferred, REVEAL_HEADER
+from balance_reader import fixed_flow_page, page_url, open_account_panel, read_balance, BalancePanelUnavailable, BalanceReadDeferred, REVEAL_HEADER
 from console_store import Store
 
 
@@ -91,6 +92,59 @@ class BalanceRecovery(unittest.IsolatedAsyncioTestCase):
         panel.click.assert_not_awaited()
         self.assertEqual(state,dict(lease_entries=1,lease_exits=1))
 
+    async def test_slow_frames_do_not_require_taking_the_foreground(self):
+        page,panel,close,state,queue=self.make_fixture()
+        panel.count.side_effect=lambda: 1
+        async def slow_click(*, timeout):
+            if timeout < 2200:
+                raise BrowserTimeout('waiting for stable frames')
+        panel.click.side_effect=slow_click
+        opened,_=await self.run_fixture(page,panel,close,queue,{})
+        self.assertTrue(opened)
+        panel.click.assert_awaited_once()
+        page.bring_to_front.assert_not_awaited()
+        self.assertEqual(state['lease_entries'],0)
+
+    async def test_slow_retry_has_more_time_but_stops_after_two_attempts(self):
+        for delay in (4200, 6000):
+            with self.subTest(delay=delay):
+                page,panel,close,state,queue=self.make_fixture()
+                panel.count.side_effect=lambda: 1
+                async def slow_click(*, timeout):
+                    if timeout < delay:
+                        raise BrowserTimeout('waiting for stable frames')
+                panel.click.side_effect=slow_click
+                if delay == 4200:
+                    opened,_=await self.run_fixture(page,panel,close,queue,{})
+                    self.assertTrue(opened)
+                else:
+                    with self.assertRaises(BalancePanelUnavailable):
+                        await self.run_fixture(page,panel,close,queue,{})
+                self.assertEqual([c.kwargs['timeout'] for c in panel.click.await_args_list],[3000,4500])
+                self.assertEqual(state,dict(lease_entries=1,lease_exits=1))
+
+    async def test_late_open_does_not_toggle_panel_off_on_retry(self):
+        page,panel,close,state,queue=self.make_fixture()
+        panel.count.side_effect=lambda: 1
+        close.count.side_effect=[0,1]
+        panel.click.side_effect=BrowserTimeout('late response')
+        opened,_=await self.run_fixture(page,panel,close,queue,{})
+        self.assertTrue(opened)
+        panel.click.assert_awaited_once()
+
+    async def test_timeout_cannot_retry_on_a_different_account(self):
+        page,panel,close,state,queue=self.make_fixture()
+        panel.count.side_effect=lambda: 1
+        panel.click.side_effect=BrowserTimeout('late response')
+        async def switch_identity(expression):
+            if expression=='identity':
+                return {'signed_in':True,'emails':['b@example.test' if page.focused else 'a@example.test']}
+        page.evaluate.side_effect=switch_identity
+        with self.assertRaisesRegex(ValueError,'邮箱与登记账号不符'):
+            await self.run_fixture(page,panel,close,queue,{})
+        panel.click.assert_awaited_once()
+        self.assertEqual(state['lease_exits'],1)
+
     async def test_still_missing_reports_only_after_one_recovery(self):
         page,panel,close,state,queue=self.make_fixture(stays_missing=True)
         restoration={}
@@ -123,6 +177,40 @@ class BalanceRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(top)
         page.bring_to_front.assert_not_awaited()
         panel.click.assert_not_awaited()
+
+    async def test_read_closes_only_its_own_panel_on_the_same_account(self):
+        for preopened,changed in ((False,False),(True,False),(False,True)):
+            with self.subTest(preopened=preopened,changed=changed):
+                page,panel,close,_,_=self.make_fixture()
+                panel.count.side_effect=lambda: 1
+                close.count.side_effect=lambda: int(preopened or panel.click.await_count > 0)
+                close.click=AsyncMock()
+                page.is_closed=lambda:False
+                page.get_by_role=lambda role,name: S(filter=lambda visible: close if '关闭' in name.pattern else panel)
+                body=S(inner_text=AsyncMock(return_value='1,050 个 Google Flow 积分'))
+                page.locator=lambda selector:body
+                async def evaluate(expr):
+                    if expr=='identity':
+                        swapped=changed and body.inner_text.await_count
+                        return {'signed_in':True,'emails':['b@example.test' if swapped else 'a@example.test']}
+                page.evaluate.side_effect=evaluate
+                pw=S(chromium=S(connect_over_cdp=AsyncMock()))
+                account={'profile':'fixture','email':'a@example.test'}
+                with tempfile.TemporaryDirectory() as directory, \
+                     patch.dict(sys.modules, {'adapter':S(READ_STATE='identity'),
+                         'studiowright':S(chrome=S(debug_port=lambda profile:9300),
+                                          paths=S(locks_dir=lambda:Path(directory)))}), \
+                     patch('balance_reader.fixed_flow_page',return_value=page):
+                    if changed:
+                        with self.assertRaisesRegex(ValueError,'邮箱与登记账号不符'):
+                            await read_balance(account,pw)
+                    else:
+                        self.assertEqual(await read_balance(account,pw),1050)
+                if preopened or changed:
+                    close.click.assert_not_awaited()
+                else:
+                    close.click.assert_awaited_once()
+                    self.assertGreaterEqual(close.click.await_args.kwargs['timeout'],2200)
 
     async def test_page_change_is_not_navigated_back_or_clicked(self):
         page,panel,close,state,queue=self.make_fixture()
