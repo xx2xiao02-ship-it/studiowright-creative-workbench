@@ -113,6 +113,54 @@ class GeminiQuotaRecovery(unittest.TestCase):
         self.readable_quota()
         self.assertEqual(len(self.official.recheck_quota_blocks()), 1)
 
+    def test_real_verification_block_requires_a_new_quota_read_and_confirmed_same_account_probe(self):
+        with self.pool.connection() as db:
+            db.execute("UPDATE official_account_blocks SET reason='verification_required' WHERE account_key=?",
+                       (self.account,))
+        self.readable_quota()
+        self.now += 1
+        self.assertEqual(self.official.recheck_quota_blocks(), [])
+        for changes in ({'status':'verification_required'}, {'identity_matched':False}, {'weekly':0}):
+            self.readable_quota(**changes)
+            self.assertEqual(self.official.recheck_quota_blocks(), [])
+        self.readable_quota()
+        [rid] = self.official.recheck_quota_blocks()
+        self.assertEqual(self.official.recheck_quota_blocks(), [])
+        job = self.official.claim()
+        self.assertEqual(job['model'],self.model)
+        self.assertEqual((job['request_id'],job['account_key'],job['prompt'],job['no_retry']),
+                         (rid,self.account,READINESS_PROMPT,1))
+        self.official.finish(job,{'status':'completed','submitted':False,'response':READINESS_REPLY,
+                                  'native':str(uuid.uuid4())})
+        self.assertEqual(self.dispatch_restriction(),'official_call_blocked')
+        self.now += 3599
+        self.readable_quota()
+        self.assertEqual(self.official.recheck_quota_blocks(), [])
+        self.now += 1
+        self.readable_quota()
+        [rid] = self.official.recheck_quota_blocks()
+        self.completed_check(self.official.claim())
+        self.assertIsNone(self.dispatch_restriction())
+        self.assertEqual(self.pool.get(self.original)['status'],'failed')
+
+    def test_recovery_only_uses_enrolled_gemini_models(self):
+        self.now += QUOTA_RECHECK_COOLDOWN + 1
+        self.readable_quota()
+        self.runtime.text_models = lambda:{self.account:{'claude-opus-5-5-medium','gemini-3.8-flash-medium'}}
+        self.assertEqual(self.official.recheck_quota_blocks(), [])
+        self.assertEqual(self.dispatch_restriction(),'official_call_blocked')
+
+    def test_recheck_marker_cannot_cross_block_types_at_the_same_timestamp(self):
+        self.now += QUOTA_RECHECK_COOLDOWN + 1
+        self.readable_quota()
+        [rid] = self.official.recheck_quota_blocks()
+        with self.pool.connection() as db:
+            db.execute("UPDATE official_account_blocks SET reason='verification_required' WHERE account_key=?",
+                       (self.account,))
+        self.assertIsNone(self.official.claim())
+        self.assertEqual(self.pool.get(rid)['status'],'failed')
+        self.assertEqual(self.dispatch_restriction(),'official_call_blocked')
+
     def test_starter_recovers_with_weekly_only_quota_after_a_successful_probe(self):
         self.now += QUOTA_RECHECK_COOLDOWN + 1
         self.readable_quota(weekly=100)

@@ -1793,7 +1793,7 @@ function auditGeminiAccounts(snapshot, channel, quotaData, expected = null) {
     if (!callable && fresh && quota.status==='authorization_required')
       issues.push({key:'confirmed_reauth',title:'官方要求重新授权',action:'完成 Google 官方授权后再检查。'});
     if (!callable && fresh && quota.status==='verification_required' && quota.identity_matched===true)
-      issues.push({key:'confirmed_verification',title:'Google 要求本人验证',action:'在 Google 验证页完成后重新检查。'});
+      issues.push({key:'confirmed_verification',title:'Google 要求本人验证',action:'已验证可点「刷新额度」，后台也会每小时复查。'});
     if (!quotaCooldown && !callable && fresh && quota.status==='ok' && values.includes(0)) add('官方额度已用尽','等待对应周期恢复。');
     const raw=current?.latest_probe;
     // Show the last cloud check until a newer result or dispatch restriction
@@ -2345,7 +2345,7 @@ function accountOfficialQuotaMarkup(key) {
     return `<div class="account-quota-window" title="${esc(tip)}"><div class="account-quota-label"><span>${label}</span><strong>${text}</strong></div>${meter}<small class="account-quota-reset">${esc(resetText)}</small></div>`;
   };
   const quotaReason = {
-    verification_required:row?.reason==='provider_validation_no_entry' ? '额度查询受限，Google 未提供验证入口' : 'Google 验证尚未通过，额度暂不可读',
+    verification_required:row?.reason==='provider_validation_no_entry' ? '额度查询受限，Google 未提供验证入口' : '上次查询时 Google 要求验证，额度暂不可读',
     authorization_required:'Google 要求重新授权后读取额度',
     eligibility_failed:'Google 资格检查失败，未确认账号封禁',
     network_error:'额度读取网络失败，无法判断额度或封禁',
@@ -2358,7 +2358,11 @@ function accountOfficialQuotaMarkup(key) {
   else if (!message && !fresh) message = '上次读取 '+dateTime(row.checked_at)+'，仅供参考'+(partial ? ' · 部分额度待读取' : '');
   else if (!message && partial) message = '部分额度待读取';
   const html = `<div class="account-quota-windows">${weeklyOnly ? '' : windowMarkup('five_hour','5 小时','5 小时共享额度')}${windowMarkup('weekly','每周','每周共享额度')}</div>`;
-  return {html, message};
+  const checked = row?.rechecked_at ?? row?.checked_at;
+  const scheduled = officialQuotaData?.auto_refresh_seconds===3600 && Number.isFinite(checked) &&
+    !['ok','not_read'].includes(row.status);
+  const note = scheduled ? `<small class="account-check-status">${row.recheck_status ? '复查未确认' : '上次查额'} ${esc(dateTime(checked))} · 每小时复查</small>` : '';
+  return {html:html+note, message};
 }
 
 function renderAccountQuotas() {
@@ -2880,6 +2884,8 @@ function renderAccounts() {
       ? `<button type="button" class="button button-light" data-gemini-verify="${accountKey}" ${geminiVerificationInFlight.has(quotaKey) ? 'disabled' : ''}>开始 Gemini 验证</button>`
       : geminiRow && !['ready', 'queue'].includes(geminiRow.status) && !geminiCard.automaticQuotaRecovery
         ? '<button type="button" class="button button-light" data-gemini-check-ready>检查 Gemini 就绪</button>' : '';
+    if (!flow && !verificationRequired && officialQuotaData?.accounts?.[quotaKey]?.status==='ok' &&
+        !geminiVerificationInFlight.has(quotaKey)) geminiVerificationFeedback.delete(quotaKey);
     const verificationFeedback = flow ? '' : geminiVerificationFeedback.get(quotaKey);
     const removeGemini = item.gemini_registered && !item.gemini_removed
       ? `<button class="button button-light" type="button" data-remove-gemini="${accountKey}" aria-label="从 Gemini 号池删除 ${esc(identity)}"${item.gemini_busy ? ' disabled title="该账号正在处理 Gemini 请求"' : ''}>删除 Gemini 账号</button>` : '';
@@ -3402,7 +3408,7 @@ async function startGeminiVerification(account) {
       }
       show(geminiVerificationMessage(result));
       if (!active.includes(result.state)) {
-        await refreshOfficialQuota();
+        await Promise.all([refreshOfficialQuota(), refreshChannelStatus()]);
         break;
       }
       if (Date.now() >= deadline) {
@@ -5544,7 +5550,7 @@ function renderOfficialQuota() {
     const values = ['five_hour','weekly'].map(w=>savedQuotaValue(row,w));
     const resets = ['five_hour','weekly'].map(w=>row[w]?.reset_at).filter(t=>fresh && typeof t==='number' && t>Date.now()/1000);
     let status = '额度暂未获取';
-    if (row.status==='verification_required') status = '额度查询提示核验（不限制对话）';
+    if (row.status==='verification_required') status = '上次查询时 Google 要求验证，后台每小时复查';
     else if (row.status==='authorization_required') status = '官方要求重新授权';
     else if (row.status==='not_read' && refreshing) status = '等待本轮读取';
     else if (values.every(value=>value!==null)) {

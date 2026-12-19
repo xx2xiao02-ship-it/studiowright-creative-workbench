@@ -482,7 +482,7 @@ test('Gemini verification posts the clicked account and shows a missing Google l
   const feedback = new Map(), calls = [];
   const context = vm.createContext({
     state:{view:'accounts'}, geminiVerificationFeedback:feedback, geminiVerificationInFlight:new Set(),
-    renderAccounts(){}, refreshOfficialQuota:async()=>{},
+    renderAccounts(){}, refreshOfficialQuota:async()=>{}, refreshChannelStatus:async()=>{},
     async postJson(path, body) {
       calls.push([path, body.account]);
       return {state:'stopped', account_key:'account-a', reason:'verification_entry_missing'};
@@ -601,6 +601,11 @@ test('a missing Gemini quota is neutral, and a confirmed zero stays visible', ()
     assert.equal(message, '额度暂未获取');
     assert.doesNotMatch(html, /<progress/);
   }
+  context.officialQuotaData.auto_refresh_seconds = 3600;
+  const pending = {status:'verification_required',checked_at:now-3600};
+  assert.match(show(pending).html,/上次查额 日期1799996400 · 每小时复查/);
+  assert.match(show({...pending,rechecked_at:now,recheck_status:'network_error'}).html,/复查未确认 日期1800000000 · 每小时复查/);
+  assert.doesNotMatch(show({status:'ok',checked_at:now,weekly:{remaining_percent:100}}).html,/每小时复查/);
   assert.equal(show({status:'unavailable'}).message, '额度未返回，无法判断额度或封禁');
   assert.equal(show({status:'network_error'}).message, '额度读取网络失败，无法判断额度或封禁');
   assert.equal(show({status:'eligibility_failed'}).message, 'Google 资格检查失败，未确认账号封禁');

@@ -18,8 +18,10 @@ from gemini_execution import cli_identity_matches, isolated_cli_home
 ANSI = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))')
 KEY = re.compile(r'[0-9a-f]{64}\Z')
 TTL = 300
-AUTO_REFRESH_SECONDS = 6 * 3600
+AUTO_REFRESH_SECONDS = 3600
 ADVANCED_REFRESH_SECONDS = 300
+SCHEDULE_TICK_SECONDS = 60
+ACCESS_RESTRICTIONS = ('verification_required', 'authorization_required')
 QUOTA_WINDOWS = ('five_hour','weekly')
 WEEKLY_ONLY_TIERS = frozenset({'free-tier'})
 USAGE_GROUP = re.compile(r'GEMINI MODELS|CLAUDE AND GPT MODELS', re.I)
@@ -121,7 +123,7 @@ def parse_headless_usage(text):
 
 
 def quota_restriction(row, now):
-    if row.get('status') in ('verification_required','authorization_required'):
+    if row.get('status') in ACCESS_RESTRICTIONS:
         return row['status']
     if row.get('status') != 'ok':
         return None
@@ -369,39 +371,45 @@ class QuotaReader:
         self.stop = threading.Event()
         threading.Thread(target=self._auto_refresh_loop, daemon=True, name='official-quota-auto').start()
 
-    def _auto_refresh_tick(self, *, advanced_only=False):
-        """One scheduled pass over the currently readable accounts.
-
-        Quota recovery also reads blocked accounts outside the advanced pool
-        and can retry a transient network error on this ordinary schedule."""
-        advanced=self.runtime.text_models() if advanced_only else None
+    def _auto_refresh_tick(self):
+        """Use each account's saved read time, including after a service restart."""
+        accounts = (self.runtime.settings() or {}).get('accounts', {})
+        advanced = self.runtime.text_models()
+        now = time.time()
         with self.lock:
-            if self.running or not self.rows:
+            if self.running or not accounts:
                 return 0
-            keys = tuple(k for k, r in self.rows.items()
-                         if (r.get('status') in ('ok', 'not_read')
-                             or k in self.recovery_accounts and r.get('status') in ('network_error','unavailable'))
-                         and (advanced is None or k in advanced or k in self.recovery_accounts))
+            keys = []
+            for key in accounts:
+                if key in self.authorization_refreshes:
+                    continue
+                if (self.verification['state'] in ('starting', 'waiting', 'rechecking')
+                        and self.verification.get('account_key') in (None, key)):
+                    continue
+                row = self.rows.get(key, {})
+                last = row.get('rechecked_at', row.get('checked_at'))
+                fast = (row.get('status') == 'ok' and (key in advanced or key in self.recovery_accounts))
+                if key in self.recovery_accounts and row.get('status') in ('network_error','unavailable'):
+                    fast = True
+                interval = ADVANCED_REFRESH_SECONDS if fast else AUTO_REFRESH_SECONDS
+                if type(last) in (int, float) and 0 <= now - last < interval:
+                    continue
+                keys.append(key)
             if not keys:
                 return 0
             self.running = True
-            self.attempted = time.time()
-        print(f'{time.strftime("%Y-%m-%d %H:%M:%S")} quota auto-refresh: {len(keys)} accounts', flush=True)
+            self.attempted = now
         self._refresh(keys)
+        print(f'{time.strftime("%Y-%m-%d %H:%M:%S")} quota auto-refresh: {len(keys)} accounts', flush=True)
         return len(keys)
 
     def _auto_refresh_loop(self):
-        next_full=time.monotonic()+AUTO_REFRESH_SECONDS
-        while not self.stop.wait(ADVANCED_REFRESH_SECONDS):
+        while not self.stop.wait(SCHEDULE_TICK_SECONDS):
             try:
-                full=time.monotonic()>=next_full
-                self._auto_refresh_tick(advanced_only=not full)
-                if full:
-                    next_full=time.monotonic()+AUTO_REFRESH_SECONDS
+                self._auto_refresh_tick()
             except Exception:
-                # The daemon loop must survive anything a single pass raises.
-                with self.lock:
-                    self.running = False
+                # _refresh owns the running flag. Never clear a concurrent manual read.
+                continue
 
     def snapshot(self, force=False, recover=False, refresh=True):
         try: keys = list((self.runtime.settings() or {}).get('accounts',{}))
@@ -410,7 +418,7 @@ class QuotaReader:
         now = time.time()
         with self.lock:
             self.rows = {k:self.rows.get(k,{'status':'not_read'}) for k in keys if KEY.fullmatch(k)}
-            # Failed reads await the explicit refresh button; no silent auth retry loop.
+            # Page polling never retries failed reads. The timer or an explicit refresh does.
             automatic = not self.attempted or (any(r.get('status')=='ok' for r in self.rows.values()) and now-self.attempted >= TTL)
             explicit = force and now-self.explicit_attempted>=60
             if explicit:
@@ -491,6 +499,11 @@ class QuotaReader:
                 link=row.pop('_verification_url',None)
                 if link:self.verification_links[key]=(link,time.time())
                 else:self.verification_links.pop(key,None)
+                previous = self.rows.get(key, {})
+                if (previous.get('status') in ACCESS_RESTRICTIONS and status not in ACCESS_RESTRICTIONS
+                        and not (status == 'ok' and row.get('identity_matched') is True)):
+                    # An inconclusive reread cannot clear a provider restriction.
+                    row = {**previous, 'rechecked_at':time.time(), 'recheck_status':status}
                 self.rows[key]=row
                 if not self.cache.is_symlink():
                     temporary=self.cache.with_name('.official-quota-'+str(time.time_ns())+'.json')

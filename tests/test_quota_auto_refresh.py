@@ -32,6 +32,9 @@ def bare_reader(rows, module=None):
     reader.attempted = 0
     reader.pending_recovery = ()
     reader.recovery_accounts = set()
+    reader.authorization_refreshes = set()
+    reader.verification = {'state':'idle'}
+    reader.runtime = types.SimpleNamespace(settings=lambda:{'accounts':dict.fromkeys(reader.rows)},text_models=lambda:{})
     reader.rows = rows
     return reader
 
@@ -59,21 +62,24 @@ class AutoRefreshTickTest(unittest.TestCase):
         self.assertEqual(shared['windows']['five_hour']['average_remaining_percent'], 63.33)
         self.assertEqual(shared['windows']['weekly']['total_remaining_percent'], 130)
 
-    def test_advanced_tick_only_refreshes_the_allowlisted_readable_accounts(self):
-        reader = bare_reader({'a': {'status': 'ok'}, 'b': {'status': 'ok'}, 'c': {'status': 'verification_required'}})
-        reader.runtime = types.SimpleNamespace(text_models=lambda:{'b':{'model'},'c':set()})
+    def test_five_minute_tick_only_refreshes_the_allowlisted_readable_accounts(self):
+        reader = bare_reader({'a': {'status': 'ok','checked_at':100}, 'b': {'status': 'ok','checked_at':100},
+                              'c': {'status': 'verification_required','checked_at':100}})
+        reader.runtime.text_models = lambda:{'b':{'model'},'c':set()}
         read = []
         reader.check = lambda key, **_: read.append(key) or {'status':'ok'}
-        self.assertEqual(reader._auto_refresh_tick(advanced_only=True),1)
+        with patch('time.time',return_value=400):
+            self.assertEqual(reader._auto_refresh_tick(),1)
         self.assertEqual(read,['b'])
 
     def test_tick_refreshes_a_recovering_basic_account_and_leaves_verification_to_the_provider(self):
-        reader = bare_reader({'a'*64: {'status':'unavailable'}, 'b'*64: {'status':'verification_required'}})
-        reader.runtime = types.SimpleNamespace(text_models=lambda:{})
+        reader = bare_reader({'a'*64: {'status':'unavailable','checked_at':100},
+                              'b'*64: {'status':'verification_required','checked_at':100}})
         reader.watch_quota_recovery(['a'*64, 'b'*64, 'c'*64])
         read = []
         reader.check = lambda key, **_: read.append(key) or {'status':'ok'}
-        self.assertEqual(reader._auto_refresh_tick(advanced_only=True),2)
+        with patch('time.time',return_value=400):
+            self.assertEqual(reader._auto_refresh_tick(),2)
         self.assertEqual(set(read), {'a'*64,'c'*64})
 
     def test_headless_usage_keeps_gemini_and_claude_gpt_windows_separate(self):
@@ -152,15 +158,79 @@ class AutoRefreshTickTest(unittest.TestCase):
         self.assertEqual(module.parse_usage('GEMINI MODELS\nWeekly Limit Remaining [===] 100% Quota available', 0),
                          {'weekly': {'remaining_percent': 100.0, 'reset_at': None}})
 
-    def test_tick_reads_only_readable_accounts_and_resets_running(self):
+    def test_hourly_checks_include_unreadable_accounts_and_reset_running(self):
         reader = bare_reader({'a': {'status': 'ok'}, 'b': {'status': 'verification_required'},
-                              'c': {'status': 'not_read'}, 'd': {'status': 'network_error'}})
+                              'c': {'status': 'not_read'}, 'd': {'status': 'network_error'},
+                              'e': {'status':'authorization_required'}, 'f': {'status':'eligibility_failed'}})
         read = []
         reader.check = lambda key, **_: read.append(key) or {'status': 'ok', 'checked_at': 0}
 
-        self.assertEqual(reader._auto_refresh_tick(), 2)
-        self.assertEqual(read, ['a', 'c'])
+        self.assertEqual(reader._auto_refresh_tick(), 6)
+        self.assertEqual(read, list(reader.rows))
         self.assertFalse(reader.running)
+
+    def test_hourly_check_defers_active_verification_and_ignores_removed_accounts(self):
+        reader = bare_reader({k:{'status':'verification_required','checked_at':100} for k in 'abcd'})
+        reader.runtime.settings = lambda:{'accounts':dict.fromkeys('abc')}
+        reader.authorization_refreshes.add('a')
+        reader.verification = {'state':'waiting','account_key':'b'}
+        read = []
+        reader.check = lambda key, **_: read.append(key)
+        with patch('time.time',return_value=3700):
+            self.assertEqual(reader._auto_refresh_tick(),1)
+        self.assertEqual(read,['c'])
+
+    def test_background_loop_checks_failed_account_once_per_hour_without_page_reads(self):
+        module = load_quota_module()
+        reader = bare_reader({'a':{'status':'verification_required','checked_at':100}},module)
+        clock = 100
+        reads = []
+        def wait(seconds):
+            nonlocal clock
+            clock += seconds
+            return clock > 7300
+        def check(key, **kwargs):
+            reads.append((key,clock))
+            reader.rows[key]['checked_at'] = clock
+        reader.stop = types.SimpleNamespace(wait=wait)
+        reader.check = check
+        with patch.object(module.time,'time',side_effect=lambda:clock):
+            reader._auto_refresh_loop()
+        self.assertEqual(reads,[('a',3700),('a',7300)])
+
+    @unittest.skipUnless(hasattr(os, 'fchmod'), 'The quota cache is written on Ubuntu')
+    def test_hourly_check_survives_restart_and_only_verified_usage_clears_a_restriction(self):
+        module = load_quota_module()
+        key = 'a'*64
+        with tempfile.TemporaryDirectory() as directory, patch.object(module.threading,'Thread'), \
+                patch.object(module,'read_account') as read, patch('time.time') as now:
+            runtime = types.SimpleNamespace(config=Path(directory)/'runtime.json',
+                settings=lambda:{'accounts':{key:{}}}, text_models=lambda:{key:{'model'}})
+            now.return_value = 100
+            reader = module.QuotaReader(runtime)
+            read.return_value = {'status':'verification_required','checked_at':100,'_verification_url':'private'}
+            self.assertEqual(reader._auto_refresh_tick(),1)
+            self.assertNotIn('private',reader.cache.read_text())
+            now.return_value = 3699
+            reader = module.QuotaReader(runtime)
+            self.assertEqual(reader._auto_refresh_tick(),0)
+            now.return_value = 3700
+            read.return_value = {'status':'network_error','checked_at':3700}
+            self.assertEqual(reader._auto_refresh_tick(),1)
+            row = reader.cached_accounts([key])[key]
+            self.assertEqual(module.quota_restriction(row,3700),'verification_required')
+            self.assertEqual((row['rechecked_at'],row['recheck_status']),(3700,'network_error'))
+            reader = module.QuotaReader(runtime)
+            now.return_value = 7299
+            self.assertEqual(reader._auto_refresh_tick(),0)
+            now.return_value = 7300
+            read.return_value = {'status':'ok','identity_matched':True,'checked_at':7300,
+                                 'five_hour':{'remaining_percent':100},'weekly':{'remaining_percent':100}}
+            self.assertEqual(reader._auto_refresh_tick(),1)
+            row = reader.snapshot(refresh=False)['accounts'][key]
+            self.assertIsNone(module.quota_restriction(row,7300))
+            self.assertNotIn('recheck_status',row)
+            self.assertEqual(read.call_count,3)
 
     def test_tick_skips_while_a_refresh_is_already_running(self):
         reader = bare_reader({'a': {'status': 'ok'}})

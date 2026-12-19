@@ -10,7 +10,7 @@ import gemini_image_input as vision
 from gemini_completion import saved_capacity_completion, RECOVERED
 from gemini_effort import (ADVANCED_MODELS,DEFAULT_TEXT_MODEL,FLASH_FAMILY,HYDROGEN_FAMILY,MODELS,PARTNER_FAMILIES,
                            THOUGHT_LEVELS,model_family,resolve,resolve_hydrogen_fallback)
-from official_quota import quota_restriction,reader_for,reported_gemini_windows
+from official_quota import AUTO_REFRESH_SECONDS,quota_restriction,reader_for,reported_gemini_windows
 from official_catalog import CATALOG_SCHEMA,read_catalog
 from dispatch_limit import DispatchBusy
 
@@ -44,6 +44,7 @@ CONTEXT_CONFIRMATION=re.compile(r'^(?:确认|同意|就按这(?:个|版)|按这�
 DEFAULT_MAX_CONCURRENCY=50
 MAX_CONCURRENCY=50
 QUOTA_LIMIT_BLOCK='quota_or_rate_limit'
+QUOTA_RECOVERY_BLOCKS=(QUOTA_LIMIT_BLOCK,'verification_required')
 QUOTA_RECHECK_COOLDOWN=15*60
 QUOTA_RECHECK_PREFIX='quota_recheck:'
 STALE_AUTH_BLOCKS=(AUTH_UNSENT,'authorization_still_required')
@@ -85,6 +86,12 @@ def quota_restored(row, checked_after, now):
         if type(value) not in (int,float) or not 0 < value <= 100:
             return False
     return True
+
+
+def quota_recheck_marker(block):
+    # Keep existing queued rate-limit probes readable, and bind new ones to the block type.
+    kind = '' if block[0] == QUOTA_LIMIT_BLOCK else block[0]+':'
+    return QUOTA_RECHECK_PREFIX+kind+float(block[1]).hex()
 
 def partner_quota_row(row):
     return {**row.get('partner_quota',{}),'status':row.get('status'),
@@ -570,9 +577,9 @@ class OfficialPool:
         return None
 
     @staticmethod
-    def quota_limit_block(db, key):
-        row = db.execute('SELECT reason,created FROM official_account_blocks WHERE account_key=? AND reason=?',
-                         (key, QUOTA_LIMIT_BLOCK)).fetchone()
+    def quota_recovery_block(db, key):
+        row = db.execute('SELECT reason,created FROM official_account_blocks WHERE account_key=? AND reason IN (?,?)',
+                         (key, *QUOTA_RECOVERY_BLOCKS)).fetchone()
         return tuple(row) if row else None
 
     @staticmethod
@@ -582,6 +589,10 @@ class OfficialPool:
             WHERE r.account_key=? AND j.readiness_probe=1 AND j.model_readiness=0 AND r.created>=?
               AND EXISTS(SELECT 1 FROM official_attempts a WHERE a.request_id=r.request_id)""",
                           (key,block[1])).fetchone()[0]
+        if block[0] == 'verification_required':
+            # A new, identity-matched usage read is required even after manual verification.
+            return (quota_restored(quota, (last + AUTO_REFRESH_SECONDS) if last else block[1], now)
+                    and quota['checked_at'] > block[1])
         return quota_restored(quota, max(block[1],last or 0)+QUOTA_RECHECK_COOLDOWN, now)
 
     @staticmethod
@@ -644,9 +655,9 @@ class OfficialPool:
         models = self.runtime.text_models()
         reader = reader_for(self.runtime)
         with self.pool.connection() as db:
-            blocks = {row['account_key']:(QUOTA_LIMIT_BLOCK,row['created']) for row in
-                      db.execute('SELECT account_key,created FROM official_account_blocks WHERE reason=?',
-                                 (QUOTA_LIMIT_BLOCK,))}
+            blocks = {row['account_key']:(row['reason'],row['created']) for row in
+                      db.execute('SELECT account_key,reason,created FROM official_account_blocks WHERE reason IN (?,?)',
+                                 QUOTA_RECOVERY_BLOCKS)}
             blocks = {key:block for key,block in blocks.items()
                       if self.reason(db,key,available,block,readiness_probe=True) is None}
             reader.watch_quota_recovery(blocks)
@@ -658,10 +669,13 @@ class OfficialPool:
                     continue
                 old = db.execute("""SELECT j.model FROM requests r JOIN official_jobs j USING(request_id)
                     WHERE r.account_key=? AND r.finished=? AND j.reason=? AND j.model_readiness=0
-                    ORDER BY r.created DESC LIMIT 1""", (key,block[1],QUOTA_LIMIT_BLOCK)).fetchone()
-                enrolled = models.get(key,())
-                supported = old and old[0] in enrolled and old[0] not in MODELS.values()
-                model = old[0] if supported else text_default_for({key:enrolled})
+                    ORDER BY r.created DESC LIMIT 1""", (key,block[1],block[0])).fetchone()
+                enrolled = {model for model in models.get(key,()) if model in ADVANCED_MODELS
+                            and model_family(model) not in PARTNER_FAMILIES}
+                if not enrolled:
+                    continue
+                preferred = (old[0] if old else None, DEFAULT_TEXT_MODEL)
+                model = next((m for m in preferred if m in enrolled), min(enrolled))
                 candidates.append((key,block,model))
         queued = []
         for key,block,model in candidates:
@@ -1061,7 +1075,7 @@ class OfficialPool:
                 elif readiness_probe:
                     if self.reason(db,account,available) is None or busy_official(db,account):
                         raise Conflict('账号已经就绪或正在运行任务，跳过验活。')
-                    if quota_recheck is not None and (self.quota_limit_block(db,account)!=quota_recheck
+                    if quota_recheck is not None and (self.quota_recovery_block(db,account)!=quota_recheck
                             or not self.quota_recheck_due(db,account,quota_recheck,quota.get(account,{}),time.time())):
                         raise Conflict('账号额度尚未确认恢复，暂缓复查。')
                     recent=self.recent_readiness_probe(db,account)
@@ -1153,7 +1167,7 @@ class OfficialPool:
                 db.execute("INSERT INTO requests(request_id,account_key,prompt_digest,status,created,note,selection) VALUES(?,?,?,'queued',?,?,?)",(request_id,account,digest,now,'已进入官方调用队列；固定账号。',selection))
                 db.execute('INSERT INTO conversation_turns VALUES(?,?,?,?)',(request_id,conversation_id,prompt,json.dumps(attachments if image_analysis else [])))
                 db.execute('INSERT INTO conversation_attempt_models(request_id,model) VALUES(?,?)',(request_id,model))
-                marker = QUOTA_RECHECK_PREFIX+float(quota_recheck[1]).hex() if quota_recheck is not None else None
+                marker = quota_recheck_marker(quota_recheck) if quota_recheck is not None else None
                 db.execute('INSERT INTO official_jobs(request_id,conversation_id,model,native_before,readiness_probe,no_retry,reason,model_readiness) VALUES(?,?,?,?,?,?,?,?)',
                            (request_id,conversation_id,model,native,int(readiness_probe),int(public_request or retry_policy=='never'),marker,int(model_readiness)))
                 if public_request:
@@ -1245,8 +1259,8 @@ class OfficialPool:
                     timed_out=row['job_reason']=='timeout_retry_queued'
                     recovery=None
                     if quota_probe:
-                        current=self.quota_limit_block(db,row['account_key'])
-                        if current and row['job_reason']==QUOTA_RECHECK_PREFIX+float(current[1]).hex():
+                        current=self.quota_recovery_block(db,row['account_key'])
+                        if current and row['job_reason']==quota_recheck_marker(current):
                             recovery=current
                     elif row['readiness_probe'] and not row['model_readiness']:
                         recovery=self.readiness_block(db,row['account_key'])
@@ -1267,8 +1281,8 @@ class OfficialPool:
                     if row['model'] in MODELS.values():
                         reason='model_retired'
                     if not reason and quota_probe:
-                        if not recovery or not quota_restored(quota.get(row['account_key'],{}),
-                                                               recovery[1]+QUOTA_RECHECK_COOLDOWN,time.time()):
+                        if not recovery or not self.quota_recheck_due(db,row['account_key'],recovery,
+                                                                      quota.get(row['account_key'],{}),time.time()):
                             reason='quota_recheck_deferred'
                         elif row['model'] in ADVANCED_MODELS and row['model'] not in models.get(row['account_key'],()):
                             reason='model_account_unavailable'
@@ -1514,7 +1528,7 @@ class OfficialPool:
                     db.execute('DELETE FROM official_account_blocks WHERE account_key=? AND reason=? AND created=?',
                                (job['account_key'],*job['timeout_block']))
                 recovered=job.get('readiness_recovery')
-                quota_probe = bool(recovered and recovered[0]==QUOTA_LIMIT_BLOCK)
+                quota_probe = bool(recovered and recovered[0] in QUOTA_RECOVERY_BLOCKS)
                 verified = (job.get('readiness_probe') and not job.get('model_readiness') and status=='completed'
                             and (result.get('response') or '').strip()==READINESS_REPLY
                             and (not quota_probe or result.get('submitted') is True))

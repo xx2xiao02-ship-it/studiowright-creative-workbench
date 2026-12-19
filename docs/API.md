@@ -154,6 +154,10 @@ Google Antigravity 于 2026 年 11 月 30 日移除 Gemini 3.8 Flash。算力中
 
 **账号与额度监控**可在工作台「操作台」查看。Neon 卡统计开通 Neon 的账号的 Gemini 共享额度。Opus 5.5 卡统计开通 Opus 5.5 的账号的 Claude / GPT 共享额度。5 小时和每周分别取最近 10 分钟的有效读数计算平均剩余比例，并显示各自的已读账号数。面板端口 `18920` 的 `GET /api/channel-status` 返回默认文字模型 `dispatch.model` 与 `dispatch.advanced_pool`。`GET /api/official-quota` 返回各账号的窗口剩余和恢复时间。Claude / GPT 的读数在账号条目的 `partner_quota` 中。现有顶层窗口和 `advanced_pool.windows` 继续表示 Gemini 共享额度。对话提交及结果查询使用 `18922`。可读的高级账号每 5 分钟刷新。
 
+工作台后台按账号每小时复查待验证、授权异常和读取失败等状态，关闭页面后仍执行。`GET /api/official-quota` 的 `auto_refresh_seconds` 为 3600，`advanced_pool.auto_refresh_seconds` 为 300。`checked_at` 为上次读取时间。验证或授权受限时，如果复查因网络等问题无法确认，保留原限制，另用 `rechecked_at` 和 `recheck_status` 记录最近一次复查。手动刷新仍可立即发起读取。
+
+仅查询额度时收到的验证提示会在确认同一账号额度后更新。若实际调用也被要求验证，系统在读到更新且有剩余的额度后才对该账号做独立短检查，失败后至少等一小时再查。短检查可能消耗少量额度，只有确认成功才解除对应的调用限制。系统不会代做 Google 验证、恢复手动暂停的账号或重发原任务。
+
 面板端口 `18920` 的额度接口以账号标识索引 `accounts`。每个账号的 `five_hour`（5 小时）和 `weekly`（每周）窗口各有 `remaining_percent`（剩余百分比）和 `reset_at`（官方重置时间，Unix 秒）。在「账号 → Gemini 账号池」中，两个窗口均显示重置日期和时间。字段为 `null` 或窗口缺失时显示「重置时间待官方更新」。已确认额度耗尽时显示「额度冷却中」，到点后以新的额度读数确认是否恢复。
 
 接着问时沿用 `conversation_id`，为新消息生成新的请求编号。查回复用下方「结果与下载」中的 Gemini 查询接口。
