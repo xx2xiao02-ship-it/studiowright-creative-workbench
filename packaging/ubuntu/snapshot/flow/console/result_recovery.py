@@ -69,6 +69,20 @@ def next_candidates(store):
         ORDER BY json_extract(e.result,'$.lookup.due') LIMIT 16""", (now - TTL, now))
 
 
+def held_image_candidate(store, ident):
+    """One explicitly selected unresolved image, even after scheduled lookups ended."""
+    if not isinstance(ident, str) or not re.fullmatch(r'[0-9a-f]{16}', ident):
+        raise ValueError('invalid_task_id')
+    return store.rows("""SELECT e.* FROM flow_task_execution_rows e
+        JOIN flow_retry_roots r ON r.root_id=e.root_id AND r.state='needs_review'
+        JOIN accounts a ON a.profile=e.profile AND a.state='verified'
+        WHERE e.id=? AND e.kind='image' AND e.status='failed'
+        AND NOT EXISTS (SELECT 1 FROM flow_removed_accounts x WHERE x.profile=e.profile)
+        AND NOT EXISTS (SELECT 1 FROM flow_task_execution_rows x WHERE x.root_id=e.root_id AND x.ordinal>e.ordinal)
+        AND json_valid(e.result) AND json_extract(e.result,'$.lookup.job') IS NOT NULL
+        AND json_extract(e.result,'$.lookup.due') IS NULL""", (ident,))
+
+
 def finish_lookup(store, row, account, *, delivery=None, reason=None):
     """Compare-and-set exactly one execution, including switched attempts."""
     now = time.time()
@@ -161,11 +175,24 @@ async def download_original(console, task, flow, raw, *, observed=()):
                                        out, 'recovered-' + uuid.uuid4().hex, '.jpg' if image else '.mp4')
     if len(files) != len(ids):
         raise ValueError('incomplete_download')
-    hashes = []
-    for name in files:
+    hashes, dimensions = [], []
+    for name, item in zip(files, items):
         path = Path(name)
         if path.is_symlink() or path.resolve().parent != out.resolve() or not path.is_file():
             raise ValueError('invalid_file')
+        if image:
+            from PIL import Image
+            if path.stat().st_size > 30 * 1024 * 1024:
+                raise ValueError('invalid_image_size')
+            with Image.open(path) as saved:
+                expected = (item.width, item.height)
+                if (saved.format not in ('PNG','JPEG','WEBP') or getattr(saved,'is_animated',False)
+                        or saved.width * saved.height > 40000000
+                        or (all(expected) and saved.size != expected)
+                        or (p.get('resolution') == '2K' and (not all(expected) or max(saved.size) < 2048))):
+                    raise ValueError('original_image_size_mismatch')
+                saved.load()
+                dimensions.append(list(saved.size))
         with path.open('rb') as stream:
             header = stream.read(12)
             valid = (header.startswith((b'\xff\xd8\xff', b'\x89PNG\r\n\x1a\n'))
@@ -177,7 +204,8 @@ async def download_original(console, task, flow, raw, *, observed=()):
     digests = [h.hexdigest() for h in hashes]
     if len(set(digests)) != len(ids):
         raise ValueError('duplicate_file')
-    return dict(media_ids=ids, files=files, file_sha256=digests)
+    return dict(media_ids=ids, files=files, file_sha256=digests,
+                **({'image_dimensions': dimensions} if image else {}))
 
 
 async def read_project(console, task, account, raw):
@@ -230,20 +258,24 @@ async def read_project(console, task, account, raw):
             await page.close()
 
 
-async def check_candidate(console, row, account):
+async def check_candidate(console, row, account, *, require_ids=False):
     task = console.store.decode(dict(row))
     try:
         raw = original_receipt(console, task, account)
+        if require_ids and not raw.get('verified_media_ids'):
+            raise ValueError('missing_verified_media_ids')
         delivery = await asyncio.wait_for(read_project(console, task, account, raw), timeout=100)
         if raw != original_receipt(console, task, account):
             raise ValueError('receipt_changed')
     except Exception as exc:
+        if require_ids:
+            raise
         finish_lookup(console.store, row, account, reason=type(exc).__name__)
         return False
     return finish_lookup(console.store, row, account, delivery=delivery)
 
 
-async def tick(console):
+async def tick(console, *, held_image_id=None):
     from account_pacing import account_status
     from filelock import FileLock, Timeout
     from studiowright import paths
@@ -252,7 +284,9 @@ async def tick(console):
     if console.dispatch_limit.paused() or console.busy or console.store.rows(
             "SELECT 1 FROM flow_task_execution_rows WHERE status IN ('queued','running') LIMIT 1"):
         return
-    for row in next_candidates(console.store):
+    targeted = held_image_id is not None
+    candidates = held_image_candidate(console.store, held_image_id) if targeted else next_candidates(console.store)
+    for row in candidates:
         profile = row['profile']
         if (profile in console.balance_busy or console.remote.for_profile(profile)
                 or profile in console.store.page_incidents()):
@@ -263,6 +297,8 @@ async def tick(console):
             continue
         coordinator = Coordinator()
         window = coordinator.window(profile)
+        if targeted and (not window or window['state'] != 'result_unknown' or window['task_id'] != row['id']):
+            continue
         if window and window['state'] != 'idle' and (
                 window['state'] != 'result_unknown' or window['task_id'] != row['id']):
             continue
@@ -273,11 +309,12 @@ async def tick(console):
         try:
             lock = FileLock(str(paths.locks_dir() / (profile + '.lock')), thread_local=False)
             with lock.acquire(timeout=0):
-                if await check_candidate(console, row, account):
+                if await check_candidate(console, row, account, require_ids=targeted):
                     with closing(coordinator.connect()) as db, db:
-                        db.execute("""UPDATE windows SET state='idle',updated=?
+                        released = db.execute("""UPDATE windows SET state='idle',updated=?
                               WHERE profile=? AND task_id=? AND state='result_unknown'""",
                                    (time.time(), profile, row['id']))
+                        return released.rowcount == 1
                 return
         except Timeout:
             continue

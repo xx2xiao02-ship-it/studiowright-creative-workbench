@@ -1325,7 +1325,7 @@ class FlowPage:
                 raise FlowError(f"{why}, cannot uniquely match project images, do not resubmit")
             if on_ids:
                 on_ids(sorted(matches))
-            # Capture all grid images before navigating to any legacy edit view.
+            # Capture every native grid image before navigating to any legacy edit view.
             for item in matches.values():
                 try:
                     data = await self._grid_image_bytes(item, captured)
@@ -1333,6 +1333,15 @@ class FlowPage:
                     data = None
                 if data:
                     self.recovered_images[item.media_id] = data
+            for item in matches.values():
+                if item.media_id not in self.recovered_images and self._session is not None:
+                    try:
+                        data = await self._grid_original_image_bytes(item)
+                    except (PlaywrightError, OSError, ValueError, RuntimeError, asyncio.TimeoutError):
+                        data = None
+                    if data:
+                        self.recovered_images[item.media_id] = data
+                        record_recovery("original_image_grid_download", width=item.width, height=item.height)
             results = []
             for item in matches.values():
                 if item.media_id in self.recovered_images:
@@ -1352,9 +1361,6 @@ class FlowPage:
                     await self.reload()
 
     async def _grid_image_bytes(self, item, captured):
-        from io import BytesIO
-        from PIL import Image
-
         if not item.width or not item.height or item.width * item.height > 40000000:
             return None
         tile = self.page.locator(f"{s.IMAGE_TILE} {s.media_image(item.media_id)}")
@@ -1378,13 +1384,75 @@ class FlowPage:
                 data = await response.body()
             finally:
                 await response.dispose()
-        if len(data) > 30 * 1024 * 1024:
+        return self._validated_image(item, data)
+
+    @staticmethod
+    def _validated_image(item, data):
+        from io import BytesIO
+        from PIL import Image
+
+        if not data or len(data) > 30 * 1024 * 1024:
             return None
         with Image.open(BytesIO(data)) as image:
-            if image.format not in ("PNG", "JPEG", "WEBP") or image.size != (width, height):
+            if (image.format not in ("PNG", "JPEG", "WEBP") or image.size != (item.width, item.height)
+                    or getattr(image, "is_animated", False)):
                 return None
             image.load()
         return data
+
+    async def _grid_original_image_bytes(self, item):
+        """Read the original from the matched tile when the grid serves a thumbnail."""
+        if (not replies.is_uuid(item.media_id) or not item.width or not item.height
+                or item.width * item.height > 40000000 or self.page.url.split("?")[0].rstrip("/") != self.url):
+            return None
+        image = self.page.locator(s.media_image(item.media_id))
+        tile = self.page.locator(s.IMAGE_TILE).filter(has=image)
+        if await tile.count() != 1 or not await tile.is_visible():
+            return None
+        trigger = tile.locator(s.TILE_MENU)
+
+        async def panel(button):
+            # An unrelated open overlay must never supply the download action.
+            try:
+                await expect(button).to_have_attribute("aria-expanded", "true", timeout=4000)
+            except AssertionError as exc:
+                raise ValueError("download menu not open") from exc
+            name = await button.get_attribute("aria-controls", timeout=2000)
+            if not name or not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
+                raise ValueError("unbound download menu")
+            return self.page.locator(f'{s.OVERLAY} [role="menu"][id="{name}"]')
+
+        await tile.hover(timeout=5000)
+        await trigger.click(timeout=5000)
+        menu = await panel(trigger)
+        download = menu.locator(s.MENU_ITEM + s.icon("download"))
+        await download.hover(timeout=5000)
+        submenu = await panel(download)
+        # The size prefix alone also matches paid upscales. Accept only the explicit original.
+        original = submenu.locator(s.MENU_ITEM).filter(has_text=re.compile(
+            r"^\s*(?:\d+K\s*)?(?:原始大小|original size|original)(?:\s*\(\d+K\))?\s*$", re.I))
+        await original.first.wait_for(state="visible", timeout=4000)
+        if await original.count() != 1 or not await original.is_enabled():
+            return None
+        frame = await self.page.context.new_cdp_session(self.page)
+        try:
+            frame_id = (await frame.send("Page.getFrameTree"))["frameTree"]["frame"]["id"]
+        finally:
+            await frame.detach()
+        with tempfile.TemporaryDirectory(prefix=".flow-original-", dir=os.getenv("STUDIOWRIGHT_OUTPUT")) as folder:
+            async with DownloadCatcher(self.session, Path(folder), frame_id=frame_id) as catcher:
+                if (self.page.url.split("?")[0].rstrip("/") != self.url or await tile.count() != 1
+                        or await trigger.get_attribute("aria-expanded", timeout=2000) != "true"
+                        or await download.get_attribute("aria-expanded", timeout=2000) != "true"):
+                    return None
+                await original.click(timeout=5000)
+                if not await catcher.started(10):
+                    return None
+                saved = await catcher.saved(30)
+                if (len(catcher.names) != 1 or saved.is_symlink() or saved.resolve().parent != Path(folder).resolve()
+                        or not saved.is_file() or not 0 < saved.stat().st_size <= 30 * 1024 * 1024):
+                    return None
+                return self._validated_image(item, saved.read_bytes())
 
     @staticmethod
     async def _reload_baseline(page: Page, project_id: str):

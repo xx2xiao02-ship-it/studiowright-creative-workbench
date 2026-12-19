@@ -288,6 +288,55 @@ class ImageProjectRecovery(unittest.IsolatedAsyncioTestCase):
 
 
 class BrowserProjectRecovery(unittest.IsolatedAsyncioTestCase):
+    async def test_only_matched_tiles_original_is_clicked_and_full_file_is_required(self):
+        import shutil
+        from pathlib import Path
+        from PIL import Image
+        from playwright.async_api import async_playwright
+        self.enterContext(flow_modules())
+        from studiowright.flow import page as mod
+        chrome = shutil.which('google-chrome') or shutil.which('chromium') or r'C:\Program Files\Google\Chrome\Application\chrome.exe'
+        if not Path(chrome).is_file():
+            self.skipTest('requires Chrome')
+        project, mid, other = ident(), ident(), ident()
+        url = mod.FLOW_ROOT + 'project/' + project
+        html = f"""<meta charset="utf-8">
+          <flow-image-tile><img data-media-id="{other}"><button onclick="wrong()"><mat-icon>more_vert</mat-icon></button></flow-image-tile>
+          <flow-image-tile><img data-media-id="{mid}"><button aria-controls="root" onclick="this.setAttribute('aria-expanded','true')"><mat-icon>more_vert</mat-icon></button></flow-image-tile>
+          <div class="cdk-overlay-pane">
+           <div role="menu" id="root"><button role="menuitem" aria-controls="sizes" onmouseenter="this.setAttribute('aria-expanded','true')"><mat-icon>download</mat-icon>下载</button></div>
+           <div role="menu" id="unrelated"><button role="menuitem" onclick="wrong()">2K 原始大小 (2K)</button></div>
+           <div role="menu" id="sizes"><button role="menuitem" onclick="wrong()">4K 已高清重塑</button>
+            <button id="original" role="menuitem" onclick="actions.push('original')">2K 原始大小 (2K)</button></div>
+          </div><script>window.actions=[];function wrong(){{actions.push('wrong')}}</script>"""
+        item = SimpleNamespace(media_id=mid,width=2496,height=1664)
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(executable_path=chrome)
+            try:
+                tab = await browser.new_page()
+                await tab.route('**/*',lambda r:r.fulfill(content_type='text/html',body=html))
+                await tab.goto(url)
+                flow = mod.FlowPage(tab,project,SimpleNamespace(browser=browser))
+                sizes = iter([(512,341),(2496,1664)])
+                def capture(_session,folder,*,frame_id):
+                    self.assertTrue(frame_id)
+                    target = folder/'original.png'
+                    Image.new('RGB',next(sizes)).save(target)
+                    manager = MagicMock()
+                    manager.__aenter__.return_value = SimpleNamespace(names={'only':'original.png'},
+                        started=AsyncMock(return_value=True),saved=AsyncMock(return_value=target))
+                    return manager
+                with patch.object(mod,'DownloadCatcher',side_effect=capture) as catcher:
+                    self.assertIsNone(await flow._grid_original_image_bytes(item))
+                    data = await flow._grid_original_image_bytes(item)
+                    self.assertTrue(data.startswith(b'\x89PNG'))
+                    await tab.locator('#original').evaluate("b=>b.parentNode.append(b.cloneNode(true))")
+                    self.assertIsNone(await flow._grid_original_image_bytes(item))
+                    self.assertEqual(catcher.call_count,2)
+                self.assertEqual(await tab.evaluate('window.actions'),['original','original'])
+            finally:
+                await browser.close()
+
     async def test_chrome_delivers_without_legacy_reply_and_preserves_original_tab(self):
         import io
         import shutil
