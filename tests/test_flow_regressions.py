@@ -20,7 +20,7 @@ sys.path[:0] = [str(SNAPSHOT / 'workbench'), str(SNAPSHOT / 'flow/console')]
 from console_store import Store
 from live_pool import Conflict, RealPool
 from foreground_input import (
-    FLOW_PREFIX_CHARACTERS, FLOW_PROMPT_TEXT, FLOW_SELECT_PREFIX,
+    FLOW_PREFIX_CHARACTERS, FLOW_PROMPT_TEXT,
     InputNotSubmitted, Target, paste_and_submit_reserved,
 )
 
@@ -48,7 +48,8 @@ class FlowPromptVerification(unittest.IsolatedAsyncioTestCase):
             composer_ready_cdp=AsyncMock(return_value=True), confirm_focus=AsyncMock(return_value=True),
             copy_prompt_and_paste=AsyncMock(side_effect=self.paste),
         )
-        self.composer = SimpleNamespace(evaluate=AsyncMock(side_effect=self.evaluate_composer))
+        self.composer = SimpleNamespace(evaluate=AsyncMock(side_effect=self.evaluate_composer),
+                                        evaluate_handle=AsyncMock(side_effect=self.guard))
         self.page = SimpleNamespace(
             evaluate=AsyncMock(side_effect=lambda _, prompt: list(prompt[:5])),
             keyboard=SimpleNamespace(
@@ -73,10 +74,18 @@ class FlowPromptVerification(unittest.IsolatedAsyncioTestCase):
         self.actions.append(('paste', text))
 
     def evaluate_composer(self, script, expected=None):
-        if script == FLOW_SELECT_PREFIX:
-            return self.editor == expected
         self.assertEqual(script, FLOW_PROMPT_TEXT)
         return self.editor
+
+    def guard(self, script, parts):
+        async def evaluate(_, mode=None):
+            if mode in ('ready', 'dispose'):
+                return True
+            if self.editor != ''.join(parts):
+                return False
+            self.delete('Backspace')
+            return True
+        return SimpleNamespace(evaluate=evaluate, dispose=AsyncMock())
 
     async def submit(self, prefix_length=2):
         with (
@@ -166,11 +175,11 @@ class FlowPromptVerification(unittest.IsolatedAsyncioTestCase):
         await self.submit()
         self.assertEqual(self.actions, [('paste', '字'), ('checkpoint', '字'), ('send', '字')])
 
-    async def test_prefix_with_a_line_break_uses_temporary_paste(self):
+    async def test_short_first_line_skips_trial_without_changing_prompt(self):
         self.prompt = 'A\nB'
         await self.submit()
         self.assertEqual(self.actions, [
-            ('paste', 'A\n'), ('delete', 'A\n'), ('paste', self.prompt),
+            ('paste', self.prompt),
             ('checkpoint', self.prompt), ('send', self.prompt),
         ])
 
@@ -183,16 +192,37 @@ class FlowPromptVerification(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.actions[:3], [('insert', '👩‍💻'), ('insert', 'é'), ('delete', prefix)])
 
     async def test_changed_prefix_is_never_deleted(self):
-        def evaluate(script, expected=None):
-            if script == FLOW_SELECT_PREFIX:
-                self.editor += '意外草稿'
-            return self.evaluate_composer(script, expected)
+        def change_after_read(script, expected=None):
+            observed = self.evaluate_composer(script, expected)
+            self.editor += '意外草稿'
+            return observed
 
-        self.composer.evaluate.side_effect = evaluate
+        self.composer.evaluate.side_effect = change_after_read
         with self.assertRaisesRegex(InputNotSubmitted, '^flow_prefix_changed_before_deletion$'):
             await self.submit()
+        self.assertEqual(self.editor, '第一意外草稿')
         self.page.keyboard.press.assert_not_awaited()
         self.driver.copy_prompt_and_paste.assert_not_awaited()
+        self.send.assert_not_awaited()
+
+
+    async def test_newline_at_four_never_enters_the_trial(self):
+        self.prompt = '---\nline'
+        await self.submit(prefix_length=3)
+        self.assertEqual(self.actions[:4], [('insert', '-')] * 3 + [('delete', '---')])
+        self.assertEqual(self.editor, self.prompt)
+
+    async def test_prefix_timeout_rolls_back_without_pasting(self):
+        async def stall(script, expected=None):
+            await asyncio.Event().wait()
+
+        self.composer.evaluate.side_effect = stall
+        with patch('foreground_input.FLOW_PROMPT_TIMEOUT', .2):
+            with self.assertRaisesRegex(InputNotSubmitted, '^prompt_prefix_timeout$'):
+                await self.submit()
+        self.assertEqual(self.editor, '')
+        self.driver.copy_prompt_and_paste.assert_not_awaited()
+        self.checkpoint.assert_not_awaited()
         self.send.assert_not_awaited()
 
 

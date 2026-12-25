@@ -38,18 +38,54 @@ FLOW_PREFIX_CHARACTERS = """prompt => {
     return characters;
 }"""
 
-FLOW_SELECT_PREFIX = r"""(editor, expected) => {
-    if (!document.hasFocus() || !editor.contains(document.activeElement) ||
-        (""" + FLOW_PROMPT_TEXT + r""")(editor).replace(/\r\n/g, '\n') !== expected) {
-        return false;
-    }
-    const range = document.createRange();
-    range.selectNodeContents(editor);
-    const selection = document.getSelection();
-    selection.removeAllRanges();
-    selection.addRange(range);
-    return true;
+# Pin the actual DOM node. A replacement locator or a user edit invalidates ownership.
+FLOW_PREFIX_GUARD = r"""(editor, parts) => {
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    const focused = () => editor.isConnected && editor.isContentEditable &&
+        document.hasFocus() && document.activeElement === editor;
+    const extras = 'img,video,audio,input,button,[contenteditable=false],.mention-chip,.chip-container';
+    if (!focused() || editor.textContent || editor.querySelector(extras)) return null;
+    let count = 0, ownedText = null;
+    const listen = (type, fn) => document.addEventListener(type, fn,
+        {capture:true, signal:controller.signal});
+    for (const name of ['keydown','pointerdown','paste','drop','compositionstart','focusout'])
+        listen(name, stop);
+    listen('input', e => {
+        if (!e.isTrusted || e.target !== editor || e.inputType !== 'insertText' ||
+            count >= parts.length || e.data !== parts[count]) return stop();
+        count++;
+        ownedText = document.getSelection()?.anchorNode;
+    });
+    const expiry = setTimeout(stop, 7000);
+    return (mode) => {
+        const active = !controller.signal.aborted;
+        if (mode === 'ready') return active && focused() && !editor.querySelector(extras) &&
+            editor.textContent.replace(/\u00a0/g, ' ') === parts.slice(0, count).join('');
+        stop();
+        clearTimeout(expiry);
+        if (mode === 'dispose' || !active || !focused() || !count ||
+            (mode === 'complete' && count !== parts.length) || editor.querySelector(extras))
+            return false;
+        const expected = parts.slice(0, count).join('');
+        const node = editor.firstChild?.nodeName === 'P' ? editor.firstChild : editor;
+        if (node !== editor && editor.childNodes.length !== 1) return false;
+        if (node.childNodes.length !== 1 || node.firstChild.nodeType !== Node.TEXT_NODE ||
+            node.firstChild !== ownedText || node.textContent !== expected) return false;
+        const sel = document.getSelection();
+        if (!sel?.isCollapsed || !editor.contains(sel.anchorNode)) return false;
+        const range = document.createRange();
+        range.selectNodeContents(node.firstChild);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        // Check and delete in one browser turn, without a delayed global Backspace.
+        return document.execCommand('delete') && editor.textContent === '';
+    };
 }"""
+
+
+async def _end_prefix(guard, mode):
+    return await guard.evaluate('(finish, mode) => finish && finish(mode)', mode)
 
 
 async def read_flow_prompt(composer):
@@ -174,33 +210,60 @@ async def _flow_prompt_step(step, deadline, record):
                elapsed_ms=round((loop.time() - started) * 1000))
 
 
-async def _prepare_flow_prefix(driver, page, composer, target, prompt, record):
-    if await driver.composer_text(page, composer) not in ('', '\n'):
-        raise InputNotSubmitted('composer_not_empty')
-    characters = await page.evaluate(FLOW_PREFIX_CHARACTERS, prompt)
-    if len(characters) >= 2:
-        characters = characters[:random.randint(2, len(characters))]
-        prefix = ''.join(characters)
-        record('flow_prefix_input_started', characters=len(characters))
-        if '\n' in prefix or '\r' in prefix:
-            # Paste preserves line breaks without triggering an Enter shortcut.
-            await driver.copy_prompt_and_paste(page, composer, target, prefix)
-        else:
-            if not await driver.confirm_focus(target, page, composer):
-                raise InputNotSubmitted('window_focus_lost')
-            for character in characters:
-                await page.keyboard.insert_text(character)
-        await _verify_prompt(driver, page, composer, target, prefix, check_focus_while_waiting=False)
-        if not await composer.evaluate(FLOW_SELECT_PREFIX, prefix):
-            raise InputNotSubmitted('flow_prefix_changed_before_deletion')
-        await page.keyboard.press('Backspace')
-        if await driver.composer_text(page, composer) not in ('', '\n'):
-            raise InputNotSubmitted('flow_prefix_deletion_incomplete')
-
 async def enter_hybrid_prompt(driver, page, composer, target, prompt, record, *, deadline):
-    async with _flow_prompt_step('prefix', deadline, record):
-        await _prepare_flow_prefix(driver, page, composer, target, prompt, record)
+    from task_coordinator import preparation_safe
+    guard = None
+    try:
+        async with _flow_prompt_step('prefix', deadline, record):
+            if await driver.composer_text(page, composer) not in ('', '\n'):
+                raise InputNotSubmitted('composer_not_empty')
+            parts = []
+            for char in await page.evaluate(FLOW_PREFIX_CHARACTERS, prompt):
+                if any(c in '\r\n\t\v\f\u2028\u2029' for c in char):
+                    break
+                parts.append(char)
+            # A final line break becomes an empty paragraph in Chrome. Never
+            # trial-paste multiline content or wait for invisible trailing whitespace.
+            lengths = [n for n in range(2, len(parts)+1) if not parts[n-1].isspace()]
+            if lengths:
+                n = random.randint(2, len(parts))
+                parts = parts[:min(lengths, key=lambda size: abs(size-n))]
+                if not await driver.confirm_focus(target, page, composer):
+                    raise InputNotSubmitted('window_focus_lost')
+                guard = await composer.evaluate_handle(FLOW_PREFIX_GUARD, parts)
+                record('flow_prefix_input_started', characters=len(parts))
+                for char in parts:
+                    if not await _end_prefix(guard, 'ready'):
+                        raise InputNotSubmitted('flow_prefix_editor_changed')
+                    await page.keyboard.insert_text(char)
+                await _verify_prompt(driver, page, composer, target, ''.join(parts), check_focus_while_waiting=False)
+                if not await _end_prefix(guard, 'complete'):
+                    raise InputNotSubmitted('flow_prefix_changed_before_deletion')
+                if await driver.composer_text(page, composer) not in ('', '\n'):
+                    raise InputNotSubmitted('flow_prefix_deletion_incomplete')
+    except BaseException as error:
+        if guard is not None:
+            outcome = 'preserved'
+            try:
+                async with asyncio.timeout(1):
+                    if (str(error) != 'window_focus_lost' and preparation_safe()
+                            and await driver.confirm_focus(target, page, composer)
+                            and await _end_prefix(guard, 'rollback')):
+                        outcome = 'removed'
+            except Exception:
+                outcome = 'unconfirmed'
+            record('flow_prefix_rollback', outcome=outcome)
+        raise
+    finally:
+        if guard is not None:
+            try:
+                async with asyncio.timeout(.3):
+                    await _end_prefix(guard, 'dispose')
+                    await guard.dispose()
+            except Exception:
+                pass
     async with _flow_prompt_step('paste', deadline, record):
+        await _require_empty_prompt_target(driver, page, composer)
         await driver.copy_prompt_and_paste(page, composer, target, prompt)
     async with _flow_prompt_step('verify', deadline, record):
         await _verify_prompt(driver, page, composer, target, prompt)

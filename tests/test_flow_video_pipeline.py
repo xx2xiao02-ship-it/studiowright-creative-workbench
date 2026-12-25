@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import importlib.util
 import json
 import sys
@@ -21,6 +22,16 @@ def load_file(name, path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@contextmanager
+def console_directory():
+    with tempfile.TemporaryDirectory() as directory:
+        try:
+            yield directory
+        finally:
+            # Windows cannot remove SQLite files until cyclic mock references are released.
+            gc.collect()
 
 
 @contextmanager
@@ -111,7 +122,7 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
 
     def test_timeout_receipt_is_reconciled_once_without_new_attempt(self):
         import hashlib
-        with flow_modules() as runtime, tempfile.TemporaryDirectory() as directory:
+        with flow_modules() as runtime, console_directory() as directory:
             store = runtime.Store(Path(directory) / 'console-data')
             params = dict(prompt='rain', count=1)
             task = store.create_task('profile', 'project', 'image', params, 'key', auto_retry=False)
@@ -451,7 +462,7 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
 
     async def test_flow_submit_uses_guarded_input_before_the_submit_checkpoint(self):
         with flow_modules(), tempfile.TemporaryDirectory() as home:
-            from foreground_input import FLOW_SELECT_PREFIX, InputNotSubmitted, Target
+            from foreground_input import InputNotSubmitted, Target
             from provider_paste_hooks import flow_submit
 
             for scenario, prompt in (('text', 'A small blue mug on a wooden desk.'),
@@ -477,9 +488,18 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
                         editor += args[-1]
                         actions.append(('paste', args[-1]))
 
-                    composer = SimpleNamespace(evaluate=AsyncMock(
-                        side_effect=lambda script, expected=None: editor == expected if script == FLOW_SELECT_PREFIX else editor,
-                    ))
+                    async def guard(script, parts):
+                        async def evaluate(_, mode=None):
+                            if mode in ('ready', 'dispose'):
+                                return True
+                            if editor != ''.join(parts):
+                                return False
+                            await delete('Backspace')
+                            return True
+                        return SimpleNamespace(evaluate=evaluate, dispose=AsyncMock())
+
+                    composer = SimpleNamespace(evaluate=AsyncMock(side_effect=lambda script: editor),
+                                               evaluate_handle=guard)
                     page = SimpleNamespace(
                         evaluate=AsyncMock(return_value=list(prompt[:5])),
                         keyboard=SimpleNamespace(insert_text=insert, press=delete),
@@ -508,15 +528,16 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
                         if scenario == 'focus_lost':
                             with self.assertRaisesRegex(InputNotSubmitted, '^window_focus_lost$'):
                                 await flow_submit(**kwargs)
-                            self.assertEqual(actions, [('insert', 'A'), ('insert', ' ')])
+                            self.assertEqual(actions, [('insert', 'A'), ('insert', ' '), ('insert', 's')])
                             driver.confirm_focus.assert_awaited()
                             self.assertEqual(driver.confirm_focus.await_count, 2)
                         else:
                             await flow_submit(**kwargs)
                             self.assertEqual(editor, prompt)
-                            prefix_input = [('paste', 'A\n')] if scenario == 'multiline' else [('insert', 'A'), ('insert', ' ')]
+                            prefix_input = [] if scenario == 'multiline' else [
+                                ('insert', 'A'), ('insert', ' '), ('insert', 's'), ('delete', 'A s')]
                             self.assertEqual(actions, [
-                                *prefix_input, ('delete', prompt[:2]), ('paste', prompt), 'checkpoint', 'click_started', 'submit',
+                                *prefix_input, ('paste', prompt), 'checkpoint', 'click_started', 'submit',
                             ])
 
     async def test_submit_timing_is_recorded_once_only_after_desktop_lease_release(self):
@@ -626,7 +647,7 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
                             page.reload.assert_not_awaited()
 
     async def test_upload_dialog_keeps_review_evidence_and_switches_only_before_submit(self):
-        with flow_modules() as runtime, tempfile.TemporaryDirectory() as directory:
+        with flow_modules() as runtime, console_directory() as directory:
             from studiowright.flow.page import FLOW_ROOT, ReferenceUploadBlocked
             from studiowright.studio import Studio
 
@@ -675,7 +696,7 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNone(console.store.claim(set()))
 
     async def test_prompt_prefix_timeout_switches_only_before_submission(self):
-        with flow_modules() as runtime, tempfile.TemporaryDirectory() as directory:
+        with flow_modules() as runtime, console_directory() as directory:
             from foreground_input import InputNotSubmitted
 
             for stage in ('preparing', 'submitting'):
@@ -711,7 +732,7 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(attempts, [('primary', 'failed')])
 
     async def test_missing_account_model_switches_three_times_under_the_original_task(self):
-        with flow_modules() as runtime, tempfile.TemporaryDirectory() as directory:
+        with flow_modules() as runtime, console_directory() as directory:
             from studiowright.flow.page import FlowModelUnavailable
 
             model = 'nano-banana-2.1'
@@ -750,7 +771,7 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(console.store.claim(set()))
 
     async def test_old_missing_model_receipt_can_resume_once_and_requires_no_submit_checkpoint(self):
-        with flow_modules() as runtime, tempfile.TemporaryDirectory() as directory:
+        with flow_modules() as runtime, console_directory() as directory:
             project = str(uuid.uuid4())
             source = {'profile':'primary','project_id':project,'kind':'image','status':'failed',
                       'error':"FlowError: the model 'Nano Banana 2.1' is not offered on this account (screenshot: incident.png)"}
@@ -790,7 +811,7 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
                 await finish.wait()
                 return {'stage': 'delivered', 'files': ['fixture.mp4']}
 
-        with flow_modules() as runtime, tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup, \
+        with flow_modules() as runtime, console_directory() as directory, ExitStack() as cleanup, \
                 patch('task_coordinator.Coordinator', return_value=SimpleNamespace(events=lambda _: [])):
             open_database = runtime.Store.connect
 
@@ -899,7 +920,7 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([(clip.media_id, clip.url) for clip in clips], [(media, None)])
 
     async def test_flow_rejection_records_http_and_service_codes_in_the_task(self):
-        with flow_modules() as runtime, tempfile.TemporaryDirectory() as directory:
+        with flow_modules() as runtime, console_directory() as directory:
             from studiowright.flow import page as flow_page
             from studiowright.studio import Studio
 
