@@ -52,6 +52,8 @@ class Coordinator:
         with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM windows WHERE profile=?', (profile,)).fetchone()
+            if row and row['state']=='blocked_draft':
+                raise CoordinationBlocked('existing_flow_draft')
             if row and row['state']=='needs_verification':
                 raise CoordinationBlocked('task_window_requires_login')
             if row and row['state'] in ('submitting','submitted','generated','result_unknown'):
@@ -93,12 +95,30 @@ class Coordinator:
             row=db.execute('SELECT stage FROM windows WHERE profile=? AND task_id=?',(profile,task_id)).fetchone()
             if not row:
                 return
+            draft = draft or reason in ('existing_flow_draft', 'existing_flow_attachments')
             state = ('blocked_draft' if draft else 'idle') if success or row['stage']=='preparing' else 'result_unknown'
             if reason=='task_window_requires_login' and state!='result_unknown':
                 state='needs_verification'
             db.execute('UPDATE windows SET state=?,updated=? WHERE profile=? AND task_id=?',
                        (state,time.time(),profile,task_id))
         self.event(profile,task_id,'window_retained',state=state)
+
+    def reconcile_draft(self, profile, target, verdict):
+        """Called under the profile lock after inspecting the verified project tab."""
+        if not target or verdict not in ('ok', 'draft'):
+            return False
+        with closing(self.connect()) as db, db:
+            if verdict == 'draft':
+                changed = db.execute("""INSERT INTO windows VALUES(?,?,NULL,'preparing','blocked_draft',?)
+                    ON CONFLICT(profile) DO UPDATE SET state='blocked_draft',stage='preparing',
+                    target_id=excluded.target_id,updated=excluded.updated WHERE windows.state='idle'""",
+                    (profile, target, time.time())).rowcount
+            else:
+                changed = db.execute("""UPDATE windows SET state='idle',updated=? WHERE profile=?
+                    AND target_id=? AND state='blocked_draft'""", (time.time(), profile, target)).rowcount
+        if changed:
+            self.event(profile, None, 'draft_blocked' if verdict == 'draft' else 'draft_released')
+        return bool(changed)
 
     def release_verified(self, profile):
         with closing(self.connect()) as db, db:

@@ -471,7 +471,7 @@ class Console:
                     if not self.test:
                         from task_coordinator import Coordinator
                         held = {w['profile'] for w in Coordinator().status()['windows']
-                                if w['state'] in ('submitting','submitted','generated','result_unknown','needs_verification')}
+                                if w['state'] in ('submitting','submitted','generated','result_unknown','needs_verification','blocked_draft')}
                         allowed -= held - self.busy
                     if self.test and not database.exists():
                         allowed = {a['profile'] for a in accounts}  # FakeAdapter fixture only.

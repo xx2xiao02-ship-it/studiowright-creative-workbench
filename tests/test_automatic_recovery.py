@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import closing
 from io import BytesIO
 import json
 import sqlite3
@@ -71,7 +72,7 @@ class AutomaticRecoverySafety(unittest.IsolatedAsyncioTestCase):
             with self.subTest(label=label), fixture_directory() as directory:
                 root=Path(directory)
                 coordinator=Coordinator(root/'coordination')
-                with sqlite3.connect(coordinator.path) as db:
+                with closing(sqlite3.connect(coordinator.path)) as db, db:
                     db.execute('INSERT INTO windows VALUES(?,?,?,?,?,?)',('a','tab',owner,'submitted',state,updated))
                 if maintenance:
                     (root/'maintenance').touch()

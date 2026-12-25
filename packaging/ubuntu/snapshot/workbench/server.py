@@ -676,6 +676,10 @@ def check_library_storage_target(current, requested, required_bytes):
             'minimum_bytes': minimum, 'active': False}
 
 
+def checks_need_draft_sync(page, held):
+    return (page == 'draft' and not held) or (page == 'ok' and held)
+
+
 def readiness_repair_accounts(payload, checks, *, automatic=False):
     """Only idle, enabled, unready accounts may be changed by the circle."""
     busy = set(payload.get('busy', []))
@@ -1149,6 +1153,15 @@ class Sources:
                         a for a in payload['accounts']
                         if a['review_expired'] and a['profile'] not in busy and a['profile'] not in auto_blocked
                     ]
+                    # Inspect under the profile lock, without navigating or clearing anything.
+                    for a in payload['accounts']:
+                        p = a['profile']
+                        held = windows.get(p, {}).get('state') == 'blocked_draft'
+                        if (a['repairable'] and a['projects'] and not a['review_task']
+                                and not a['automatic_recovery_blocked'] and p not in busy
+                                and not payload.get('operator_dispatch_paused')
+                                and checks_need_draft_sync(before_checks.get(p), held)):
+                            recovery_payload['accounts'].append(dict(a, sync_draft_only=True))
                 recovery_payload['safe_only'] = True
             if recovery_payload['accounts']:
                 result = subprocess.run([str(python),'-B',str(recovery)],input=json.dumps(recovery_payload).encode(),
@@ -1193,7 +1206,7 @@ class Sources:
         recovery_clock = time.monotonic()
         for profile, item in repairs.items():
             page = checks.get(profile)
-            if (item.get('attempts') == RECOVERY_ATTEMPTS
+            if ((item.get('attempts') == RECOVERY_ATTEMPTS or 'restart' in item.get('actions', []))
                     and item.get('page') in RETRYABLE_PAGE_STATES and page in RETRYABLE_PAGE_STATES):
                 self._automatic_recovery_after[profile] = (recovery_clock + FLOW_RECOVERY_RECHECK_SECONDS, page)
             elif automatic and page in ('ok', 'draft', 'login', 'verification_required'):

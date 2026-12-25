@@ -1402,7 +1402,7 @@ class RealPool:
         coordination = snapshot.get('flow_coordination')
         windows = (coordination.get('windows') or []) if isinstance(coordination, dict) else []
         return {w['profile'] for w in windows if isinstance(w, dict) and isinstance(w.get('profile'), str)
-                and w.get('state') in ('result_unknown', 'needs_verification')}
+                and w.get('state') in ('result_unknown', 'needs_verification', 'blocked_draft')}
 
     @staticmethod
     def _flow_dispatch_accounts(snapshot):
