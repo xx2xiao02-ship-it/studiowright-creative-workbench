@@ -1,7 +1,6 @@
 """Prepare bounded local image/video samples; never contacts a provider."""
 import base64
 import io
-import json
 import math
 import re
 import shutil

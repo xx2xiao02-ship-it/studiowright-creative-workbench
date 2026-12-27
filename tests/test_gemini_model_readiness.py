@@ -1,5 +1,6 @@
 """Model checks run through the normal official queue with per-model receipts."""
 import json
+import subprocess
 import sys
 import threading
 import unittest
@@ -51,6 +52,25 @@ class GeminiModelReadiness(unittest.TestCase):
     def finish_success(self, job, response):
         self.official.finish(job, {'status': 'completed', 'submitted': True, 'response': response,
                                    'native': str(uuid4())})
+
+    def test_catalog_timeout_does_not_abort_other_accounts(self):
+        self.runtime.settings = lambda: {'accounts': self.available}
+        self.runtime.account = lambda key: {'email': key + '@example.test'}
+        self.runtime.invalidate_catalog = Mock()
+
+        def discover(account, env):
+            if account['email'].startswith(ACCOUNT):
+                raise subprocess.TimeoutExpired('catalog', 1)
+            return {'tier_id': 'pro', 'tier_name': 'Google AI Pro', 'models': [NEON], 'incomplete': False}
+
+        with patch('official_pool.read_catalog', side_effect=discover):
+            results = self.official.refresh_model_catalogs(self.items)
+        self.assertEqual({row['account_key']: row['status'] for row in results},
+                         {ACCOUNT: 'catalog_unavailable', OTHER: 'confirmed'})
+        with self.pool.connection() as db:
+            saved = db.execute('SELECT account_key FROM official_model_catalog').fetchall()
+        self.assertEqual([row[0] for row in saved], [OTHER])
+        self.runtime.invalidate_catalog.assert_called_once()
 
     def test_reuses_only_exact_receipts_and_runs_remaining_checks_behind_business(self):
         original = self.submit(ACCOUNT, NEON)

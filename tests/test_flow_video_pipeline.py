@@ -1,13 +1,13 @@
 import asyncio
 import gc
 import importlib.util
+import itertools
 import json
 import sys
 import tempfile
 import unittest
 import uuid
 from contextlib import ExitStack, contextmanager, suppress
-from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -425,7 +425,7 @@ class FlowVideoPipeline(unittest.IsolatedAsyncioTestCase):
                         "button.chip-container-disabled mat-icon:text-is('error')": invalid,
                     }[selector]))
                     flow = flow_page.FlowPage(page, 'fixture-project')
-                    with patch.object(flow_page, 'time', SimpleNamespace(monotonic=count().__next__)), \
+                    with patch.object(flow_page, 'time', SimpleNamespace(monotonic=itertools.count().__next__)), \
                             patch.object(flow_page, 'asyncio', SimpleNamespace(sleep=AsyncMock())):
                         if scenario in ('wrong_frame', 'unusable'):
                             error = flow_page.FrameSelectionError if scenario == 'wrong_frame' else flow_page.FlowError

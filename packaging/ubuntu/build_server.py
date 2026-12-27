@@ -16,6 +16,11 @@ DIST = BASE / 'dist'
 SNAPSHOT_MANIFEST = 'snapshot-manifest.json'
 
 
+def file_sha256(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
 def snapshot_entry(root, name):
     relative = PurePosixPath(name)
     if (not relative.parts or relative.is_absolute() or '..' in relative.parts
@@ -52,10 +57,12 @@ def verify_snapshot(root, destination=None):
                              + '。确认源码后用 --refresh-snapshot 更新清单。')
     for name, expected in manifest.items():
         source = snapshot_entry(root, name)
-        data = source.read_bytes()
         if not isinstance(expected, str) or not re.fullmatch('[0-9a-f]{64}', expected):
             raise ValueError(f'快照文件指纹格式错误：{name}')
-        if hashlib.sha256(data).hexdigest() != expected:
+        # When staging, write the exact bytes that passed verification.
+        data = source.read_bytes() if destination is not None else None
+        actual = file_sha256(source) if data is None else hashlib.sha256(data).hexdigest()
+        if actual != expected:
             raise ValueError(f'快照文件与清单不符：{name}。确认源码后用 --refresh-snapshot 更新清单。')
         if destination is not None:
             target = destination / name
@@ -74,7 +81,7 @@ def refresh_snapshot(root):
     if not names:
         raise ValueError('此目录没有 Git 跟踪的快照文件。')
     manifest = {
-        name: hashlib.sha256(snapshot_entry(root, name).read_bytes()).hexdigest()
+        name: file_sha256(snapshot_entry(root, name))
         for name in sorted(names)
     }
     (root / SNAPSHOT_MANIFEST).write_text(
@@ -116,13 +123,13 @@ def build(STAGE, archive, output, release=None):
     manifest = {}
     for path in sorted(STAGE.rglob('*')):
         if path.is_file() and not path.is_symlink() and path.name != 'manifest.json':
-            manifest[path.relative_to(STAGE).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+            manifest[path.relative_to(STAGE).as_posix()] = file_sha256(path)
     (STAGE / 'manifest.json').write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding='utf-8')
     with tarfile.open(archive, 'w:gz', compresslevel=1) as tar:
         for path in sorted(STAGE.rglob('*')):
             if path.is_file() and not path.is_symlink():
                 tar.add(path, arcname=path.relative_to(STAGE).as_posix(), recursive=False)
-    sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+    sha = file_sha256(archive)
     lines = [
         '#!/bin/sh',
         'set -eu',

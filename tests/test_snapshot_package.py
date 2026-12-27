@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'packaging' / 'ubuntu'))
-from build_server import SNAPSHOT_MANIFEST, refresh_snapshot, verify_snapshot
+from build_server import SNAPSHOT_MANIFEST, file_sha256, refresh_snapshot, verify_snapshot
 from test_flow_regressions import fixture_directory
 
 
@@ -20,6 +20,20 @@ class SnapshotPackageTests(unittest.TestCase):
         self.program.write_bytes(b'print("fixture")\n')
         self.checksums = {'program.py': hashlib.sha256(self.program.read_bytes()).hexdigest()}
         self.manifest.write_text(json.dumps(self.checksums), encoding='utf-8')
+
+    def test_checksum_reads_large_payload_without_loading_it_all_at_once(self):
+        payload = self.root / 'payload.tar.gz'
+        block = bytes(range(256)) * 4096
+        expected = hashlib.sha256()
+        with payload.open('wb') as stream:
+            for _ in range(4):
+                stream.write(block)
+                expected.update(block)
+            stream.write(b'end')
+            expected.update(b'end')
+        with patch.object(Path, 'read_bytes', side_effect=AssertionError('unexpected full read')):
+            self.assertEqual(file_sha256(payload), expected.hexdigest())
+            self.assertEqual(verify_snapshot(self.snapshot), 1)
 
     def test_stages_only_files_listed_in_manifest(self):
         (self.snapshot / 'local-settings.json').write_text('fixture', encoding='utf-8')

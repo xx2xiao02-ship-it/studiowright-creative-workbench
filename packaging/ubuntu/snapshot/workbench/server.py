@@ -19,7 +19,6 @@ import subprocess
 import threading
 from dispatch_limit import DispatchBusy
 import time
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from functools import lru_cache
 from pathlib import Path

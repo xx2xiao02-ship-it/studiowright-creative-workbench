@@ -74,9 +74,11 @@ def main():
     result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace')
     if result.returncode:
         raise RuntimeError('操作端编译未完成：\n' + result.stdout + result.stderr)
+    with output.open('rb') as stream:
+        checksum = hashlib.file_digest(stream, 'sha256').hexdigest()
     print(json.dumps({'windows_installer': str(output), 'files': count,
                       'bytes': output.stat().st_size,
-                      'sha256': hashlib.sha256(output.read_bytes()).hexdigest()}))
+                      'sha256': checksum}))
 
 
 if __name__ == '__main__':

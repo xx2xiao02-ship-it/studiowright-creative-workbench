@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -347,26 +347,3 @@ def matching_videos(payload: Any, project: str, prompt: str, before: set[str],
             if record.media_id == row[0] and record.status == STATUS_DONE:
                 result[record.media_id] = record
     return result
-
-
-def new_media(
-    before: set[str],
-    listed: Sequence[MediaItem],
-    since: float | None,
-    count: int,
-    kind: str = "image",
-) -> list[MediaItem]:
-    """The newest ``count`` media of ``kind`` that were not on the grid before a job.
-
-    ``listed`` is newest first. The grid shows only the tiles near the top, so a medium
-    missing from ``before`` is not new by itself; when the list carries creation times, it
-    must also be created after ``since``.
-    """
-    fresh = [
-        item
-        for item in listed
-        if item.media_id not in before
-        and item.kind == kind
-        and (since is None or item.created is None or item.created >= since)
-    ]
-    return fresh[:count]

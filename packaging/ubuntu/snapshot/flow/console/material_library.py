@@ -33,6 +33,10 @@ AUDIO_CATEGORY_SQL = """
              THEN 'music' ELSE 'other' END
     )
 """
+ASSET_SELECT = (
+    f"SELECT a.*, CASE WHEN a.media_type='audio' THEN {AUDIO_CATEGORY_SQL} END AS audio_category "
+    "FROM assets a"
+)
 
 
 def duration_bound(value):
@@ -69,6 +73,7 @@ class Library(TagIndex):
               id TEXT PRIMARY KEY, sha256 TEXT NOT NULL UNIQUE, relative_path TEXT NOT NULL,
               media_type TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL,
               width INTEGER, height INTEGER, duration REAL, added REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS assets_page ON assets(added DESC,id);
             CREATE TABLE IF NOT EXISTS origins(
               source TEXT NOT NULL, source_id TEXT NOT NULL, asset_id TEXT NOT NULL,
               account_id TEXT, account_email TEXT, project_id TEXT, media_id TEXT,
@@ -286,44 +291,49 @@ class Library(TagIndex):
 
     def get(self, ident):
         with self.connect() as c:
-            row = c.execute(
-                f"SELECT a.*, CASE WHEN a.media_type='audio' THEN {AUDIO_CATEGORY_SQL} END AS audio_category "
-                "FROM assets a WHERE a.id=?", (ident,)
-            ).fetchone()
-            if not row:
-                return None
-            result = dict(row)
-            result.pop("relative_path")
-            result["origins"] = [
-                dict(r)
-                for r in c.execute(
-                    "SELECT * FROM origins WHERE asset_id=? ORDER BY source,source_id", (ident,)
-                )
-            ]
-            for origin in result["origins"]:
-                origin.pop("asset_id")
-                origin["details"] = json.loads(origin["details"])
-                if isinstance(origin["details"], dict) and "style_id" in origin["details"]:
-                    origin["style_id"] = origin["details"]["style_id"]
-            original_names = [origin["details"].get("original_name") for origin in result["origins"]
-                              if isinstance(origin["details"], dict)]
-            original_name = next((name for name in original_names if isinstance(name, str) and name), None)
-            if original_name:
-                result["original_name"] = original_name
-            if result["media_type"] != "audio":
-                result.pop("audio_category")
-            result["tags"] = [
-                r[0]
-                for r in c.execute(
-                    "SELECT value FROM tags WHERE asset_id=? ORDER BY value", (ident,)
-                )
-            ]
-            result["url"] = f"/api/library/{ident}/file"
-            result.update(self.dimension_data(c, ident))
-            result["thumbnail"] = (
-                f"/api/library/{ident}/thumbnail" if result["media_type"] == "image" else None
-            )
-            return result
+            c.execute("BEGIN")
+            items = self._items(c, c.execute(ASSET_SELECT + " WHERE a.id=?", (ident,)))
+            return items[0] if items else None
+
+    def _items(self, c, rows):
+        """Hydrate one ordered page in the caller's read transaction, without joining unrelated tags."""
+        items = {r["id"]: dict(r) for r in rows}
+        if not items:
+            return []
+        ids = tuple(items)
+        # Pages contain at most 100 assets. Only placeholders are interpolated.
+        selected = "WHERE asset_id IN (" + ",".join("?" for _ in ids) + ")"
+        for ident, item in items.items():
+            item.pop("relative_path")
+            if item["media_type"] != "audio":
+                item.pop("audio_category")
+            item["origins"] = []
+            item["tags"] = []
+            item["url"] = f"/api/library/{ident}/file"
+            item["thumbnail"] = f"/api/library/{ident}/thumbnail" if item["media_type"] == "image" else None
+
+        for row in c.execute(f"SELECT * FROM origins {selected} ORDER BY asset_id,source,source_id", ids):
+            origin = dict(row)
+            item = items[origin.pop("asset_id")]
+            details = origin["details"] = json.loads(origin["details"])
+            if isinstance(details, dict):
+                if "style_id" in details:
+                    origin["style_id"] = details["style_id"]
+                name = details.get("original_name")
+                if isinstance(name, str) and name:
+                    item.setdefault("original_name", name)
+            item["origins"].append(origin)
+        for ident, value in c.execute(f"SELECT asset_id,value FROM tags {selected} ORDER BY asset_id,value", ids):
+            items[ident]["tags"].append(value)
+        sources = {ident: [] for ident in ids}
+        for row in c.execute(f"SELECT asset_id,dimension,value,source FROM dimension_tags {selected} "
+                             "ORDER BY asset_id,dimension,value,source", ids):
+            source = dict(row)
+            sources[source.pop("asset_id")].append(source)
+        jobs = {row["asset_id"]: dict(row) for row in c.execute(f"SELECT * FROM index_jobs {selected}", ids)}
+        for ident, item in items.items():
+            item.update(self.dimension_data(sources[ident], jobs.get(ident)))
+        return list(items.values())
 
     def backfill_audio_durations(self):
         with self.connect() as c:
@@ -443,22 +453,21 @@ class Library(TagIndex):
             )
             args.extend([q] * 9)
         where = " WHERE " + " AND ".join(filters) if filters else ""
+        start = (page - 1) * limit if offset is None else offset
         with self.connect() as c:
-            prefix, labels = self.search_labels(c) if "{labels}" in where else ("", "dimension_tags")
+            prefix, labels = self.search_labels(c)
+            query_prefix = prefix if "{labels}" in where else ""
             where = where.format(labels=labels)
             c.execute("BEGIN")
-            total = c.execute(prefix + "SELECT count(*) FROM assets a" + where, args).fetchone()[0]
-            ids = [
-                r[0]
-                for r in c.execute(
-                    prefix + "SELECT a.id FROM assets a"
-                    + where
-                    + " ORDER BY a.added DESC,a.id LIMIT ? OFFSET ?",
-                    (*args, limit, (page - 1) * limit if offset is None else offset),
-                )
-            ]
-            stats = dict(c.execute("SELECT media_type,count(*) FROM assets GROUP BY media_type"))
-            stats["bytes"] = c.execute("SELECT coalesce(sum(size),0) FROM assets").fetchone()[0]
+            rows = c.execute(query_prefix + ASSET_SELECT + where + " ORDER BY a.added DESC,a.id LIMIT ? OFFSET ?",
+                             (*args, limit, start))
+            items = self._items(c, rows)
+            sizes = c.execute("SELECT media_type,count(*),sum(size) FROM assets GROUP BY media_type").fetchall()
+            counts = {kind: count for kind, count, _ in sizes}
+            stats = {**counts, "bytes": sum(size for _, _, size in sizes)}
+            facets = self._facets(c, prefix, labels, counts)
+            total = (c.execute(query_prefix + "SELECT count(*) FROM assets a" + where, args).fetchone()[0]
+                     if where else facets["counts"]["total"])
             accounts = [
                 r[0]
                 for r in c.execute(
@@ -466,20 +475,17 @@ class Library(TagIndex):
                 )
             ]
             tags = [r[0] for r in c.execute("SELECT value FROM tags UNION SELECT value FROM dimension_tags WHERE source='music_prompt' ORDER BY value")]
-            pending = c.execute(
-                "SELECT count(*) FROM archive_queue WHERE state!='done'"
-            ).fetchone()[0]
-            errors = c.execute(
-                "SELECT count(*) FROM archive_queue WHERE error IS NOT NULL AND state!='done'"
-            ).fetchone()[0]
+            pending, errors = c.execute(
+                "SELECT count(*),count(error) FROM archive_queue WHERE state!='done'"
+            ).fetchone()
         return {
-            "items": [self.get(i) for i in ids],
+            "items": items,
             "total": total,
             "page": page,
             "pages": max(1, (total + limit - 1) // limit),
             "limit": limit,
-            "offset": (page - 1) * limit if offset is None else offset,
-            "facets": self.facets(),
+            "offset": start,
+            "facets": facets,
             "stats": stats,
             "accounts": accounts,
             "tags": tags,

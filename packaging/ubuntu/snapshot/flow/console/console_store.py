@@ -279,8 +279,8 @@ class Store:
                        (json.dumps(params), ident))
             return True
 
-    def claim(self, busy, generation_allowed=None, retry_switch_allowed=None, generation_shareable=None,
-              active_generation_projects=None, request_keys=None, *, session_import_allowed=None):
+    def claim(self, busy, generation_allowed=None, retry_switch_allowed=None, *,
+              active_generation_projects=None, request_keys=None, session_import_allowed=None):
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             importing = db.execute("SELECT 1 FROM tasks WHERE kind='session_import' AND status='running' LIMIT 1").fetchone()
@@ -358,20 +358,6 @@ class Store:
             else:
                 state = 'exhausted'
             db.execute("UPDATE flow_retry_roots SET state=?,updated=? WHERE root_id=?", (state, now, root))
-
-    def enroll_failed_video(self, ident, evidence):
-        """Internal maintenance entry, after correlating proof of no output."""
-        if evidence not in SAFE_VIDEO_RETRY:
-            return False
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT * FROM tasks WHERE id=? AND kind='video' AND status='failed' AND finished IS NOT NULL", (ident,)).fetchone()
-            if (not row or json.loads(row['params']).get('count') != 1 or
-                db.execute("SELECT 1 FROM flow_retry_attempts WHERE task_id=?", (ident,)).fetchone()):
-                return False
-            db.execute("INSERT INTO flow_retry_roots VALUES(?,'pending_switch',?)", (ident, time.time()))
-            db.execute("INSERT INTO flow_retry_attempts VALUES(?,?,0,'original')", (ident, ident))
-            return True
 
     def stop_retry_wait(self, root, state):
         if state not in ('references_unavailable', 'no_account'):

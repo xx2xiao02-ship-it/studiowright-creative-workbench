@@ -15,7 +15,6 @@ from pathlib import Path
 import platform
 import re
 import runpy
-import secrets
 import shutil
 import socket
 import subprocess
@@ -90,7 +89,9 @@ def verify_payload():
         path = PACKAGE / rel
         if path.is_symlink() or not path.is_file():
             raise RuntimeError('安装包文件缺失：' + name)
-        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+        with path.open('rb') as stream:
+            actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if actual != expected:
             raise RuntimeError('安装包文件校验失败：' + name)
 
 

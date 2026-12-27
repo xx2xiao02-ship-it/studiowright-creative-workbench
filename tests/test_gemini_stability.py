@@ -1,6 +1,4 @@
 """Deadline, priority and no-retry checks; provider transports use local fake CLIs."""
-import ast
-import asyncio
 from contextlib import closing, nullcontext
 import json
 import os
@@ -21,7 +19,7 @@ from gemini_execution import CallBudget, execution_limits
 from official_pool import OfficialPool, DEFAULT_MAX_CONCURRENCY, IMAGE_SESSION_START_TIMEOUT
 from dispatch_limit import DispatchLimit
 from live_pool import RealPool
-from official_runtime import OfficialRuntime, MODEL, BAD_REPLY
+from official_runtime import OfficialRuntime, BAD_REPLY
 import material_vision
 import gemini_image_input as vision
 

@@ -1,8 +1,7 @@
 """Durable FIFO jobs, round-robin account assignment, and pinned conversations."""
-import hashlib,json,os,re,sqlite3,threading,time,uuid
+import hashlib,json,os,re,sqlite3,subprocess,threading,time,uuid
 from concurrent.futures import ThreadPoolExecutor
 from itertools import chain,islice
-from pathlib import Path
 from official_runtime import (OfficialRuntime,MODEL,CHANNEL,TEMPORARY_LAUNCH_FAILURE,AUTH_UNSENT,official_network_env,
                               BAD_REPLY,INCOMPLETE_REPLY,generic_refusal,individual_quota_notice)
 from official_reauth import Reauthorization,SCHEMA as REAUTH_SCHEMA,private_bytes

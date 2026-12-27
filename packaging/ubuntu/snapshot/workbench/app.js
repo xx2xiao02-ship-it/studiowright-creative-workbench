@@ -65,10 +65,7 @@ let officialQuotaReadAt = 0;
 let projectActionsLoading = false;
 const SNAPSHOT_REFRESH_MS = 5000;
 const OFFICIAL_QUOTA_SYNC_MS = 15000;
-let dispatchPolicyDirty = false;
-let dispatchPolicySaving = false;
 let activationUpdating = false;
-let activationPosting = false;
 let activationSignature = null;
 const labels = {
   status: { queued: "排队中", running: "执行中", succeeded: "已完成", failed: "失败", interrupted: "已中断", cancelled: "已取消", review: "结果待核对", waiting_retry: "等待换号" },
@@ -84,7 +81,8 @@ function dateTime(seconds) {
   if (typeof seconds !== "number" || !Number.isFinite(seconds)) return "时间未知";
   const date = new Date(seconds * 1000);
   if (!Number.isFinite(date.getTime())) return "时间未知";
-  return new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(date);
+  dateTime.formatter ??= new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+  return dateTime.formatter.format(date);
 }
 
 function shortId(value) {
@@ -788,51 +786,53 @@ for (const [index,[name,id]] of recordsTabs.entries()) {
   });
 }
 
+function readViewOnce(key, fn) {
+  if (!viewReads.has(key)) {
+    const pending = Promise.resolve().then(fn).catch(() => {}).finally(() => viewReads.delete(key));
+    viewReads.set(key, pending);
+  }
+  return viewReads.get(key);
+}
+
 function syncVisiblePage(view, background) {
   if (view==='records' && recordsTab==='gemini') void refreshGeminiRecords();
   if (view==='records' && recordsTab==='music') void refreshMusicRecords();
-  if (view==='music' || view==='overview') void refreshMusicStatus();
-  const read = (key, fn) => {
-    if (viewReads.has(key)) return;
-    const pending = Promise.resolve().then(fn).catch(() => {}).finally(() => viewReads.delete(key));
-    viewReads.set(key, pending);
-  };
-  if (['overview', 'accounts', 'conversations'].includes(view)) read('channel', refreshChannelStatus);
+  if (['overview', 'accounts', 'conversations'].includes(view)) readViewOnce('channel', refreshChannelStatus);
   if (view === 'overview' || view === 'accounts') {
     // Sync saved results from desktop checks, other tabs, and scheduled refreshes.
     if (!background || officialQuotaData?.refreshing || Date.now()-officialQuotaReadAt >= OFFICIAL_QUOTA_SYNC_MS)
-      read('quota', refreshOfficialQuota);
-    read('flowReadinessStatus', refreshFlowReadinessStatus);
-    if (view==='overview' && Date.now()-musicStatusReadAt>=60000) read('musicStatus', refreshMusicStatus);
+      readViewOnce('quota', refreshOfficialQuota);
+    readViewOnce('flowReadinessStatus', refreshFlowReadinessStatus);
+  }
+  if (view === 'music' || (view === 'overview' && (!background || Date.now() - musicStatusReadAt >= 60000))) {
+    readViewOnce('musicStatus', refreshMusicStatus);
   }
   if (view === 'overview') {
-    read('concurrency', refreshDispatchConcurrency);
-    read('geminiConcurrency', refreshGeminiConcurrency);
-    read('serviceActivation', refreshServiceActivations);
-    read('governance', refreshGovernanceCases);
+    readViewOnce('concurrency', refreshDispatchConcurrency);
+    readViewOnce('geminiConcurrency', refreshGeminiConcurrency);
+    readViewOnce('serviceActivation', refreshServiceActivations);
+    readViewOnce('governance', refreshGovernanceCases);
   }
   if (view === 'accounts') {
-    read('governance', refreshGovernanceCases);
-    read('accountActivity', () => refreshGeminiActivity({background}));
-    read('activation', refreshActivation);
-    if (!activationScheduleSaving) read('activationSchedule', refreshActivationSchedule);
-    if (!activationPollSaving) read('activationPoll', refreshActivationPoll);
+    readViewOnce('governance', refreshGovernanceCases);
+    if (accountPoolService === 'gemini') readViewOnce('accountActivity', () => refreshGeminiActivity({background}));
+    readViewOnce('activation', refreshActivation);
   }
   if (view === 'projects') {
-    read('projectActions', loadProjectActions);
-    if (Date.now() - lastProjectCountsRead >= 30000) read('projectMaterials', loadProjectMaterialCounts);
+    readViewOnce('projectActions', loadProjectActions);
+    if (Date.now() - lastProjectCountsRead >= 30000) readViewOnce('projectMaterials', loadProjectMaterialCounts);
   }
-  if (view === 'conversations') read('conversations', () => refreshConversationView());
+  if (view === 'conversations') readViewOnce('conversations', () => refreshConversationView());
   if (view === 'library') {
-    read('library', () => refreshLibraryView({background}));
-    if (!autoMaterialSaving) read('libraryAutoAnalysis', () => loadAutoMaterialState({background}));
-    if (!backfillBusy) read('libraryBackfill', () => loadBackfillState({background}));
-    if ($('materialActivityPanel').open) read('materialActivity', () => loadMaterialActivity(materialActivityPage, {background: true}));
-    if ($('libraryDetailPanel').open) read('materialDetail', refreshOpenMaterial);
+    readViewOnce('library', () => refreshLibraryView({background}));
+    if (!autoMaterialSaving) readViewOnce('libraryAutoAnalysis', () => loadAutoMaterialState({background}));
+    if (!backfillBusy) readViewOnce('libraryBackfill', () => loadBackfillState({background}));
+    if ($('materialActivityPanel').open) readViewOnce('materialActivity', () => loadMaterialActivity(materialActivityPage, {background: true}));
+    if ($('libraryDetailPanel').open) readViewOnce('materialDetail', refreshOpenMaterial);
     if ($('libraryStorageDialog').open && !$('libraryStoragePlan').disabled)
-      read('libraryStorage', () => showLibraryStorage({background: true}));
+      readViewOnce('libraryStorage', () => showLibraryStorage({background: true}));
   }
-  if (view === 'api') read('apiKeys', () => loadApiKeys({background}));
+  if (view === 'api') readViewOnce('apiKeys', () => loadApiKeys({background}));
 }
 
 function snapshotRefreshDelay() {
@@ -867,7 +867,7 @@ function followWorkbenchReleases() {
     notice.hidden = !pending;
     if (!pending || reloading || document.hidden || !document.hasFocus() ||
         !['overview','accounts','projects','records'].includes(state.view) || document.querySelector('dialog[open]') ||
-        accountActionsInFlight.size || dispatchPolicyDirty ||
+        accountActionsInFlight.size ||
         ['flowPrompt', 'chatPrompt', 'geminiPrompt', 'apiKeyName', 'musicPrompt', 'musicTags', 'musicStyleId'].some(id => $(id)?.value) ||
         ['chatFiles', 'geminiFiles'].some(id => $(id)?.files?.length)) return;
     reloading = true;
@@ -1658,7 +1658,7 @@ async function refreshServiceActivations() {
 }
 
 const governanceDialog = $('governanceDialog');
-let governanceService = 'gemini', governanceCases = null, governanceRead = null, governanceReadFailed = false;
+let governanceService = 'gemini', governanceCases = null, governanceRead = null;
 let governanceError = '';
 const governanceAudits = {flow:null,gemini:null};
 const governanceAuditLabels = {ready:'可立即派发',queue:'需排队',blocked:'暂不可用',unknown:'待确认',checking:'自动恢复中'};
@@ -1833,8 +1833,9 @@ async function refreshGovernanceCases() {
       const result = await getJson('/api/official-reauth', {timeoutMs:8000});
       if (!Array.isArray(result.items)) throw new Error('invalid response');
       governanceCases = result.items;
-      governanceReadFailed = false;
-    } catch (_) { governanceReadFailed = true; }
+    } catch (_) {
+      // Keep the last confirmed account list until the next successful read.
+    }
     finally {
       governanceRead = null;
       renderGovernance();
@@ -2017,47 +2018,6 @@ function governanceReauthFor(account) {
     governanceCases?.find(item=>item.account_key===key && (item.state==='waiting' || item.can_start));
 }
 
-function renderGovernanceGuidance(service, audit) {
-  const panel=$('dashboardGovernanceNext');
-  if (!panel) return;
-  if (service !== 'flow' || !audit) {
-    panel.hidden=true;
-    panel.replaceChildren();
-    delete panel.dataset.rendered;
-    return;
-  }
-  panel.hidden=false;
-  let body;
-  if (audit.running) {
-    body='<strong>Flow 正在检查账号，你暂时不用操作。</strong>';
-  } else {
-    const blocked=audit.rows.filter(row=>row.status==='blocked' || row.status==='unknown');
-    const actions=blocked.flatMap(({account,page,review})=>{
-      const name=esc(governanceAccountName(account));
-      let instruction, button='';
-      if (review) {
-        instruction='上次任务结果未确认。先按原编号核对 Flow 回执或产物；确认不再需要保留执行现场后，才能放行这个账号。放行不会重发原任务。';
-        button=`<div class="governance-row-actions"><button type="button" class="button button-light" data-govern-destination="records" data-govern-task="${esc(review)}">查看原任务</button><button type="button" class="button button-primary" data-govern-review="${esc(review)}" data-review-account="${esc(account.key)}">已核对，放行账号</button></div>`;
-      } else {
-        const signIn = flowLoginNotice(page);
-        if (signIn) instruction = `${signIn.label}。 ${signIn.text}`;
-      }
-      return instruction ? [`<article class="governance-row"><div><strong>${name}</strong><p>${instruction}</p></div>${button}</article>`] : [];
-    });
-    const keyboard=blocked.some(row=>row.issues?.some(issue=>issue.title==='Ubuntu 桌面键盘未就绪'));
-    const internal=blocked.length-actions.length;
-    body=`<strong>Flow：${keyboard ? '需要一次 Ubuntu 桌面授权' : actions.length ? '账号授权与处理' : audit.error ? '本轮检查未完成，你暂时不用操作' : '本轮无需你操作'}</strong>`+
-      (keyboard ? '<p>在 Ubuntu 的远程交互弹窗中，开启「允许远程交互」并点击「分享」。这是所有账号共用的一次授权。</p>' : '')+
-      actions.join('')+(!keyboard && internal ? `<p>另有 ${internal} 个账号需由算力中心侧核对，你不用操作。</p>` : '')+
-      (audit.error ? `<p>${esc(audit.error)}</p>` : '')+
-      (governanceError ? `<p>${esc(governanceError)}</p>` : '')+
-      (keyboard || actions.length || audit.error ? '<button type="button" class="insight-account-link" data-govern-recheck="flow">重新检查 →</button>' : '');
-  }
-  if (panel.dataset.rendered===body) return;
-  panel.innerHTML=body;
-  panel.dataset.rendered=body;
-}
-
 function renderGovernanceRings() {
   const dashboard = $('operationsDashboard');
   for (const service of ['flow','gemini']) {
@@ -2080,12 +2040,8 @@ function renderGovernance() {
   const service = governanceService;
   const isGemini = service === 'gemini';
   const audit=governanceAudits[service];
-  renderGovernanceGuidance(service,audit);
   if (!governanceDialog || governanceDialog.hidden) return;
   $('governanceTitle').textContent = isGemini ? 'Gemini 一键就绪' : 'Flow 一键就绪';
-  for (const button of governanceDialog.querySelectorAll('[data-govern-service]')) {
-    button.setAttribute('aria-pressed',String(button.dataset.governService === service));
-  }
   $('governanceRecords').textContent = isGemini ? '对话记录 →' : '任务记录 →';
   $('governanceCheck').disabled = audit?.running===true;
   $('governanceCheck').textContent = audit?.running ? '检查中…' : '重新检查';
@@ -2147,35 +2103,20 @@ function renderGovernance() {
   const list=$('governanceItems');
   if (list.dataset.rendered !== body) {
     const focused = list.contains(document.activeElement) ? document.activeElement : null;
-    const oldRequest = focused?.dataset.governReauth;
     const expanded=list.querySelector('[data-govern-details]')?.open;
     const expandedModels=new Set(Array.from(list.querySelectorAll('[data-govern-models][open]'),node=>node.dataset.governModels));
     list.innerHTML = body;
     if (expanded && list.querySelector('[data-govern-details]')) list.querySelector('[data-govern-details]').open=true;
     for (const node of list.querySelectorAll('[data-govern-models]')) node.open=expandedModels.has(node.dataset.governModels);
     list.dataset.rendered = body;
-    if (focused) (oldRequest && list.querySelector(`[data-govern-reauth="${CSS.escape(oldRequest)}"]:not(:disabled)`) || $('governanceCheck')).focus({preventScroll:true});
+    if (focused) $('governanceCheck').focus({preventScroll:true});
   }
 }
 
 async function handleGovernanceClick(event) {
   const button = event.target.closest('button');
   if (!button || button.disabled) return;
-  if (button.dataset.governRecheck) {
-    openGovernance(button.dataset.governRecheck);
-  } else if (button.dataset.governReview) {
-    const task=button.dataset.governReview;
-    if (!window.confirm(`已核对任务 ${task}，现在放行账号并删除本次警告截图？原任务不会重发。`)) return;
-    button.disabled=true;
-    governanceError='';
-    try {
-      await postJson('/api/flow-readiness/review',{account:button.dataset.reviewAccount,task,confirmed:true});
-      await Promise.all([startGovernanceAudit('flow',false), refresh({background:true})]);
-    } catch (error) { governanceError=error.message; renderGovernance(); }
-    finally { button.disabled=false; }
-  } else if (button.dataset.governService) {
-    openGovernance(button.dataset.governService);
-  } else if (button.id === 'governanceCheck') {
+  if (button.id === 'governanceCheck') {
     openGovernance(governanceService);
   } else if (button.hasAttribute('data-govern-close')) {
     if (governanceDialog) governanceDialog.hidden=true;
@@ -2196,52 +2137,12 @@ async function handleGovernanceClick(event) {
       if (state.view==='accounts') $('accountActionMessage').textContent=governanceError;
       await refreshGovernanceCases();
     } finally { button.disabled=false; governancePosting.delete(rid); renderGovernance(); }
-  } else if (button.dataset.governDestination || button.dataset.governChat || button.id === 'governanceRecords') {
-    const chat = button.dataset.governChat;
-    const destination = button.dataset.governDestination || (chat || governanceService === 'gemini' ? 'conversations' : 'records');
+  } else if (button.id === 'governanceRecords') {
     if (governanceDialog) governanceDialog.hidden=true;
-    if (chat) activeConversation = chat;
-    setView(destination);
-    if (chat) showConversation(chat).catch(()=>{$('chatMessage').textContent='原对话暂不可读取。';});
-    if (button.dataset.governTask) {
-      $('taskSearch').value = button.dataset.governTask;
-      $('taskKindFilter').value = '';
-      $('taskStatusFilter').value = '';
-      renderTasks();
-      $('taskRecords').scrollIntoView({block:'start'});
-    }
-    if (button.hasAttribute('data-govern-windows')) {
-      $('taskWindowsPanel').open = true;
-      renderTaskWindows();
-      $('taskWindowsPanel').scrollIntoView({block:'start'});
-    }
-    if (destination==='accounts' && button.dataset.governAccount) {
-      const summary = document.querySelector(`summary[aria-controls="account-detail-${CSS.escape(button.dataset.governAccount)}"]`);
-      if (summary) { summary.parentElement.open = true; summary.focus({preventScroll:true}); summary.closest('article')?.scrollIntoView({block:'center'}); }
-    }
-    if (destination==='conversations' && button.dataset.governAccount) {
-      $('chatFilterAccount').value = button.dataset.governAccount;
-      renderConversationList();
-    }
+    setView(governanceService === 'gemini' ? 'conversations' : 'records');
   }
 }
 governanceDialog?.addEventListener('click', handleGovernanceClick);
-
-function accountUsageBar(label, value, stale) {
-  const known = typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100;
-  const formatted = known ? `${new Intl.NumberFormat("zh-CN", {maximumFractionDigits: 1}).format(value)}%` : "—";
-  const meter = known
-    ? `role="meter" aria-label="Gemini ${esc(label)}已用" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${value}"`
-    : `role="img" aria-label="Gemini ${esc(label)}用量未知"`;
-  return `<div class="account-usage ${stale ? 'is-stale' : ''}"><div class="account-usage-label"><span>${esc(label)}</span><strong>${esc(formatted)}</strong></div><div class="account-usage-track ${known ? '' : 'is-unknown'}" ${meter}>${known ? `<i data-usage-percent="${value}"></i>` : ''}</div></div>`;
-}
-
-function updateAccountUsageBars() {
-  document.querySelectorAll('[data-usage-percent]').forEach((bar) => {
-    const percent = Number(bar.dataset.usagePercent);
-    if (Number.isFinite(percent) && percent >= 0 && percent <= 100) bar.style.width = `${percent}%`;
-  });
-}
 
 function updateAccountCooldowns() {
   document.querySelectorAll('[data-cooldown-end]').forEach((clock) => {
@@ -2547,6 +2448,7 @@ const accountPoolTabs = [$('flowAccountTab'), $('geminiAccountTab')];
 
 function selectAccountPool(service, focus = false) {
   if (accountDrag.key || accountActionsInFlight.size) return;
+  const previous = accountPoolService;
   accountPoolService = service === 'gemini' ? 'gemini' : 'flow';
   const gemini = accountPoolService === 'gemini';
   for (const tab of accountPoolTabs) {
@@ -2561,6 +2463,9 @@ function selectAccountPool(service, focus = false) {
   $('flowAccountPanel').hidden = gemini;
   $('geminiAccountPanel').hidden = !gemini;
   for (const id of ['geminiPoolOrderHint','geminiPoolActivity','geminiPoolChat','activationScheduleToggle']) $(id).hidden = !gemini;
+  if (gemini && previous !== accountPoolService && state.view === 'accounts') {
+    readViewOnce('accountActivity', refreshGeminiActivity);
+  }
   if (!gemini) {
     $('activationSchedulePanel').hidden = true;
     $('activationScheduleToggle').setAttribute('aria-expanded','false');
@@ -2699,6 +2604,24 @@ function syncFlowAccountCards(table, issueSummary, cards) {
   }
 }
 
+function accountFlowRows(snapshot) {
+  const projectsByProfile = new Map(), tasksByProfile = new Map(), reviewByProfile = new Map();
+  const append = (index, row) => {
+    const key = row.source_profile;
+    if (!index.has(key)) index.set(key, []);
+    index.get(key).push(row);
+  };
+  for (const project of snapshot?.projects || []) append(projectsByProfile, project);
+  for (const task of snapshot?.tasks || []) {
+    if (task.kind === 'image' || task.kind === 'video') append(tasksByProfile, task);
+  }
+  for (const row of snapshot?.flow_coordination?.windows || []) {
+    if (row.state === 'result_unknown' && row.task_id && !reviewByProfile.has(row.profile))
+      reviewByProfile.set(row.profile, row);
+  }
+  return {projectsByProfile, tasksByProfile, reviewByProfile};
+}
+
 function renderAccounts() {
   const table = $('realAccountTable');
   const activeControl = document.activeElement;
@@ -2719,22 +2642,9 @@ function renderAccounts() {
     for (const id of ['flowAccountTotal','geminiAccountTotal']) $(id).textContent = '/ —';
     $('flowAccountBalance').textContent = '就绪积分 —';
     $("realAccountTable").innerHTML = empty("账号暂不可读取", data?.message || "请检查 Flow 后台连接。");
-    $("saveDispatchPolicy").disabled = true;
     $('geminiSend').disabled = true; // Legacy Gemini sender removed.
     syncConversationControls(true);
     return;
-  }
-  const policy = data.dispatch_policy;
-  if (policy && Number.isInteger(policy.five_hour_limit) && Number.isInteger(policy.weekly_limit)) {
-    if (!dispatchPolicyDirty && !dispatchPolicySaving) {
-      $("fiveHourLimit").value = policy.five_hour_limit;
-      $("weeklyLimit").value = policy.weekly_limit;
-      $("dispatchPolicyMessage").textContent = "当前规则已读取。";
-    }
-    $("saveDispatchPolicy").disabled = dispatchPolicySaving;
-  } else {
-    $("saveDispatchPolicy").disabled = true;
-    $("dispatchPolicyMessage").textContent = "规则暂不可读取。";
   }
   const registered = Array.isArray(data.items) ? data.items : [];
   const flowAccounts = registered.filter(item => !item.flow_removed);
@@ -2760,9 +2670,6 @@ function renderAccounts() {
     $("realAccountTable").innerHTML = empty(flow ? "没有已登记的 Flow 账号" : "Gemini 号池暂无账号", "点击上方“添加本机账号”开始接入。");
     return;
   }
-  const healthLabels = {ready:"可用", cooling:"冷却中", paused:"已暂停 · 待核查", attention:"需要检查", empty:"积分不足", unknown:"状态未知"};
-  const autoLabels = {eligible:"可参与自动选号", refresh_needed:"自动选号前会核对用量", usage_unknown:"用量未知，不能自动选号", limit_reached:"上次用量已达到上限", disabled:"Gemini 已暂停", busy:"账号正在处理", unresolved:"有结果未确认的请求", login_unconfirmed:"Gemini 登录待核对", browser_unknown:"浏览器状态暂不可核对", browser_unavailable:"账号浏览器未确认运行"};
-  const flowTasks = (state.snapshot?.tasks || []).filter(t => ['image','video'].includes(t.kind));
   const issueCounts = new Map();
   const affectedAccounts = new Set();
   for (const account of accounts) for (const issue of accountIssues(account,state.snapshot,geminiReadinessNow.rows.get(account.key))) {
@@ -2776,9 +2683,10 @@ function renderAccounts() {
   const issueSummary = affectedAccounts.size ? `<details class="account-issue-summary" data-account-fold="pool-alerts"><summary><strong>需关注</strong> <span>${affectedAccounts.size} 个账号</span></summary><div class="account-issue-summary-items">${Array.from(issueCounts.values()).map(issue => `<span>${esc(issue.title)} <b>${issue.count}</b></span>`).join('')}</div></details>` : '';
   // An in-progress drag owns the DOM; a snapshot refresh must not rebuild the cards mid-drag.
   if (accountDrag.key) return;
+  const {projectsByProfile, tasksByProfile, reviewByProfile} = accountFlowRows(state.snapshot);
+  const todayShanghai = new Date().toLocaleDateString("sv-SE", {timeZone:"Asia/Shanghai"});
   const cards = accounts.map((item) => {
     const identity = item.email || item.label || item.profile;
-    const official = officialAccount(item);
     const flowRow=flowReadinessNow.rows.get(item.profile);
     const geminiRow=geminiReadinessNow.rows.get(item.key);
     const auth=item.gemini_removed ? null : governanceReauthFor(item);
@@ -2788,7 +2696,6 @@ function renderAccounts() {
     const issues = accountIssues(item,state.snapshot,geminiRow,flowRow?.recovering ? null : flowRow?.page ?? null)
       .filter(issue => issue.key !== 'historical_unconfirmed' && issue.key.startsWith('flow_') === flow
         && (!flowRow?.recovering || issue.key !== 'flow_unknown'));
-    const issueBadges = issues.filter(issue => !['quota_stale', 'flow_paused', 'flow_cooling', 'flow_empty', 'flow_unknown', 'unresolved', 'gemini_disabled', 'keepalive_disabled', 'keepalive_paused', 'gemini_confirmed_verification', 'gemini_quota_cooling'].includes(issue.key));
     const hasBalance = typeof item.flow_balance === "number" && Number.isFinite(item.flow_balance) && item.flow_balance >= 0;
     const balance = hasBalance ? item.flow_balance.toLocaleString("zh-CN") : "—";
     const dailyCredits = item.flow_daily_credits_remaining;
@@ -2798,22 +2705,6 @@ function renderAccounts() {
     const observed = typeof item.flow_balance_observed === "number" ? ` · ${dateTime(item.flow_balance_observed)}` : "";
     const signIn = flowLoginNotice(flowRow?.recovering ? null : flowRow?.page);
     const login = signIn?.label || (item.flow_login === 'verified' ? 'Flow 登录已核对' : 'Flow 登录待确认');
-    const geminiUsage = item.gemini_usage?.current_5h?.usage_percentage;
-    const weeklyUsage = item.gemini_usage?.weekly?.usage_percentage;
-    const checkedAt = state.snapshot?.checked_at;
-    const usageAge = typeof checkedAt === 'number' && typeof item.gemini_usage_checked === 'number' ? checkedAt - item.gemini_usage_checked : null;
-    const usageStale = usageAge === null || !Number.isFinite(usageAge) || usageAge < 0 || usageAge > 900;
-    const keepaliveText = item.keepalive_enabled === false ? '自动保活已手动暂停'
-      : item.gemini_enabled === false ? '自动保活随 Gemini 使用暂停'
-      : item.keepalive_state === 'blocked_result' ? '保活等待旧请求结果核对，不会自动执行'
-      : item.keepalive_state === 'paused' ? '保活已暂停；处理原因后可单次恢复'
-      : item.keepalive_state === 'dispatching' ? '正在检查或保活，请勿重复操作'
-      : item.keepalive_next_due ? `下次保活不早于 ${dateTime(item.keepalive_next_due)}` : '保活时间待确认';
-    const keepaliveBadge = item.keepalive_enabled === false || item.gemini_enabled === false || item.keepalive_state === 'paused' ? '保活已暂停'
-      : item.keepalive_state === 'blocked_result' ? '保活待核对'
-      : item.keepalive_state === 'dispatching' ? '保活处理中'
-      : item.keepalive_next_due ? '保活已排程' : '保活待确认';
-    const keepaliveWarn = item.keepalive_enabled === false || item.gemini_enabled === false || ['blocked_result', 'paused'].includes(item.keepalive_state);
     const cooling = item.flow_cooling === true || item.flow_health === 'cooling';
     const pageIncident = item.flow_page_incident;
     const flowPaused = item.flow_risk_paused === true || !!pageIncident;
@@ -2850,7 +2741,6 @@ function renderAccounts() {
       (!flowActivity || flowPaused || signIn || windowIssue || item.flow_preflight_reasons?.length);
     const geminiNeedsAttention = !item.gemini_removed && geminiCard.attention;
     const needsAttention = flow ? flowNeedsAttention : geminiNeedsAttention;
-    const geminiLastCheck = item.gemini_enabled === false ? '已暂停' : item.gemini === 'verified' ? '上次已核对' : '待核对';
     const geminiStatusText = item.gemini_removed ? '已从号池删除' : geminiCard.label +
       (geminiCard.cooling && callState.data?.partner_dispatch_eligible && state.channelStatus?.production_send_available ? ' · 合作模型可用' : '');
     const cardState = (flowOperatorPaused ? ' is-flow-operator-paused'
@@ -2865,18 +2755,18 @@ function renderAccounts() {
     const cooldownEnd = cooldownSeconds === null ? null : (state.snapshotReceivedAt || Date.now()) + cooldownSeconds * 1000;
     const coolingInfo = cooling ? (cooldownSeconds === null ? '本地冷却中，剩余时间待核对。' : '圆圈内为上次读取后估算的本地冷却剩余时间；到时后请刷新核对，服务方是否恢复以实际状态为准。') : '';
     const accountKey = esc(item.key.slice("flow-account-".length));
-    const accountProjects = (state.snapshot?.projects || []).filter(p => p.source_profile === item.profile);
+    const accountProjects = projectsByProfile.get(item.profile) || [];
     const selectedRetryProject = retryProjectDrafts.get(accountKey) ?? state.snapshot?.retry_projects?.[item.profile] ?? '';
-    const ownFlow = flowTasks.filter(t => t.source_profile === item.profile);
+    const ownFlow = tasksByProfile.get(item.profile) || [];
     const flowDone = ownFlow.filter(t => t.status === 'succeeded').length;
     const flowFailed = ownFlow.filter(t => t.status === 'failed').length;
     const ownGemini = state.snapshot?.gemini_stats?.accounts?.[item.key.slice('flow-account-'.length)];
     const flowPerformance = flowDone + flowFailed ? `任务 ${flowDone} 成功 / ${flowFailed} 失败 · 成功率 ${Math.round(flowDone * 100 / (flowDone + flowFailed))}%` : '暂无已结束生成任务';
     const gemPerformance = ownGemini ? `对话 ${ownGemini.completed} 完成 · 平均首段 ${typeof ownGemini.avg_first_ms === 'number' ? (ownGemini.avg_first_ms / 1000).toFixed(1) + ' 秒' : '暂无实测'}` : '暂无算力中心对话记录';
     const quotaView = item.gemini_removed ? {html:'',message:''} : accountOfficialQuotaMarkup(quotaKey);
-    const flowNextCredit = item.flow_next_credit_date && /^\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?$/.test(item.flow_next_credit_date) && item.flow_next_credit_date >= new Date().toLocaleDateString("sv-SE", {timeZone:"Asia/Shanghai"}) ? item.flow_next_credit_date : '';
+    const flowNextCredit = item.flow_next_credit_date && /^\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?$/.test(item.flow_next_credit_date) && item.flow_next_credit_date >= todayShanghai ? item.flow_next_credit_date : '';
     const flowBalanceTitle = `积分余额${hasBalance && !item.flow_balance_fresh ? '（上次读取）' : ''}${flowNextCredit ? ' · 下次积分到账 ' + flowNextCredit : ''}`;
-    const winRow = (state.snapshot?.flow_coordination?.windows || []).find(w => w.profile === item.profile && w.state === 'result_unknown' && w.task_id);
+    const winRow = reviewByProfile.get(item.profile);
     const govRelease = winRow ? `<button type="button" class="button button-primary" style="margin-top:6px" data-govern-review="${esc(winRow.task_id)}" data-review-account="${esc(item.key)}">已核对，放行账号</button>` : '';
     const verificationRequired = officialQuotaData?.accounts?.[quotaKey]?.status === 'verification_required' ||
       callState.data?.block_reason === 'verification_required' || callState.data?.advanced_quota_restriction === 'verification_required';
@@ -2910,7 +2800,7 @@ function renderAccounts() {
     ]).join('');
     const markup = `<article class="account-card${cardState}"${flow ? ` data-flow-account-key="${accountKey}"` : ` draggable="true" data-drag-key="${esc(quotaKey)}"`}>
       <div class="account-card-heading">${accountAvatarMarkup(identity, avatarModels, avatarMembership)}<div class="account-identity"><h3 title="${esc(identity)}">${esc(identity)}</h3>${flow ? `<div class="account-card-meta"><span class="account-login ${signIn ? 'is-login-required' : item.flow_login === 'verified' ? 'is-ready' : ''}">${esc(login)}</span></div>` : ''}</div>
-        <div class="account-detail-anchor"><details class="account-details"><summary aria-label="查看 ${esc(identity)} 的详细状态" aria-controls="account-detail-${accountKey}">详情</summary></details><div id="account-detail-${accountKey}" class="account-detail-popup"><strong>账号状态详情</strong>${flow ? `<p>Flow：${esc(flowStatusText)} · ${esc(freshness + observed)}。${hasBalance ? '剩余 ' + esc(balance) + ' 积分。' : ''}未提供积分总额度。</p>${coolingInfo ? `<p>${esc(coolingInfo)}</p>` : ''}${flowActivity ? `<p>当前任务 ${esc(flowActivity.taskId)} · ${esc(flowActivity.stage)}</p>` : ''}<p>Flow · ${esc(flowPerformance)}</p>` : `${officialDetails(official)}<p>Gemini · ${esc(gemPerformance)}</p>`}${issues.length ? `<div class="account-detail-issues"><strong>状态说明</strong>${issues.map(issue => `<p><b>${esc(issue.title)}</b><br>${esc(issue.impact)} ${esc(issue.action)}</p>`).join('')}</div>` : ''}</div></div></div>
+        <div class="account-detail-anchor"><details class="account-details"><summary aria-label="查看 ${esc(identity)} 的详细状态" aria-controls="account-detail-${accountKey}">详情</summary></details><div id="account-detail-${accountKey}" class="account-detail-popup"><strong>账号状态详情</strong>${flow ? `<p>Flow：${esc(flowStatusText)} · ${esc(freshness + observed)}。${hasBalance ? '剩余 ' + esc(balance) + ' 积分。' : ''}未提供积分总额度。</p>${coolingInfo ? `<p>${esc(coolingInfo)}</p>` : ''}${flowActivity ? `<p>当前任务 ${esc(flowActivity.taskId)} · ${esc(flowActivity.stage)}</p>` : ''}<p>Flow · ${esc(flowPerformance)}</p>` : `${officialDetails(callState)}<p>Gemini · ${esc(gemPerformance)}</p>`}${issues.length ? `<div class="account-detail-issues"><strong>状态说明</strong>${issues.map(issue => `<p><b>${esc(issue.title)}</b><br>${esc(issue.impact)} ${esc(issue.action)}</p>`).join('')}</div>` : ''}</div></div></div>
       <div class="account-services account-services-single">${flow ? `<div class="account-service account-service-flow${flowOperatorPaused ? ' is-service-operator-paused' : ''}${flowNeedsAttention ? ' is-service-issue' : ''}" role="group" aria-label="${esc(('Flow：' + flowStatusText))}" title="${esc(('Flow：' + flowStatusText))}"><div class="account-service-heading"><span>Flow</span>${flowProgress}<strong class="account-health ${flowHealthClass}">${esc(flowStatusText)}</strong></div><div class="account-flow-value"><div title="${esc(flowBalanceTitle)}"><strong>${esc(balance)}</strong>${flowDailyCredit}<small class="account-quota-reset">下次积分到账 ${esc(flowNextCredit || '待官方更新')}${flowNextCredit && !item.flow_balance_fresh ? '（上次读取）' : ''}</small></div>${cooling ? `<div class="account-cooldown" data-risk-paused="${flowPaused}"${cooldownEnd !== null ? '' : ' aria-label="冷却中，剩余时间待核对"'}><span class="account-cooldown-time">—</span><span class="account-cooldown-label">冷却中</span></div>` : ''}</div></div>` : `<div class="account-service account-service-gemini${geminiNeedsAttention ? ' is-service-issue' : ''}" role="group" aria-label="${esc('Gemini：'+geminiStatusText+(quotaView.message ? ' · '+quotaView.message : ''))}" title="${esc('Gemini：'+geminiStatusText+(quotaView.message ? ' · '+quotaView.message : ''))}"><div class="account-service-heading">${geminiAccountHeading(item)}<strong class="account-health${geminiReady && !geminiNeedsAttention ? '' : ' is-unknown'}">${esc(geminiStatusText)}</strong></div>${item.gemini_removed ? '' : `<div data-account-quota="${accountKey}">${quotaView.html}</div>`}</div>`}</div>
       ${flow ? flowNetworkSlot(item.exit_info) : ''}
       ${flow && flowReason?.showOnCard ? flowNotice : ''}
@@ -2923,7 +2813,6 @@ function renderAccounts() {
   });
   if (flow) syncFlowAccountCards(table, issueSummary, cards);
   else table.innerHTML = `${issueSummary}<div class="account-grid">${cards.map(card => card.markup).join('')}</div>`;
-  updateAccountUsageBars();
   updateAccountCooldowns();
   for (const id of opened) {
     const detail = table.querySelector(`[aria-controls="${id}"]`)?.parentElement;
@@ -3041,139 +2930,27 @@ async function refreshActivation() {
     const items = Array.isArray(data.items) ? data.items : [];
     const desktopIssues = Array.isArray(data.desktop_recovery) ? data.desktop_recovery : [];
     const counts = (kind) => items.filter(x => x.status === kind).length;
-    $('activateAccounts').disabled = activationPosting || data.status === 'running' || !state.snapshot?.real_accounts?.available;
     const flowNote = {accepted:'Flow 积分刷新已受理，结果以账号卡片为准。', unknown:'Flow 积分刷新未确认，不会自动重复提交。', held:'上次 Flow 刷新未确认，本次跳过。', skipped_busy:'账号有任务，本次不刷新 Flow 积分。', skipped_fresh:'Flow 积分近期已更新，本次不重复刷新。', skipped_safety:'部分账号状态待核查，本次不批量刷新 Flow 积分。', skipped_poll:'轮询读取现有 Flow 状态，不重复刷新全部账号积分。'};
-    $('activationProgress').textContent = data.status === 'idle' ? '点击后将逐个检查；不会重发消息、自动重试或换号。'
+    const progress = $('activationProgress');
+    let message = data.status === 'idle' ? '当前没有进行中的账号检查。'
       : `本轮 ${items.length} 个：完成 ${counts('done')} · 等待冷却 ${counts('cooling')} · 待核查 ${counts('blocked') + counts('failed') + counts('interrupted')} · 处理中 ${counts('queued') + counts('processing') + counts('waiting_flow')}。${flowNote[data.flow_refresh] || (data.service === 'gemini' ? '本轮仅检查 Gemini，不操作 Flow。' : '正在准备 Flow 积分刷新。')}`;
-    if (desktopIssues.length) $('activationProgress').textContent += ` · 有 ${desktopIssues.length} 条桌面恢复提示，查看下方详情。`;
-    $('activationDetails').hidden = !items.length && !desktopIssues.length;
-    const accountMap = new Map((state.snapshot?.real_accounts?.items || []).map(a => [a.key.slice('flow-account-'.length), a]));
-    $('activationResults').innerHTML = items.map(i => {
-      const account = accountMap.get(i.account_key);
-      const classification = ['blocked', 'failed', 'interrupted'].includes(i.status) && account ? accountIssues(account).map(issue => issue.title).join('、') : '';
-      return `<p>${esc(account?.email || account?.label || account?.profile || '账号')}${classification ? ` · ${esc(classification)}` : ''}：${esc(i.message)}${i.due && i.status === 'cooling' ? `（预计 ${esc(dateTime(i.due))} 后复查）` : ''}</p>`;
-    }).join('') + desktopIssues.map(i => {
-      const account = accountMap.get(i.account_key);
-      return `<p>${esc(account?.email || account?.label || (i.account_key ? '账号' : '系统'))} · 桌面恢复：${esc(i.message)}</p>`;
-    }).join('');
+    if (desktopIssues.length) message += ` · 有 ${desktopIssues.length} 条桌面恢复提示。`;
+    if (progress.textContent !== message) progress.textContent = message;
     const signature = JSON.stringify(items.map(i => [i.account_key, i.status]));
     if (activationSignature !== null && signature !== activationSignature) refresh();
     activationSignature = signature;
   } catch (_) {
-    $('activateAccounts').disabled = true;
     $('activationProgress').textContent = '一键检查暂不可用，请检查算力中心连接。';
   } finally { activationUpdating = false; }
 }
 
-$('activateAccounts').addEventListener('click', async () => {
-  if (activationPosting) return;
-  activationPosting = true;
-  $('activateAccounts').disabled = true;
-  $('activationProgress').textContent = '正在创建本轮检查…';
-  try {
-    const response = await fetch('/api/account-activation', {method:'POST', credentials:'same-origin',
-      headers:{'Content-Type':'application/json','X-Workbench-Request':'1'}, body:'{}'});
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || '创建失败');
-  } catch (error) { $('accountActionMessage').textContent = error.message || '创建状态未确认，请刷新后查看；不会自动重复提交。'; }
-  finally { activationPosting = false; await refreshActivation(); }
-});
-
-let activationScheduleDirty = false;
-let activationScheduleSaving = false;
-let activationDailyEnabled = false;
-let activationPollingEnabled = false;
-function renderActivationToggle() {
-  const active = [activationDailyEnabled ? '定时' : '', activationPollingEnabled ? '轮询' : ''].filter(Boolean);
-  $('activationScheduleToggle').textContent = '通道与设置';
-}
 const activationSchedulePanel = $('activationSchedulePanel');
-const activationScheduleForm = $('activationScheduleForm');
-const scheduleDate = value => value ? new Date(value * 1000).toLocaleString('zh-CN', {timeZone:'Asia/Shanghai', hour12:false}) : '暂无';
-async function refreshActivationSchedule(force = false) {
-  try {
-    const response = await fetch('/api/account-activation/schedule', {credentials:'same-origin', cache:'no-store', signal:AbortSignal.timeout(8000)});
-    if (!response.ok) throw new Error();
-    const data = await response.json();
-    if (!force && activationScheduleSaving) return;
-    if (!activationScheduleDirty || force) {
-      $('activationScheduleEnabled').checked = data.enabled;
-      $('activationScheduleTime').value = data.time;
-      activationScheduleDirty = false;
-    }
-    activationDailyEnabled = data.enabled;
-    renderActivationToggle();
-    const warning = [data.held_accounts ? `${data.held_accounts} 个账号上次检查失败，需手动核对` : '', data.flow_hold ? 'Flow 积分刷新待人工核对' : ''].filter(Boolean).join('；');
-    $('activationScheduleStatus').textContent = `${data.enabled ? '已开启' : '未开启'} · 下次：${scheduleDate(data.next_due)} · 上次：${scheduleDate(data.last_due)}${data.last_note ? '（' + data.last_note + '）' : ''}${warning ? ' · ' + warning : ''}`;
-  } catch (_) { $('activationScheduleStatus').textContent = '定时状态暂不可读取，请检查算力中心连接。'; }
-}
 $('activationScheduleToggle').addEventListener('click', () => {
   const opening = activationSchedulePanel.hidden;
   activationSchedulePanel.hidden = !opening;
   $('activationScheduleToggle').setAttribute('aria-expanded', String(opening));
-  if (opening) { refreshActivationSchedule(); refreshActivationPoll(); }
+  if (opening) void readRetainedSettings();
 });
-activationScheduleForm.addEventListener('input', () => { activationScheduleDirty = true; });
-activationScheduleForm.addEventListener('submit', async event => {
-  event.preventDefault();
-  if (activationScheduleSaving) return;
-  activationScheduleSaving = true;
-  const button = activationScheduleForm.querySelector('button[type="submit"]');
-  button.disabled = true;
-  $('activationScheduleStatus').textContent = '正在保存…';
-  try {
-    const response = await fetch('/api/account-activation/schedule', {method:'POST', credentials:'same-origin',
-      headers:{'Content-Type':'application/json','X-Workbench-Request':'1'},
-      body:JSON.stringify({enabled:$('activationScheduleEnabled').checked, time:$('activationScheduleTime').value})});
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || '保存失败');
-    await refreshActivationSchedule(true);
-  } catch (error) { $('activationScheduleStatus').textContent = `${error.message || '保存状态未确认'}，请刷新核对，不会自动重试。`; }
-  finally { button.disabled = false; activationScheduleSaving = false; }
-});
-refreshActivationSchedule();
-let activationPollDirty = false;
-let activationPollSaving = false;
-const activationPollForm = $('activationPollForm');
-async function refreshActivationPoll(force = false) {
-  try {
-    const response = await fetch('/api/account-activation/poll', {credentials:'same-origin', cache:'no-store', signal:AbortSignal.timeout(8000)});
-    if (!response.ok) throw new Error();
-    const data = await response.json();
-    if (!force && activationPollSaving) return;
-    activationPollingEnabled = data.enabled;
-    renderActivationToggle();
-    if (!activationPollDirty || force) {
-      $('activationPollEnabled').checked = data.enabled;
-      $('activationPollMinutes').value = data.interval_minutes;
-      activationPollDirty = false;
-    }
-    const account = (state.snapshot?.real_accounts?.items || []).find(a => a.key === 'flow-account-' + data.last_account);
-    const name = account ? (account.email || account.label || '账号') : data.last_account ? '账号已不在列表' : '';
-    const hold = data.held_accounts ? ` · ${data.held_accounts} 个账号需通过一键检查手动核对` : '';
-    $('activationPollStatus').textContent = `${data.enabled ? '轮询已开启' : '轮询未开启'} · 下次：${scheduleDate(data.next_due)} · 上次：${scheduleDate(data.last_due)}${name ? ' · ' + name : ''}${data.last_note ? '（' + data.last_note + '）' : ''}${hold}`;
-  } catch (_) { $('activationPollStatus').textContent = '轮询状态暂不可读取，请检查算力中心连接。'; }
-}
-activationPollForm.addEventListener('input', () => { activationPollDirty = true; });
-activationPollForm.addEventListener('submit', async event => {
-  event.preventDefault();
-  if (activationPollSaving) return;
-  activationPollSaving = true;
-  const button = activationPollForm.querySelector('button[type="submit"]');
-  button.disabled = true;
-  $('activationPollStatus').textContent = '正在保存轮询…';
-  try {
-    const response = await fetch('/api/account-activation/poll', {method:'POST', credentials:'same-origin',
-      headers:{'Content-Type':'application/json','X-Workbench-Request':'1'},
-      body:JSON.stringify({enabled:$('activationPollEnabled').checked, interval_minutes:Number($('activationPollMinutes').value)})});
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || '保存失败');
-    await refreshActivationPoll(true);
-  } catch (error) { $('activationPollStatus').textContent = `${error.message || '保存状态未确认'}，请刷新核对，不会自动重试。`; }
-  finally { button.disabled = false; activationPollSaving = false; }
-});
-refreshActivationPoll();
-
 function renderFlowForm() {
   const snapshot = state.snapshot;
   const project = $("flowProject");
@@ -3295,48 +3072,19 @@ function renderVisibleSnapshot(snapshotReady) {
   }
 }
 
-let geminiActivitySequence = 0;
 async function refreshGeminiActivity({background = false} = {}) {
-  const sequence = ++geminiActivitySequence;
   try {
     const data = await getJson('/api/real-pool/activity', {timeoutMs: 10000});
-    if (sequence !== geminiActivitySequence) return;
     if (data.source !== 'workbench' || !Array.isArray(data.items)) throw new Error('invalid activity');
     const names = new Map((state.snapshot?.real_accounts?.items || []).map((item) => [item.key.slice('flow-account-'.length), item.email || item.label || item.profile]));
     const statuses = {dispatching:'处理中', completed:'已完成', failed:'失败', unknown:'结果未确认'};
     $('geminiActivity').innerHTML = data.items.length ? `<table><thead><tr><th>时间</th><th>账号</th><th>处理来源</th><th>状态</th><th>说明</th></tr></thead><tbody>${data.items.map((item) => `<tr><td>${esc(dateTime(item.created))}</td><td>${esc(names.get(item.account_key) || '账号已不在当前列表')}</td><td>${item.engine === 'official_antigravity_cli' ? '官方账号池' : /Antigravity CLI/.test(item.note || '') ? '官方 CLI · 独立实测' : item.engine === 'pooldesk' ? (item.engine_version === 'core-v2' ? 'PoolDesk 核心' : 'PoolDesk 适配版') : '原算力中心'}</td><td>${esc(statuses[item.status] || '状态未知')}</td><td>${esc(safeRecordedNote(item.note) || (item.status === 'dispatching' ? '正在处理' : '—'))}</td></tr>`).join('')}</tbody></table>` : empty('暂无算力中心 Gemini 请求记录');
   } catch (_) {
-    if (!background && sequence === geminiActivitySequence) $('geminiActivity').innerHTML = empty('请求记录暂不可读取');
+    if (!background) $('geminiActivity').innerHTML = empty('请求记录暂不可读取');
   }
 }
 
-$('refreshGeminiActivity').addEventListener('click', refreshGeminiActivity);
-
-for (const id of ['fiveHourLimit', 'weeklyLimit']) $(id).addEventListener('input', () => { dispatchPolicyDirty = true; });
-$('dispatchPolicyForm').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  if (dispatchPolicySaving) return;
-  const five = Number($('fiveHourLimit').value), weekly = Number($('weeklyLimit').value);
-  if (!Number.isInteger(five) || !Number.isInteger(weekly) || five < 1 || five > 100 || weekly < 1 || weekly > 100) {
-    $('dispatchPolicyMessage').textContent = '请输入 1 到 100 的整数。';
-    return;
-  }
-  dispatchPolicySaving = true;
-  $('saveDispatchPolicy').disabled = true;
-  $('dispatchPolicyMessage').textContent = '正在保存…';
-  try {
-    await postJson('/api/real-pool/dispatch-policy', {five_hour_limit: five, weekly_limit: weekly});
-    dispatchPolicyDirty = false;
-    dispatchPolicySaving = false;
-    await refresh();
-    $('dispatchPolicyMessage').textContent = '规则已保存，仅影响新的自动选号。';
-  } catch (_) {
-    $('dispatchPolicyMessage').textContent = '保存结果未确认，请刷新页面核对后再操作。';
-  } finally {
-    dispatchPolicySaving = false;
-    $('saveDispatchPolicy').disabled = !state.snapshot?.real_accounts?.available;
-  }
-});
+$('refreshGeminiActivity').addEventListener('click', () => readViewOnce('accountActivity', refreshGeminiActivity));
 
 function showGeminiRecord(record) {
   const status = record?.status;
@@ -3481,7 +3229,7 @@ $("realAccountTable").addEventListener("click", async (event) => {
     await removeGeminiAccountFromPanel(removeGeminiButton);
     return;
   }
-  const button = event.target.closest("[data-check-gemini], [data-toggle-gemini], [data-keepalive-gemini], [data-recover-gemini], [data-resume-flow], [data-save-retry-project]");
+  const button = event.target.closest("[data-resume-flow], [data-save-retry-project]");
   if (!button) return;
   if (button.hasAttribute('data-save-retry-project')) {
     const select = button.closest('details').querySelector('select[data-retry-project]');
@@ -3499,20 +3247,16 @@ $("realAccountTable").addEventListener("click", async (event) => {
     finally { accountActionsInFlight.delete(button); button.disabled = false; }
     return;
   }
-  const isFlowResume = button.hasAttribute('data-resume-flow');
-  if (isFlowResume && !window.confirm(button.dataset.incident
+  if (!window.confirm(button.dataset.incident
     ? '确认已人工核查该账号？此警告的截图将被销毁。恢复后，符合条件的排队任务可能开始执行。'
     : '确认已人工核查该账号的 Flow 状态？恢复后，等待中的任务可能在冷却结束后开始执行。')) return;
   button.disabled = true;
   accountActionsInFlight.add(button);
-  const isToggle = button.hasAttribute('data-toggle-gemini');
-  const isKeepalive = button.hasAttribute('data-keepalive-gemini');
-  const isRecovery = button.hasAttribute('data-recover-gemini');
-  $("accountActionMessage").textContent = isFlowResume ? '正在恢复 Flow…' : isToggle || isKeepalive ? "正在更新账号设置…" : isRecovery ? "正在单次检查并续期原账号；不会重发消息或换号…" : "正在核对该账号的 Gemini 登录与额度…";
+  $("accountActionMessage").textContent = '正在恢复 Flow…';
   try {
-    const response = await fetch(isFlowResume ? "/api/real-pool/flow-risk-resume" : isKeepalive ? "/api/real-pool/keepalive-enabled" : isToggle ? "/api/real-pool/enabled" : isRecovery ? "/api/real-pool/recover-account" : "/api/real-pool/check", {method: "POST", credentials: "same-origin",
+    const response = await fetch("/api/real-pool/flow-risk-resume", {method: "POST", credentials: "same-origin",
       headers: {"Content-Type": "application/json", "X-Workbench-Request": "1"},
-      body: JSON.stringify(isFlowResume ? {account: button.dataset.resumeFlow, incident: button.dataset.incident} : isKeepalive ? {account: button.dataset.keepaliveGemini, enabled: button.dataset.enabled === 'true'} : isToggle ? {account: button.dataset.toggleGemini, enabled: button.dataset.enabled === 'true'} : {account: isRecovery ? button.dataset.recoverGemini : button.dataset.checkGemini})});
+      body: JSON.stringify({account: button.dataset.resumeFlow, incident: button.dataset.incident})});
     const result = await response.json();
     $("accountActionMessage").textContent = result.message || result.error || "暂未确认，请稍后查看账号状态。";
     await refresh();
@@ -5393,12 +5137,6 @@ try {
 
   attach(one('#realAccountsHeading'), [one('#accountsView section[aria-labelledby="realAccountsHeading"] > p.panel-caption:not([id])')], '通道状态');
 
-  attach(one('#activationScheduleForm .activation-schedule-fields'), [one('#activationScheduleForm p.panel-caption:not([id])')], '定时检查');
-
-  attach(one('#activationPollForm .activation-schedule-fields'), [one('#activationPollForm p.panel-caption:not([id])')], '轮询检查');
-
-  attach(one('#dispatchPolicyHeading'), [one('#dispatchPolicyHeading + p.panel-caption')], '自动选号规则');
-
   attach(one('#geminiActivityHeading'), [one('#geminiActivityHeading + p.panel-caption')], '请求记录');
 
   attach(one('#libraryView .library-intro h2'), [one('#libraryView .library-intro p')], '素材库');
@@ -5516,12 +5254,14 @@ for (const id of ['geminiSend','chatFiles','geminiFiles']) {
 
 async function readRetainedSettings() {
   const target = $('retainedSettings');
+  if (target.getAttribute('aria-busy') === 'true') return;
+  target.setAttribute('aria-busy', 'true');
   try {
-    const [daily, poll] = await Promise.all([getJson('/api/account-activation/schedule'),getJson('/api/account-activation/poll')]);
+    const [daily, poll] = await Promise.all([getJson('/api/account-activation/schedule', {timeoutMs:8000}), getJson('/api/account-activation/poll', {timeoutMs:8000})]);
     target.textContent = `旧设置已保留：每天定时 ${daily.enabled ? '开启（'+daily.time+'）' : '关闭'} · 轮询 ${poll.enabled ? '开启（'+poll.interval_minutes+' 分钟）' : '关闭'}。这些设置不驱动官方 CLI 调用。`;
   } catch (_) { target.textContent = '旧定时与轮询设置暂不可读取；官方通道未接入这些设置。'; }
+  finally { target.removeAttribute('aria-busy'); }
 }
-readRetainedSettings();
 
 
 // Official quota is a separate read-only source; request counts are never quotas.

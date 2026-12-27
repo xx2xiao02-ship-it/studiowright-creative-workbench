@@ -65,15 +65,6 @@ def request_body(rpc_id: str, payload: Any, csrf: str) -> str:
     return urlencode({"f.req": _compact(envelope), "at": csrf}) + "&"
 
 
-def decode_envelope(body: str) -> list[list[Any]]:
-    """Every ``[rpc_id, payload_json, ...]`` call in a form-encoded request body."""
-    from urllib.parse import parse_qs
-
-    raw = parse_qs(body, keep_blank_values=True).get("f.req", [""])[0]
-    envelope = json.loads(raw)
-    return [call for group in envelope for call in group]
-
-
 def rows(text: str) -> list[list[Any]]:
     """All JSON rows of a framed reply. Lines that are not JSON arrays are skipped."""
     if text.startswith(XSSI_PREFIX):

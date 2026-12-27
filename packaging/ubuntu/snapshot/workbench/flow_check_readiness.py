@@ -1,11 +1,9 @@
 """Inspect fixed Flow pages without focusing, navigating, typing, or sending."""
 import asyncio
 import json
-import re
 import sqlite3
 import sys
 from urllib.parse import parse_qs, urlsplit
-from urllib.request import ProxyHandler, build_opener
 
 from flow_browser_state import _live_browser, _pages, focus_call
 from task_window_registry import canonical_project_url, process_identity

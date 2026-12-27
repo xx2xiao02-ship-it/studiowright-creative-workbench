@@ -237,12 +237,6 @@ class Store:
             ).fetchone()
         return _asset(row) if row else None
 
-    def forget_asset(self, project_id: str, media_id: str) -> None:
-        with self.connect() as db:
-            db.execute(
-                "DELETE FROM assets WHERE project_id = ? AND media_id = ?", (project_id, media_id)
-            )
-
     # --- jobs -------------------------------------------------------------------------
     def create_job(
         self, kind: str, profile: str, project_id: str | None, params: dict[str, Any]

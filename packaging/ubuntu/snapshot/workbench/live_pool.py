@@ -8,7 +8,6 @@ import math
 import os
 from pathlib import Path
 import re
-import signal
 import sqlite3
 import subprocess
 import threading

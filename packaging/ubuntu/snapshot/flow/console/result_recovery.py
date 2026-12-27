@@ -1,6 +1,6 @@
 """Check delayed Flow outputs without acquiring a generation or resubmission path."""
 import asyncio
-from contextlib import closing, suppress
+from contextlib import closing
 import hashlib
 import json
 import logging

@@ -1,5 +1,4 @@
 import ast
-import asyncio
 from contextlib import closing
 import hashlib
 import sys

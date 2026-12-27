@@ -486,7 +486,7 @@ class Console:
                     request_keys = set(scope['requests']) if scope else None
                     import_ready = self.ready_session_imports(busy, request_keys)
                     task = self.store.claim(busy, allowed, self.switch_ready_profiles(),
-                                            set(), self.generation_projects,
+                                            active_generation_projects=self.generation_projects,
                                             request_keys=request_keys, session_import_allowed=import_ready)
                     if not task:
                         slot.close()

@@ -12,7 +12,7 @@ from playwright.async_api import TimeoutError as BrowserTimeout
 ROOT = Path(__file__).resolve().parents[1] / 'packaging/ubuntu/snapshot'
 sys.path[:0] = [str(ROOT/'flow/console'), str(ROOT/'workbench')]
 from account_insights import FRESH_SECONDS, Insights
-from balance_reader import fixed_flow_page, page_url, open_account_panel, read_balance, BalancePanelUnavailable, BalanceReadDeferred, REVEAL_HEADER
+from balance_reader import fixed_flow_page, page_url, open_account_panel, read_balance, BalancePanelUnavailable, BalanceReadDeferred
 from console_store import Store
 
 

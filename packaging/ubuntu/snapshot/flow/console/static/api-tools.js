@@ -1,7 +1,7 @@
 'use strict';
 async function copyTextSafely(text){
  try{await navigator.clipboard.writeText(text);return true;}catch{
-  const box=document.createElement('textarea');box.value=text;box.setAttribute('aria-label','待复制内容');box.style.position='fixed';box.style.opacity='0';document.body.append(box);box.select();let ok=false;try{ok=document.execCommand('copy');}finally{box.remove();}if(ok)return true;
+  const box=document.createElement('textarea');box.value=text;box.setAttribute('aria-label','待复制内容');box.style.position='fixed';box.style.opacity='0';document.body.append(box);box.select();let ok;try{ok=document.execCommand('copy');}finally{box.remove();}if(ok)return true;
   const fallbackBox=document.getElementById('copyFallbackText');fallbackBox.value=text;document.getElementById('copyFallback').showModal();fallbackBox.select();return false;
  }
 }

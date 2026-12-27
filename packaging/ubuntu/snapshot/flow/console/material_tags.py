@@ -69,18 +69,19 @@ class TagIndex:
             # Recover an interrupted analysis; this never repeats media generation.
             c.execute("UPDATE index_jobs SET state='pending' WHERE state='processing'")
 
-    def dimension_data(self, c, ident):
+    @staticmethod
+    def dimension_data(sources, job):
         tags = {d: [] for d in DIMENSIONS}
         observed = {d: [] for d in DIMENSIONS}
-        sources = []
-        for r in c.execute("SELECT dimension,value,source FROM dimension_tags WHERE asset_id=? ORDER BY dimension,value,source", (ident,)):
-            if r[1] not in tags[r[0]]:
-                tags[r[0]].append(r[1])
-            sources.append(dict(r))
-            if r[2] == "visual_analysis":
-                observed[r[0]].append(r[1])
-        job = c.execute("SELECT * FROM index_jobs WHERE asset_id=?", (ident,)).fetchone()
-        job = dict(job) if job else {"state": "pending", "provenance": "{}"}
+        for row in sources:
+            dimension, value = row["dimension"], row["value"]
+            # Rows are ordered by dimension, value and source.
+            values = tags[dimension]
+            if not values or values[-1] != value:
+                values.append(value)
+            if row["source"] == "visual_analysis":
+                observed[dimension].append(value)
+        job = job or {"state": "pending", "provenance": "{}"}
         has_observed = any(observed.values())
         return {"structured_tags": tags, "tag_sources": sources, "observed_tags": observed if has_observed else {},
                 "index_status": job["state"], "index_error": job.get("error"),
@@ -107,15 +108,21 @@ class TagIndex:
     def facets(self):
         with self.connect() as c:
             prefix, labels = self.search_labels(c)
-            dimensions = {d: [] for d in SEARCH_LABELS}
-            for r in c.execute(prefix + f"SELECT dimension,value,count(DISTINCT a.id) AS count FROM {labels} d "
-                               "JOIN assets a ON a.id=d.asset_id GROUP BY dimension,value ORDER BY count DESC,value LIMIT 1000"):
-                dimensions[r[0]].append({"value": r[1], "count": r[2]})
-            return {"dimensions": dimensions, "labels": SEARCH_LABELS,
-                    "counts": {"total": c.execute("SELECT count(*) FROM assets").fetchone()[0],
-                               "storage_status": {"ready": c.execute("SELECT count(*) FROM assets").fetchone()[0]},
-                               "index_status": dict(c.execute("SELECT state,count(*) FROM index_jobs GROUP BY state")),
-                               "media_type": dict(c.execute("SELECT media_type,count(*) FROM assets GROUP BY media_type"))}}
+            c.execute("BEGIN")
+            counts = dict(c.execute("SELECT media_type,count(*) FROM assets GROUP BY media_type"))
+            return self._facets(c, prefix, labels, counts)
+
+    @staticmethod
+    def _facets(c, prefix, labels, counts):
+        dimensions = {d: [] for d in SEARCH_LABELS}
+        for r in c.execute(prefix + f"SELECT dimension,value,count(DISTINCT a.id) AS count FROM {labels} d "
+                           "JOIN assets a ON a.id=d.asset_id GROUP BY dimension,value ORDER BY count DESC,value LIMIT 1000"):
+            dimensions[r[0]].append({"value": r[1], "count": r[2]})
+        total = sum(counts.values())
+        return {"dimensions": dimensions, "labels": SEARCH_LABELS,
+                "counts": {"total": total, "storage_status": {"ready": total},
+                           "index_status": dict(c.execute("SELECT state,count(*) FROM index_jobs GROUP BY state")),
+                           "media_type": counts}}
 
     def index_config(self, public=True):
         path = self.root / "index-config.json"

@@ -495,19 +495,82 @@ test('Gemini verification posts the clicked account and shows a missing Google l
   assert.equal(context.geminiVerificationInFlight.size,0);
 });
 
-test('usage bars preserve zero, exact usage, and unknown values', () => {
-  const context = vm.createContext({Intl});
-  load('esc', context);
-  load('accountUsageBar', context);
-  const render = (value) => vm.runInContext(`accountUsageBar('5 小时', ${value}, false)`, context);
-  assert.match(render('0'), /aria-valuenow="0"/);
-  assert.match(render('47.5'), /data-usage-percent="47.5"/);
-  assert.match(render('100'), /aria-valuenow="100"/);
-  for (const bad of ['null', 'undefined', '-1', '101', 'NaN']) {
+test('live quota bars preserve zero, exact percentages and unknown values', () => {
+  const context = vm.createContext({officialQuotaReadFailed: false, dateTime: String});
+  for (const name of ['esc', 'savedQuotaValue', 'accountOfficialQuotaMarkup']) load(name, context);
+  const render = value => {
+    context.officialQuotaData = {accounts: {sample: {
+      status: 'ok', checked_at: Date.now()/1000, weekly_only: true, weekly: {remaining_percent: value}
+    }}};
+    return context.accountOfficialQuotaMarkup('sample').html;
+  };
+  for (const value of [0, 47.5, 100]) assert.ok(render(value).includes('value="' + value + '"'));
+  for (const bad of [null, undefined, -1, 101, NaN]) {
     const result = render(bad);
-    assert.match(result, /用量未知/);
-    assert.doesNotMatch(result, /data-usage-percent|aria-valuenow/);
+    assert.match(result, /尚未读取/);
+    assert.doesNotMatch(result, /<progress/);
   }
+});
+
+test('dates reuse their formatter and leave invalid timestamps unknown', () => {
+  let created = 0;
+  const context = vm.createContext({Intl: {DateTimeFormat: class extends Intl.DateTimeFormat {
+    constructor(...args) { super(...args); created++; }
+  }}});
+  load('dateTime', context);
+  const expected = new Intl.DateTimeFormat('zh-CN', {year:'numeric', month:'2-digit', day:'2-digit',
+    hour:'2-digit', minute:'2-digit', hour12:false});
+  for (const ts of [0, 1700000000, 1800000200])
+    assert.equal(context.dateTime(ts), expected.format(new Date(ts * 1000)));
+  for (const ts of [null, '0', NaN, Infinity, Number.MAX_VALUE]) assert.equal(context.dateTime(ts), '时间未知');
+  assert.equal(created, 1);
+});
+
+test('account cards preserve project order, generation tasks and the first pending review per profile', () => {
+  const context = vm.createContext({});
+  load('accountFlowRows', context);
+  const snapshot = {
+    projects: [{source_profile:'a',id:2}, {source_profile:'b',id:3}, {source_profile:'a',id:1}],
+    tasks: [{source_profile:'b',kind:'image'}, {source_profile:'a',kind:'sync'}, {source_profile:'a',kind:'video'}],
+    flow_coordination: {windows: [
+      {profile:'a',state:'ready',task_id:'old'}, {profile:'a',state:'result_unknown',task_id:'active'},
+      {profile:'a',state:'result_unknown',task_id:'later'}, {profile:'b',state:'result_unknown'}
+    ]}
+  };
+  const groups = context.accountFlowRows(snapshot);
+  assert.deepEqual(Array.from(groups.projectsByProfile.get('a'), item => item.id), [2, 1]);
+  assert.deepEqual(Array.from(groups.tasksByProfile.get('a'), item => item.kind), ['video']);
+  assert.deepEqual(Array.from(groups.tasksByProfile.get('b'), item => item.kind), ['image']);
+  assert.equal(groups.reviewByProfile.get('a').task_id, 'active');
+  assert.equal(groups.reviewByProfile.has('b'), false);
+  assert.equal(context.accountFlowRows(null).tasksByProfile.size, 0);
+});
+
+test('overview background updates share the music read and respect the one-minute interval', async () => {
+  let now = 1800000000000, reads = 0;
+  const noop = () => {};
+  const context = vm.createContext({
+    Date: {now: () => now}, viewReads: new Map(), musicStatusReadAt: now,
+    officialQuotaData: null, officialQuotaReadAt: now, OFFICIAL_QUOTA_SYNC_MS: 15000,
+    refreshMusicStatus() { context.musicStatusReadAt = now; reads++; },
+    refreshOfficialQuota: noop, refreshChannelStatus: noop, refreshFlowReadinessStatus: noop,
+    refreshDispatchConcurrency: noop, refreshGeminiConcurrency: noop,
+    refreshServiceActivations: noop, refreshGovernanceCases: noop
+  });
+  load('readViewOnce', context);
+  load('syncVisiblePage', context);
+  const sync = async background => {
+    context.syncVisiblePage('overview', background);
+    context.syncVisiblePage('overview', background);
+    await Promise.all(context.viewReads.values());
+  };
+  await sync(true);
+  assert.equal(reads, 0);
+  now += 60000;
+  await sync(true);
+  assert.equal(reads, 1);
+  await sync(false);
+  assert.equal(reads, 2);
 });
 
 test('Flow waits for the background repair even if another pass owns the repair lock', async () => {
@@ -632,16 +695,17 @@ test('a missing Gemini quota is neutral, and a confirmed zero stays visible', ()
 
 test('an open account page re-reads saved Gemini quota after its initial load', async () => {
   let now = 1800000000000;
-  let quotaReads = 0;
+  let quotaReads = 0, activityReads = 0;
   const noop = () => {};
   const context = vm.createContext({
     Date: {now: () => now}, viewReads: new Map(),
     officialQuotaData: {refreshing: false}, officialQuotaReadAt: now, OFFICIAL_QUOTA_SYNC_MS: 15000,
     refreshOfficialQuota: () => { quotaReads++; },
     refreshChannelStatus: noop, refreshFlowReadinessStatus: noop, refreshGovernanceCases: noop,
-    refreshGeminiActivity: noop, refreshActivation: noop,
-    activationScheduleSaving: true, activationPollSaving: true,
+    refreshGeminiActivity: () => { activityReads++; }, refreshActivation: noop,
+    accountPoolService: 'flow',
   });
+  load('readViewOnce', context);
   load('syncVisiblePage', context);
   const sync = async () => {
     vm.runInContext("syncVisiblePage('accounts', true)", context);
@@ -649,9 +713,65 @@ test('an open account page re-reads saved Gemini quota after its initial load', 
   };
   await sync();
   assert.equal(quotaReads, 0);
+  assert.equal(activityReads, 0);
+  context.accountPoolService = 'gemini';
   now += context.OFFICIAL_QUOTA_SYNC_MS;
   await sync();
   assert.equal(quotaReads, 1);
+  assert.equal(activityReads, 1);
+});
+
+test('switching to Gemini and the account timer share one pending activity request', async () => {
+  let calls = 0, release;
+  const first = new Promise(resolve => { release = resolve; });
+  const noop = () => {};
+  const element = {prepend:noop, setAttribute:noop};
+  const context = vm.createContext({
+    $: () => element, accountDrag:{}, accountActionsInFlight:new Set(), accountPoolService:'flow',
+    accountPoolTabs:[], state:{view:'accounts'}, viewReads:new Map(), renderAccounts:noop,
+    refreshGeminiActivity: () => { calls++; return first; },
+    refreshChannelStatus:noop, refreshFlowReadinessStatus:noop, refreshGovernanceCases:noop,
+    refreshActivation:noop, refreshOfficialQuota:noop, officialQuotaData:null,
+    officialQuotaReadAt:0, OFFICIAL_QUOTA_SYNC_MS:15000
+  });
+  for (const name of ['readViewOnce', 'syncVisiblePage', 'selectAccountPool']) load(name, context);
+  context.selectAccountPool('gemini');
+  context.syncVisiblePage('accounts', true);
+  context.selectAccountPool('flow');
+  context.selectAccountPool('gemini');
+  await Promise.resolve();
+  assert.equal(calls, 1);
+  assert.ok(context.viewReads.has('accountActivity'));
+  release();
+  await Promise.all(context.viewReads.values());
+  context.syncVisiblePage('accounts', true);
+  await Promise.all(context.viewReads.values());
+  assert.equal(calls, 2);
+});
+
+test('retained settings are read only on demand, with one request per setting', async () => {
+  const requests = [];
+  const target = {
+    getAttribute(key) { return this[key]; },
+    setAttribute(key, value) { this[key] = value; },
+    removeAttribute(key) { delete this[key]; }
+  };
+  const context = vm.createContext({
+    $: id => id === 'retainedSettings' ? target : null,
+    getJson: async (url, opts) => {
+      requests.push(url);
+      assert.ok(opts.timeoutMs > 0);
+      return url.endsWith('/poll') ? {enabled:false} : {enabled:true, time:'08:00'};
+    }
+  });
+  load('readRetainedSettings', context);
+  await Promise.all([context.readRetainedSettings(), context.readRetainedSettings()]);
+  assert.deepEqual(requests, ['/api/account-activation/schedule', '/api/account-activation/poll']);
+  assert.match(target.textContent, /每天定时 开启（08:00） · 轮询 关闭/);
+  context.getJson = async () => { throw Error('offline'); };
+  await context.readRetainedSettings();
+  assert.match(target.textContent, /暂不可读取/);
+  assert.equal(target['aria-busy'], undefined);
 });
 
 test('quota refresh keeps the card tooltip in sync with partial and complete data', () => {

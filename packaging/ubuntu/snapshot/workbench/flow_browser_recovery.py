@@ -1,8 +1,6 @@
 """Recover only enrolled Flow browsers; never arrange windows or restore Gemini."""
-import json
 import os
 import socket
-import sqlite3
 import subprocess
 import sys
 import time

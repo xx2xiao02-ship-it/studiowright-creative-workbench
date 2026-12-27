@@ -13,6 +13,8 @@ credentials.json
 cookies.json
 connection.json
 __pycache__/
+.pytest_cache/
+pytest-cache-files-*/
 *.py[cod]
 node_modules/
 .venv/

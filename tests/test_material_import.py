@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 import wave
+from contextlib import contextmanager
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -23,6 +25,61 @@ def message(path, data):
 
 
 class MaterialImportTest(unittest.TestCase):
+    def test_search_uses_one_snapshot_and_constant_queries_per_page(self):
+        with tempfile.TemporaryDirectory() as temp:
+            library = Library(temp)
+            ids = [format(i, "064x") for i in range(103)]
+            with library.connect() as db:
+                db.executemany("INSERT INTO assets VALUES(?,?,?,'image','image/png',10,16,20,NULL,?)",
+                               [(key, key, key, i // 2) for i, key in enumerate(ids)])
+                db.executemany("INSERT INTO origins(source,source_id,asset_id,details) VALUES(?,?,?,?)", [
+                    ("z", "2", ids[-1], '{"original_name":"b.png"}'),
+                    ("a", "1", ids[-1], '{"original_name":"a.png","style_id":"art"}'),
+                ])
+                db.executemany("INSERT INTO tags VALUES(?,?)", [(ids[-1], "z"), (ids[-1], "a")])
+                db.executemany("INSERT INTO dimension_tags VALUES(?,'scene','river',?)",
+                               [(ids[-1], "visual_analysis"), (ids[-1], "legacy_import")])
+                db.execute("INSERT INTO index_jobs(asset_id,state,provenance) VALUES(?,'ready',?)",
+                           (ids[-1], '{"engine":"test"}'))
+                db.executemany("INSERT INTO archive_queue(key,path,metadata,state,error) VALUES(?,'','{}',?,?)",
+                               [("1", "done", "old"), ("2", "pending", None), ("3", "pending", "error")])
+            expected = library.get(ids[-1])
+            statements = []
+            connect = library.connect
+
+            @contextmanager
+            def traced():
+                with connect() as db:
+                    db.set_trace_callback(statements.append)
+                    yield db
+
+            with patch.object(library, "connect", side_effect=traced) as connections:
+                library.search(limit=1)
+                single = len(statements)
+                statements.clear()
+                connections.reset_mock()
+                page = library.search(limit=100)
+                self.assertEqual(connections.call_count, 1)
+                self.assertEqual(len(statements), single)
+            self.assertEqual(page["items"][0], expected)
+            self.assertEqual(expected["original_name"], "a.png")
+            self.assertEqual(expected["origins"][0]["style_id"], "art")
+            self.assertEqual(expected["tags"], ["a", "z"])
+            self.assertEqual(expected["structured_tags"]["scene"], ["river"])
+            self.assertEqual(expected["observed_tags"]["scene"], ["river"])
+            self.assertEqual(expected["index_provenance"], {"engine": "test"})
+            self.assertEqual(page["items"][1], library.get(ids[100]))
+            self.assertEqual(page["items"][1]["tag_sources"], [])
+            self.assertEqual(page["items"][1]["index_status"], "pending")
+            self.assertEqual((page["pending"], page["errors"]), (2, 1))
+            self.assertEqual(page["stats"], {"image": 103, "bytes": 1030})
+            self.assertEqual(page["facets"], library.facets())
+            rest = library.search(limit=100, page=2)
+            self.assertEqual([r["id"] for r in page["items"] + rest["items"]],
+                             sorted(ids, key=lambda key: (-(int(key, 16) // 2), key)))
+            self.assertEqual(library.search(offset=103)["items"], [])
+            self.assertIsNone(library.get("missing"))
+
     def test_search_combines_catalog_and_analysis_before_filtering_and_pagination(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
