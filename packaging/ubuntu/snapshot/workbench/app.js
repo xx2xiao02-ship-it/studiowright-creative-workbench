@@ -276,6 +276,8 @@ function flowAccountReason(account, snapshot, row, pageState, activity) {
   const signIn = flowLoginNotice(page === 'flow_landing' && (row?.recovering || row?.recoveryFailed) ? null : page);
   if (signIn) return {...signIn, showOnCard:true, noScreenshot:true};
   const checks = account.flow_preflight_reasons || [];
+  if (checks.includes('flow_network_unreachable') && !account.flow_risk_paused && !account.flow_cooling)
+    return {label:'Flow 网络暂不可用', text:'正在自动复查连接。未提交的任务会等待可用账号，已提交的任务只核对原结果。',showOnCard:true,noScreenshot:true};
   if (checks.length && !account.flow_risk_paused && !account.flow_cooling) {
     const labels = {dispatch_locale_missing:'未配置此账号的语言和时区', dispatch_locale_invalid:'账号语言和时区配置无效',
       profile_languages_missing:'浏览器未记录语言', profile_languages_mismatch:'浏览器语言与账号设置不一致',

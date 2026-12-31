@@ -1109,6 +1109,7 @@ class Sources:
                                 'review_task': windows.get(a['profile'],{}).get('task_id') if windows.get(a['profile'],{}).get('state')=='result_unknown' else None,
                                 'review_expired': a['profile'] in expired_reviews,
                                 'automatic_recovery_blocked': (a['profile'] in auto_blocked
+                                                               or 'flow_network_unreachable' in (a.get('flow_preflight_reasons') or [])
                                                                or bool(a.get('flow_operator_paused'))),
                                 'repairable': (a['flow_login']=='verified' and not a['flow_page_incident']
                                                and a['flow_risk_known'] and not a['flow_risk_paused']
@@ -1346,11 +1347,16 @@ class Sources:
 
 def flow_task_notes(tasks, accounts, coordination=None):
     by_profile = {a['profile']: a for a in accounts or []}
+    outage = {p for p, a in by_profile.items() if 'flow_network_unreachable' in (a.get('flow_preflight_reasons') or [])}
     for task in tasks:
         account = by_profile.get(task['source_profile'])
         if (task['status'] == 'queued' and task['kind'] in ('image', 'video')
                 and isinstance(coordination, dict) and coordination.get('desktop_keyboard_ready') is False):
             task['note'] = '等待 Ubuntu 桌面键盘就绪，任务尚未派发。'
+            continue
+        if (task['status'] == 'queued' and task['kind'] in ('image', 'video')
+                and (task.get('retry') or {}).get('state') == 'pending_switch' and len(outage) >= 2):
+            task['note'] = '多个账号无法连接 Flow，正在复查网络。找到可用账号后用原任务编号继续。'
             continue
         if (task['status'] == 'queued' and task['kind'] in ('image', 'video') and account
                 and (task.get('retry') or {}).get('state') != 'pending_switch'):
@@ -1358,6 +1364,8 @@ def flow_task_notes(tasks, accounts, coordination=None):
                 task['note'] = '等待人工核查并恢复该账号的 Flow。'
             elif account['flow_cooling']:
                 task['note'] = '账号冷却中，任务等待派发。'
+            elif account['profile'] in outage:
+                task['note'] = '暂时无法连接 Flow，等待网络恢复或可用账号接手。'
             elif account.get('flow_preflight_reasons'):
                 task['note'] = '账号派发自检未通过。请查看账号卡片。'
 

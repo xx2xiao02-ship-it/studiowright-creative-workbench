@@ -25,6 +25,7 @@ from api_keys import APIKeys
 from account_insights import Insights
 from console_store import MAX_GENERATION_RETRIES, PROVIDER_REFUSALS, RETRY_KINDS, SESSION_IMPORT_INTERRUPTED, Store
 from dispatch_limit import DispatchLimit
+from flow_network import FlowNetwork, clean_preparation, preparation_fault
 from flow_proxy_guard import exit_bindings, mapped_ports, release_removed_exits, reserve_confirmed_exit
 from flow_references import REFERENCE_FIELDS, ReferenceStore, task_reference_ids
 from web_auth import WebAuth
@@ -85,6 +86,7 @@ class Console:
         self.store.execute(
             "CREATE TABLE IF NOT EXISTS bridge_devices(hash TEXT PRIMARY KEY,created REAL)"
         )
+        self.network = FlowNetwork(self.root)
         self.busy = set()
         self.generation_busy = {}
         self.generation_projects = set()
@@ -172,6 +174,7 @@ class Console:
                 detail = self.store.retry_detail(task['id'])
                 switched = (task.get('retry_reason') or (detail or {}).get('reason')) == 'switch_account'
                 if (preflight[task['profile']] or status['generation_state'] != 'not_cooling_down'
+                        or (not self.test and task['profile'] not in self.network.ready({task['profile']}))
                         or status['risk_paused'] is not False
                         or (switched and (task['profile'] not in self.switch_ready_profiles()
                                           or not self.retry_project_matches(task['profile'], task['project'])))):
@@ -185,6 +188,9 @@ class Console:
         before = []
         keep_bundle = False
         try:
+            if ordinal and task.get('retry_reason') == 'switch_account' and not self.handoff_still_safe(task):
+                self.store.finish(task['id'], error='原尝试回执已变化，暂停换号并核对原结果。', attempt_ordinal=ordinal)
+                return
             before = [dict(r)["id"] for r in self.adapter.source_jobs(task["profile"])]
             account = self.store.account(task["profile"])
             if task["kind"] == "video" and account and account["state"] == "verified":
@@ -220,6 +226,7 @@ class Console:
             provenance = []
             lookup = None
             retry_evidence = None
+            fault = None
             with contextlib.suppress(Exception):
                 exact = getattr(self.adapter, 'source_jobs_for_task', None)
                 linked = self.source_receipts(task) if exact and task['kind'] in ('image', 'video') else []
@@ -257,15 +264,17 @@ class Console:
                                  or source_error.startswith(f'InputNotSubmitted: {stop} ('))):
                         if stop in RETRYABLE_INPUT_STOPS or stop in TERMINAL_INPUT_STOPS:
                             evidence = 'transient_before_submit'
-                    if self.model_selection_failed_before_submit(task, source, raw):
+                    fault = preparation_fault(task, source, raw)
+                    if fault == 'network' and not self.test:
+                        self.network.failed(task['profile'])
+                    if fault or self.model_selection_failed_before_submit(task, source, raw):
                         evidence = 'transient_before_submit'
                     if (evidence == 'insufficient_credits_before_submit' and stage == 'preparing'
                             and not raw.get('verified_media_ids') and not raw.get('provider_rejection')):
                         evidence = 'transient_before_submit'
                     if (source['status'] == 'failed' and source['project_id'] == task['project']
                             and source['profile'] == task['profile'] and source['kind'] == task['kind'] and not raw.get('media_ids') and not raw.get('files')
-                            and ((evidence in ('transient_before_submit', 'confirmed_before_submit') and stage == 'preparing'
-                                  and raw.get('submit_checkpoint_at') is None)
+                            and ((evidence in ('transient_before_submit', 'confirmed_before_submit') and clean_preparation(raw))
                                  or (evidence in PROVIDER_REFUSALS and stage == 'submitting'
                                      and task['params'].get('count') == 1))):
                         retry_evidence = evidence
@@ -278,6 +287,8 @@ class Console:
                             and type(exc).__name__ == 'CoordinationBlocked'
                             and exc.args in (('existing_flow_attachments',), ('existing_flow_draft',))))):
                     retry_evidence = 'transient_before_submit'
+                    if isinstance(exc, PreSubmissionTransient):
+                        fault = 'before_invocation'
             if task["kind"] in {"sync", "session_import"} and not isinstance(exc, AccountWindowBusy):
                 account = self.store.account(task["profile"])
                 from login_sessions import ImportRestored
@@ -286,6 +297,8 @@ class Console:
                         task["profile"], account["email"], "attention", safe_error(exc)
                     )
             result = {"source_jobs": provenance}
+            if fault:
+                result['preparation_fault'] = fault
             if lookup:
                 result['lookup'] = lookup
             if isinstance(exc, PreSubmissionFailure) and not provenance:
@@ -368,6 +381,60 @@ class Console:
         result = json.loads(source['result'] or '{}')
         return (self.model_selection_failed_before_submit(task,source,result)
                 and self.store.resume_unsubmitted_original(ident,task['finished']))
+
+    def resume_failed_navigation(self, ident):
+        """Explicit repair of one old root. Never sweep or replay historical failures."""
+        task = self.store.task(ident)
+        info = self.store.retry_detail(ident)
+        if (not task or not info or info['root_id'] != ident or info['state'] != 'needs_review'
+                or not info['auto_retry'] or len(info['attempts']) != 1 or task['status'] != 'failed'):
+            return False
+        rows = self.source_receipts(task)
+        if len(rows) != 1:
+            return False
+        source = dict(rows[0])
+        result = json.loads(source['result'] or '{}')
+        recorded = task.get('result') or {}
+        if (preparation_fault(task, source, result) != 'network'
+                or set(recorded) - {'source_jobs', 'self_recovery'}
+                or recorded.get('source_jobs') != [dict(job_id=source['id'], project_id=task['project'],
+                    status='failed', stage='preparing', media_ids=[], files=[])]
+                or any(e.get('action') not in ('task_preparation_started', 'fixed_window_reused', 'window_retained')
+                       for e in recorded.get('self_recovery', []))
+                or any(e.get('action') == 'window_retained' and json.loads(e.get('detail') or '{}') != {'state':'idle'}
+                       for e in recorded.get('self_recovery', []))
+                or source.get('error') != 'Error: ' + str(task['error'])):
+            return False
+        return self.store.resume_unsubmitted_original(ident, task['finished'], navigation=True)
+
+    def handoff_still_safe(self, task):
+        """Re-read evidence just before invoking a backup, including after a long outage or restart."""
+        info = self.store.retry_detail(task['id'])
+        if not info or len(info['attempts']) != task['attempt_ordinal'] + 1:
+            return False
+        for prior in info['attempts'][:-1]:
+            previous = self.store.execution(prior['id'], prior['attempt_ordinal'])
+            if not previous or previous['status'] != 'failed':
+                return False
+            result = previous.get('result') or {}
+            fault = result.get('preparation_fault')
+            if fault not in ('network', 'browser', 'before_invocation', 'unstarted'):
+                continue
+            rows = self.source_receipts(previous)
+            recorded = result.get('source_jobs') or []
+            if fault in ('before_invocation', 'unstarted'):
+                if (rows or recorded or (fault == 'unstarted' and previous['started'] is not None)
+                        or (result.get('submission') or {}).get('status') != 'not_submitted'):
+                    return False
+                continue
+            if len(rows) != 1 or len(recorded) != 1:
+                return False
+            source = dict(rows[0])
+            raw = json.loads(source.get('result') or '{}')
+            if (source.get('id') != recorded[0].get('job_id')
+                    or preparation_fault(previous, source, raw) != result['preparation_fault']):
+                return False
+        return True
 
     def reconcile_rejected_windows(self, coordinator=None):
         """A provider rejection is not an unknown result, if correlated to one failed attempt."""
@@ -481,7 +548,8 @@ class Console:
                         queued = {r['profile'] for r in self.store.rows(
                             "SELECT DISTINCT profile FROM flow_task_execution_rows WHERE status='queued' AND kind IN ('image','video')")}
                         checks = await asyncio.to_thread(self.dispatch_preflight, allowed & queued)
-                        allowed = {profile for profile, reasons in checks.items() if not reasons}
+                        checked = {profile for profile, reasons in checks.items() if not reasons}
+                        allowed = self.network.ready(checked)
                     busy = self.busy | self.balance_busy
                     request_keys = set(scope['requests']) if scope else None
                     import_ready = self.ready_session_imports(busy, request_keys)
@@ -515,8 +583,12 @@ class Console:
 
     def schedule_pending_switches(self):
         now = time.time()
-        self.store.expire_unstarted_switches(now)
+        held = self.network.held()
+        if not self.test and held:
+            # Keep testing failed routes after the last queued generation finishes.
+            self.network.ready(held)
         roots = self.store.pending_retry_roots()
+        roots.extend(self.store.unstarted_candidates(now, held))
         if not roots:
             return
         self.store.sync_observed_project_names()
@@ -525,10 +597,14 @@ class Console:
         allowed = {a['profile'] for a in states if a['state'] == 'verified'
                    and a['generation_state'] == 'not_cooling_down' and a['risk_paused'] is False
                    and not a.get('flow_removed') and a['profile'] not in self.busy and a['profile'] not in self.balance_busy}
+        enabled = allowed.copy()
         if not self.test:
-            allowed -= {w['profile'] for w in Coordinator().status()['windows']
-                        if w['state'] not in ('idle',)}
-            allowed = {profile for profile, reasons in self.dispatch_preflight(allowed).items() if not reasons}
+            coordination = Coordinator().status()
+            allowed -= {w['profile'] for w in coordination['windows'] if w['state'] != 'idle'}
+            allowed -= {w['profile'] for w in coordination.get('window_bindings', [])
+                        if w.get('binding_state') != 'verified'}
+            allowed = self.network.ready({profile for profile, reasons in self.dispatch_preflight(allowed).items()
+                                          if not reasons})
         from account_insights import FRESH_SECONDS, number
         balances = {r['profile']:r['balance'] for r in self.store.rows(
             "SELECT profile,balance FROM account_balances WHERE status='ready' AND observed BETWEEN ? AND ?",
@@ -543,6 +619,7 @@ class Console:
             if len(owned) == 1:
                 projects.append((profile, owned[0]['id'], email, balances[profile]))
         projects.sort(key=lambda entry: (-entry[3], entry[0]))
+        ready_profiles = {p[0] for p in projects if p[3] >= 1}
         for row in roots:
             root = row['root_id']
             original = self.store.task(root)
@@ -550,6 +627,12 @@ class Console:
             if not original or not info or original['kind'] not in RETRY_KINDS:
                 self.store.stop_retry_wait(root, 'no_account')
                 continue
+            unstarted = row.get('profile')
+            if unstarted:
+                if (unstarted not in enabled or unstarted in self.network.pending
+                        or (unstarted not in held and unstarted in ready_profiles)
+                        or info['state'] != 'active' or info['attempts'][-1]['ordinal'] != row['ordinal']):
+                    continue
             params = original['params']
             attempts = info['attempts']
             used = {a['profile'] for a in attempts}
@@ -578,7 +661,7 @@ class Console:
                     except ValueError:
                         self.store.stop_retry_wait(root, 'references_unavailable')
                         break
-                if self.store.enqueue_switch(root, profile, project, retry_params, ordinal):
+                if self.store.enqueue_switch(root, profile, project, retry_params, ordinal, unstarted=unstarted):
                     projects = [p for p in projects if p[0] != profile]
                     break
 
@@ -989,6 +1072,8 @@ def create_app(root, adapter, test=False):
         for account in accounts:
             profile = account['profile']
             account['dispatch_preflight_reasons'] = preflight.get(profile, [])
+            if c.network.unavailable(profile):
+                account['dispatch_preflight_reasons'].append('flow_network_unreachable')
             account['flow_page_incident'] = incidents.get(profile)
             account['exit_info'] = bindings.get(profile)
         insights = c.insights.report(active_accounts, now, balance_refreshing)

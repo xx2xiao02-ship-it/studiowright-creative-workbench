@@ -161,6 +161,19 @@ def guard_live(account):
             for t in s['tasks']) or any(x.get('profile') == profile for x in s.get('remote_logins', []))):
         raise ValueError('account_busy')
     coord = s.get('coordination') or {}
+    if account.get('network_binding'):
+        fixed = account['network_binding']
+        idle = [w for w in coord['windows'] if w.get('profile') == profile]
+        active = [b for b in coord.get('window_bindings', []) if b.get('profile') == profile]
+        if (rows[0].get('flow_page_incident') or rows[0].get('flow_removed')
+                or rows[0].get('operator_paused') or rows[0].get('risk_review_required')
+                or rows[0].get('dispatch_preflight_reasons')
+                or len(active) != 1 or any(active[0].get(k) != v for k, v in fixed.items())
+                or len(idle) != 1 or idle[0].get('state') != 'idle'
+                or idle[0].get('target_id') != fixed['page_target']
+                or any(t.get('status') == 'queued' and (t.get('retry') or {}).get('state') != 'pending_switch'
+                       and profile == (t.get('effective_profile') or t.get('profile')) for t in s['tasks'])):
+            raise ValueError('account_busy')
     if account.get('memory_refresh'):
         idle = [w for w in coord.get('windows', []) if w.get('profile') == profile]
         current = [b for b in coord.get('window_bindings', []) if b.get('profile') == profile]
@@ -680,6 +693,45 @@ async def restart_checked_page(account, current, endpoint, expected, desired, ac
     return 'binding',None
 
 
+async def reload_network_error(ws, account, current, old, project, frame, actions):
+    """Chrome may retain a project's visible URL while showing a native network error."""
+    from flow_network import probe
+    from flow_proxy_guard import mapped_ports
+    if (not old or old.get('binding_state') not in ('verified', 'unconfirmed')
+            or old.get('project_url') != project or any(old.get(k) != v for k, v in current.items())
+            or frame.get('unreachableUrl') != project or frame.get('url') != 'chrome-error://chromewebdata/'
+            or not frame.get('loaderId') or not frame.get('id')):
+        return False
+    code = await evaluate(ws, "document.documentURI.startsWith('chrome-error:') && "
+                              "location.origin === 'null' && document.querySelector('.error-code')?.textContent")
+    if code not in ('ERR_CONNECTION_CLOSED', 'ERR_CONNECTION_RESET', 'ERR_CONNECTION_TIMED_OUT',
+                    'ERR_CONNECTION_REFUSED', 'ERR_TIMED_OUT', 'ERR_NETWORK_CHANGED', 'ERR_EMPTY_RESPONSE',
+                    'ERR_INTERNET_DISCONNECTED', 'ERR_NAME_NOT_RESOLVED', 'ERR_PROXY_CONNECTION_FAILED',
+                    'ERR_SOCKS_CONNECTION_FAILED', 'ERR_TUNNEL_CONNECTION_FAILED', 'ERR_ADDRESS_UNREACHABLE'):
+        return False
+    mapping = Path.home()/'.local/share/studiowright-evaluation/bin/exit-map.txt'
+    port = mapped_ports(mapping).get(account['profile'])
+    if not port or not await asyncio.to_thread(probe, port):
+        actions.append('wait_network')
+        return False
+    projects, _ = await asyncio.to_thread(guard_live, dict(account, network_binding=current))
+    if (project.rsplit('/', 1)[-1] not in projects or mapped_ports(mapping).get(account['profile']) != port
+            or TaskWindowRegistry().get(current['account_key']) != old):
+        return False
+    latest, page, _ = await candidate(account)
+    latest['chrome_window'] = (await command(ws, 'Browser.getWindowForTarget',
+                                            {'targetId': current['page_target']}))['windowId']
+    if latest != current or page.get('url') != project:
+        return False
+    check = (await command(ws, 'Page.getFrameTree'))['frameTree']['frame']
+    if any(frame.get(k) != check.get(k) for k in ('id', 'url', 'unreachableUrl', 'loaderId')):
+        return False
+    # Loader ID protects a tab that navigates after the last identity check.
+    await command(ws, 'Page.reload', {'loaderId': frame['loaderId']})
+    actions.append('reload_network_error')
+    return True
+
+
 async def repair(account, initial, actions, safe_only=False, reset_draft=False,
                  browser_start=None):
     if browser_start is None:
@@ -736,6 +788,22 @@ async def repair(account, initial, actions, safe_only=False, reset_draft=False,
             else:
                 before = await evaluate(ws,expected)
             verdict = page_verdict(before)
+            if (same and not reset_draft and not navigated_once and not before.get('origin')
+                    and verdict in ('unconfirmed', 'load_failed')
+                    and not any(before.get(k) for k in ('account', 'editor', 'editing', 'draft', 'busy', 'overlay'))):
+                frame = (await command(ws, 'Page.getFrameTree'))['frameTree']['frame']
+                if frame.get('url', '').startswith('chrome-error:'):
+                    if not await reload_network_error(ws, account, current, old, project, frame, actions):
+                        return 'binding', None
+                    navigated_once = True
+                    for _ in range(20):
+                        await asyncio.sleep(.4)
+                        before = await evaluate(ws, expected)
+                        verdict = page_verdict(before)
+                        if verdict != 'unconfirmed' and verdict != 'editor':
+                            break
+                    if verdict != 'ok' or before.get('path', '').rstrip('/') != urlsplit(project).path:
+                        return verdict if verdict != 'ok' else 'binding', None
             if verdict in ('login', 'verification_required', 'flow_landing') or (
                     (redirected or home_url) and (not navigated_once or verdict != 'ok')):
                 return verdict,None
@@ -1066,7 +1134,8 @@ async def recover(payload):
             verdict = await recover_account(account, paths, binding, unique, attempt_actions, payload,
                                             timeout, browser_start, deadline)
             actions.extend(attempt_actions)
-            if ('restart' in actions or account.get('sync_draft_only')
+            if ('restart' in actions or 'wait_network' in actions or 'reload_network_error' in actions
+                    or account.get('sync_draft_only')
                     or verdict not in RETRYABLE_PAGE_STATES or attempts == limit):
                 break
             await asyncio.sleep(.4)

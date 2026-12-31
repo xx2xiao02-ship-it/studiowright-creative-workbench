@@ -36,6 +36,10 @@ class PreSubmissionTransient(RuntimeError):
     """A temporary error occurred before the generation operation was invoked."""
 
 
+class BrowserNotReady(ValueError):
+    """The managed browser did not open in time."""
+
+
 class AccountWindowBusy(ValueError):
     """An account operation owns the window lock; login was not checked."""
 
@@ -178,11 +182,12 @@ class RealAdapter:
                 if chrome.endpoint_version(port):
                     return
                 time.sleep(0.3)
-            raise ValueError("Ubuntu 浏览器未就绪。请确认已进入 Ubuntu 桌面，稍后再检查。")
+            raise BrowserNotReady("Ubuntu 浏览器未就绪。请确认已进入 Ubuntu 桌面，稍后再检查。")
 
     async def run(self, task, account, *, on_video_submitted=None):
         if task['kind'] in {'image', 'video'}:
-            from playwright.async_api import TimeoutError as PlaywrightTimeout
+            from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout
+            from flow_network import playwright_fault
             from browser_rendering import generation_lease
             phase = {'generation_invoked': False, 'on_video_submitted': on_video_submitted}
             try:
@@ -197,6 +202,9 @@ class RealAdapter:
                 raise
             except Exception as exc:
                 if not phase["generation_invoked"]:
+                    if isinstance(exc, BrowserNotReady) or (
+                            isinstance(exc, PlaywrightError) and playwright_fault(f'{type(exc).__name__}: {exc}')):
+                        raise PreSubmissionTransient(str(exc)) from exc
                     raise PreSubmissionFailure(str(exc)) from exc
                 raise
         if task["kind"] not in {"sync", "login", "session_import"}:

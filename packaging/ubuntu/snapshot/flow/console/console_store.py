@@ -365,7 +365,7 @@ class Store:
         return self.execute("UPDATE flow_retry_roots SET state=?,updated=? WHERE root_id=? AND state='pending_switch'",
                             (state,time.time(),root))
 
-    def resume_unsubmitted_original(self, ident, finished):
+    def resume_unsubmitted_original(self, ident, finished, *, navigation=False):
         """Move only the same original receipt, once, into the normal switch queue."""
         if not finished:
             return False
@@ -379,6 +379,9 @@ class Store:
                   AND (SELECT count(*) FROM flow_task_execution_rows WHERE root_id=?)=1
                   AND NOT EXISTS (SELECT 1 FROM flow_retry_manual_roots WHERE root_id=?)""",
                 (time.time(),ident,ident,finished,ident,ident))
+            if navigation and changed.rowcount == 1:
+                db.execute("""UPDATE tasks SET result=json_set(result,'$.preparation_fault','network',
+                    '$.submission',json_object('status','not_submitted','stage','preparing')) WHERE id=?""", (ident,))
             return changed.rowcount==1
 
     def reconcile_image_timeout(self, ident, job_id, profile, project, prompt, media_id, path, digest):
@@ -442,28 +445,19 @@ class Store:
             WHERE r.state='pending_switch' AND NOT EXISTS
             (SELECT 1 FROM flow_retry_manual_roots m WHERE m.root_id=r.root_id) ORDER BY r.updated""")
 
-    def expire_unstarted_switches(self, now):
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            rows = db.execute("""SELECT t.id,a.root_id,a.ordinal FROM tasks t
-                JOIN flow_retry_attempts a ON a.task_id=t.id JOIN flow_retry_roots r ON r.root_id=a.root_id
-                WHERE t.status='queued' AND t.started IS NULL AND a.reason='switch_account'
-                AND r.state='active' AND t.created<?""", (now-900,)).fetchall()
-            for row in rows:
-                db.execute("UPDATE tasks SET status='failed',finished=?,error=? WHERE id=?",
-                           (now,'分配后账号一直不可用，本次未发送。',row['id']))
-                db.execute("UPDATE flow_retry_roots SET state=?,updated=? WHERE root_id=?",
-                           ('exhausted' if row['ordinal'] >= MAX_GENERATION_RETRIES else 'pending_switch', now, row['root_id']))
-
-            rows = db.execute("""SELECT e.root_id,e.ordinal FROM flow_retry_executions e
-                JOIN flow_retry_roots r ON r.root_id=e.root_id
-                WHERE e.status='queued' AND e.started IS NULL AND e.reason='switch_account'
-                AND r.state='active' AND e.created<?""", (now-900,)).fetchall()
-            for row in rows:
-                db.execute("UPDATE flow_retry_executions SET status='failed',finished=?,error=? WHERE root_id=? AND ordinal=?",
-                           (now,'分配后账号一直不可用，本次未发送。',row['root_id'],row['ordinal']))
-                db.execute("UPDATE flow_retry_roots SET state=?,updated=? WHERE root_id=?",
-                           ('exhausted' if row['ordinal'] >= MAX_GENERATION_RETRIES else 'pending_switch',now,row['root_id']))
+    def unstarted_candidates(self, now, offline):
+        """A queued assignment never expires on the clock alone. It needs a real replacement."""
+        rows = self.rows("""SELECT e.root_id,e.profile,e.retry_reason,e.ordinal,e.created
+            FROM flow_task_execution_rows e JOIN flow_retry_roots r ON r.root_id=e.root_id
+            WHERE r.state='active' AND e.status='queued' AND e.started IS NULL
+            AND e.kind IN ('image','video') AND e.ordinal<?
+            AND (e.retry_reason='original' OR e.retry_reason='switch_account')
+            AND NOT EXISTS (SELECT 1 FROM flow_retry_manual_roots m WHERE m.root_id=e.root_id)
+            AND NOT EXISTS (SELECT 1 FROM flow_removed_accounts x WHERE x.profile=e.profile)
+            AND (? OR (e.retry_reason='switch_account' AND e.created<?))
+            ORDER BY e.created""", (MAX_GENERATION_RETRIES, bool(offline), now-900))
+        return [r for r in rows if r['profile'] in offline
+                or (r['retry_reason'] == 'switch_account' and r['created'] < now-900)]
 
     def set_retry_project(self, profile, project):
         with self.connect() as db:
@@ -478,14 +472,14 @@ class Store:
     def retry_projects(self):
         return self.rows('SELECT profile,project,updated FROM flow_retry_projects')
 
-    def enqueue_switch(self, root, profile, project, params, expected_ordinal):
+    def enqueue_switch(self, root, profile, project, params, expected_ordinal, *, unstarted=None):
         """Atomically create one attempt. A lost response or restart cannot add duplicates."""
         with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             current = db.execute("""SELECT r.state FROM flow_retry_roots r WHERE r.root_id=?
                 AND NOT EXISTS (SELECT 1 FROM flow_retry_manual_roots m WHERE m.root_id=r.root_id)""",
                 (root,)).fetchone()
-            if not current or current['state'] != 'pending_switch':
+            if not current or current['state'] != ('active' if unstarted else 'pending_switch'):
                 return False
             if db.execute('SELECT 1 FROM flow_removed_accounts WHERE profile=?', (profile,)).fetchone():
                 return False
@@ -493,11 +487,26 @@ class Store:
             used = db.execute('SELECT 1 FROM flow_task_execution_rows WHERE root_id=? AND profile=?', (root, profile)).fetchone()
             previous = db.execute('SELECT * FROM flow_task_execution_rows WHERE root_id=? ORDER BY ordinal DESC LIMIT 1', (root,)).fetchone()
             if ([r['id'] for r in candidates] != [project] or used or not previous or previous['kind'] not in RETRY_KINDS
-                or previous['status'] != 'failed' or previous['ordinal']+1 != expected_ordinal
+                or previous['status'] != ('queued' if unstarted else 'failed')
+                or previous['ordinal']+1 != expected_ordinal
                 or json.loads(previous['params']).get('count') != 1 or params.get('count') != 1
                 or expected_ordinal > MAX_GENERATION_RETRIES):
                 return False
             now = time.time()
+            if unstarted:
+                if (previous['profile'] != unstarted or previous['retry_reason'] not in ('original','switch_account')
+                        or any(previous[k] is not None for k in ('started','finished','error','result'))
+                        or db.execute('SELECT 1 FROM flow_removed_accounts WHERE profile=?',(unstarted,)).fetchone()):
+                    return False
+                result = json.dumps({'submission': {'status': 'not_submitted', 'stage': 'preparing'},
+                                     'preparation_fault': 'unstarted'})
+                outcome = (now, '账号派发前不可用，本次未发送。', result)
+                if previous['attempt_ordinal']:
+                    db.execute("""UPDATE flow_retry_executions SET status='failed',finished=?,error=?,result=?
+                        WHERE root_id=? AND ordinal=?""", (*outcome, root, previous['ordinal']))
+                else:
+                    db.execute("UPDATE tasks SET status='failed',finished=?,error=?,result=? WHERE id=?",
+                               (*outcome, previous['id']))
             db.execute("""INSERT INTO flow_retry_executions
                 (root_id,ordinal,reason,profile,project,kind,params,status,created,request_key)
                 VALUES(?,?,'switch_account',?,?,?,?,'queued',?,?)""",
