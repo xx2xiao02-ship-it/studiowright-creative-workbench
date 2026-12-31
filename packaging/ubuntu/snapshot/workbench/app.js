@@ -289,6 +289,7 @@ function flowAccountReason(account, snapshot, row, pageState, activity) {
     });
     return {label:'Flow 派发自检未通过', text:[...new Set(reasons)].join('；'), noScreenshot:true};
   }
+  if (row?.deferred && !activity) return {label:'等待自动恢复', text:row.deferred, showOnCard:true,noScreenshot:true};
   if (row?.recovering && !activity) return {label:'自动恢复中',text:'正在重新连接或刷新原项目页，你暂时不需要操作。',
     showOnCard:true,noScreenshot:true};
   if (row?.recoveryFailed && !activity) {
@@ -1721,7 +1722,10 @@ function auditFlowAccounts(snapshot, dispatch, pageChecks, probeStartedAt) {
     const safeToRecover = !active && !review && !['login','verification_required'].includes(page) &&
       account.flow_login === 'verified' && !account.flow_page_incident && !account.flow_operator_paused &&
       !account.flow_risk_paused && !account.flow_cooling && !account.flow_preflight_reasons?.length;
-    const recovering = safeToRecover && ['pending','waiting'].includes(recovery);
+    const deferred = safeToRecover && (recovery === 'gemini_pending'
+      ? '正在核对同账号的 Gemini 任务，核对后会自动重试。请勿重复提交。'
+      : recovery === 'memory_pressure' ? 'Ubuntu 可用内存不足，已暂缓启动浏览器，稍后自动复查。' : '');
+    const recovering = safeToRecover && Boolean(deferred || ['pending','waiting'].includes(recovery));
     const recoveryFailed = safeToRecover && recovery === 'failed';
     const visibleIssues = recovering
       ? blocked.filter(issue => !['flow_binding','flow_page_state','flow_draft','flow_unknown','flow_balance'].includes(issue.key))
@@ -1731,14 +1735,14 @@ function auditFlowAccounts(snapshot, dispatch, pageChecks, probeStartedAt) {
       : proven && dispatch?.available===true ? 'ready' : 'unknown';
     const history=(repair?.actions || []).map(action=>flowRecoveryLabels[action]).filter(Boolean);
     let note=status==='queue' ? '已有任务正在处理，新任务等待账号空闲。' : status==='ready' ? (evidence==='generating' ? 'Flow 已接收，正在生成。' : evidence==='recent_success' ? '最近 10 分钟已生成产物。' : '输入框和发送入口已核对。') :
-      status==='checking' ? '正在自动恢复原项目窗口。' : recoveryFailed ? '已完成 3 次自动恢复，仍需核对原窗口。' :
+      status==='checking' ? deferred || '正在自动恢复原项目窗口。' : recoveryFailed ? '已完成 3 次自动恢复，仍需核对原窗口。' :
       status==='unknown' ? (busy ? '正在复查任务和窗口状态。' : '实际页面或派发服务尚未核对通过。') : '';
     if (status==='ready' && (dispatch.paused || busy || flowOccupiedSlots(dispatch)>=dispatch.maximum)) note+=' 新任务可接收，等调度放行或空出名额。';
     if (history.length) note+=` 本轮处理：${history.join('、')}。${status==='ready' ? '复查通过。' : '复查未通过。'}`;
     if (repair?.note) note+=` ${repair.note}`;
     const draftResetAttempted=page==='draft' && repair?.actions?.includes('reset_draft');
     return {account,status,page,evidence,review,issues:visibleIssues,note,activeTask,busyRechecked,draftResetAttempted,
-      recovering,recoveryFailed};
+      recovering,recoveryFailed,deferred};
   });
 }
 

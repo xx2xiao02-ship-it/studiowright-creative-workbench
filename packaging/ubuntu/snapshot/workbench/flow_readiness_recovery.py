@@ -6,11 +6,13 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 from flow_browser_state import _pages, focus_call
+from flow_memory import MIN_IDLE_SECONDS, browser_memory, host_memory
 from flow_check_readiness import FLOW_HOME_URLS, composer_expression, flow_project_redirect, google_login_page, inspect_page, page_verdict
 from flow_task_window import registration
 from task_window_registry import TaskWindowRegistry, canonical_project_url, process_identity
@@ -159,9 +161,28 @@ def guard_live(account):
             for t in s['tasks']) or any(x.get('profile') == profile for x in s.get('remote_logins', []))):
         raise ValueError('account_busy')
     coord = s.get('coordination') or {}
+    if account.get('memory_refresh'):
+        idle = [w for w in coord.get('windows', []) if w.get('profile') == profile]
+        current = [b for b in coord.get('window_bindings', []) if b.get('profile') == profile]
+        if (rows[0].get('flow_page_incident') or rows[0].get('flow_removed') or rows[0].get('operator_paused')
+                or rows[0].get('risk_review_required') or rows[0].get('dispatch_preflight_reasons')
+                or len(current) != 1 or current[0] != account.get('memory_binding')
+                or len(idle) != 1 or idle[0].get('state') != 'idle'
+                or any(profile in (t.get('profile'), t.get('effective_profile'))
+                       and (t.get('status') in ACTIVE | {'queued'}
+                            or (t.get('finished') or 0) > time.time() - MIN_IDLE_SECONDS) for t in s['tasks'])):
+            raise ValueError('account_busy')
+        # The HTTP snapshot only contains recent tasks. Include old queued tasks and retries.
+        database = Path.home()/'.local/share/studiowright-evaluation/console-data/console.db'
+        if not memory_queue_idle(database, profile, time.time()):
+            raise ValueError('account_busy')
     if any(w.get('profile') == profile and w.get('state') in CONFLICTS for w in coord['windows']):
         raise ValueError('account_busy_or_review')
     with sqlite3.connect((STATE/'real-pool.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=2) as db:
+        if account.get('memory_refresh') and db.execute(
+                "SELECT 1 FROM requests WHERE account_key=? AND status IN ('queued','dispatching') LIMIT 1",
+                (account['memory_binding']['account_key'],)).fetchone():
+            raise ValueError('account_busy')
         if (db.execute("SELECT 1 FROM flow_requests WHERE profile=? AND status IN ('dispatching','unknown')",(profile,)).fetchone()
                 or db.execute("SELECT 1 FROM flow_auto_projects WHERE profile=? AND status IN ('creating','unknown')",(profile,)).fetchone()):
             raise ValueError('account_busy_or_review')
@@ -179,6 +200,13 @@ def guard_live(account):
                 if rows.get(ident) in ('','未命名项目') and title.strip().lower()==expected.lower():
                     standard.add(ident)
     return projects, standard
+
+
+def memory_queue_idle(database, profile, now):
+    with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as source:
+        return source.execute("""SELECT 1 FROM flow_task_execution_rows WHERE profile=?
+            AND (status IN ('queued','running','dispatching') OR finished>?) LIMIT 1""",
+            (profile, now - MIN_IDLE_SECONDS)).fetchone() is None
 
 
 def _discover_chrome(profile):
@@ -461,6 +489,11 @@ async def reload_fixed_project(ws, account, expected, project, actions, issue):
             await asyncio.sleep(.5)
     await asyncio.to_thread(guard_live, account)
     frame = (await command(ws, 'Page.getFrameTree'))['frameTree']['frame']
+    if account.get('memory_refresh'):
+        foreground = await asyncio.to_thread(focus_call, 'Status')
+        if not foreground.get('pid') or foreground['pid'] == account['memory_pid']:
+            return {}
+    # Check drafts after potentially slow native-window queries, immediately before reload.
     state = await evaluate(ws, expected)
     project_path = urlsplit(project).path
     if (canonical_project_url(frame['url']) != project or not state.get('origin')
@@ -469,8 +502,11 @@ async def reload_fixed_project(ws, account, expected, project, actions, issue):
     if (state.get('overlay') or page_verdict(state) != ('ok' if issue == 'busy' else issue)
             or state.get('editing') or (issue == 'draft' and not state.get('account'))):
         return state
+    if account.get('memory_refresh') and (not state.get('account') or state.get('otherAccount')):
+        return state
     await asyncio.wait_for(command(ws, 'Page.reload', {'loaderId': frame['loaderId']}), timeout=3)
-    actions.append('reset_draft' if issue == 'draft' else 'reload')
+    actions.append('memory_refresh' if account.get('memory_refresh') else
+                   'reset_draft' if issue == 'draft' else 'reload')
     for _ in range(20):
         await asyncio.sleep(.4)
         loaded = (await command(ws, 'Page.getFrameTree'))['frameTree']['frame']
@@ -883,6 +919,33 @@ RETRYABLE_PAGE_STATES = frozenset({
 })
 
 
+async def refresh_idle_window(account, binding, actions):
+    """Never open, close or rebind a window to reclaim memory."""
+    import websockets
+    profile = account['profile']
+    pid, port = binding.get('browser_pid'), binding.get('port')
+    memory = host_memory()
+    if (not memory or memory[1] < 1024 or binding.get('binding_state') != 'verified'
+            or browser_memory(profile, pid) < 1536 or account.get('automatic_recovery_blocked')
+            or account.get('review_task') or not account['repairable']):
+        return None
+    if await inspect_page(account, binding) != 'ok':
+        return None
+    account = dict(account, memory_pid=pid, memory_binding=binding)
+    project = canonical_project_url(binding['project_url'])
+    if project.rsplit('/', 1)[1] not in (await asyncio.to_thread(guard_live, account))[0]:
+        return None
+    tabs = await asyncio.to_thread(_pages, binding['account_key'], pid, port, include_non_flow=True)
+    if (len(tabs) != 1 or tabs[0]['id'] != binding['page_target']
+            or canonical_project_url(tabs[0]['url']) != project):
+        return None
+    async with websockets.connect(page_endpoint(tabs[0], port), open_timeout=2, close_timeout=1) as ws:
+        await reload_fixed_project(ws, account, composer_expression(account['email']), project, actions, 'ok')
+    if actions:
+        return await inspect_page(account, binding)
+    return None
+
+
 async def recover_account(account, paths, binding, unique, actions, payload, timeout, browser_start, deadline):
     from filelock import FileLock, Timeout
     from task_coordinator import Coordinator
@@ -891,6 +954,11 @@ async def recover_account(account, paths, binding, unique, actions, payload, tim
     profile = account['profile']
     reset_draft = payload.get('reset_draft') is True
     try:
+        if account.get('memory_refresh'):
+            if not unique or reset_draft or payload.get('operator_dispatch_paused') or not payload.get('safe_only'):
+                return None
+            with FileLock(str(paths.locks_dir() / (profile + '.lock')), thread_local=False).acquire(timeout=0):
+                return await asyncio.wait_for(refresh_idle_window(account, binding, actions), timeout=timeout)
         if not account.get('sync_draft_only') and not reset_draft and account['repairable'] and not account.get('review_task') and not payload.get('manual_review'):
             unit = 'studiowright-browser-' + profile + '.service'
             status = await asyncio.to_thread(subprocess.check_output, ['systemctl', '--user', 'show', unit,
@@ -950,6 +1018,8 @@ async def recover_account(account, paths, binding, unique, actions, payload, tim
     except Timeout:
         return 'busy'
     except ValueError as exc:
+        if str(exc) in {'gemini_pending', 'gemini_busy', 'memory_pressure'}:
+            return 'memory_pressure' if str(exc) == 'memory_pressure' else 'gemini_pending'
         if str(exc) in {'maintenance', 'account_controls_changed', 'account_busy', 'account_busy_or_review'}:
             return 'busy'
         return str(exc) if str(exc) in RETRYABLE_PAGE_STATES else 'unconfirmed'
@@ -978,7 +1048,8 @@ async def recover(payload):
         if payload.get('operator_dispatch_paused'):
             account = dict(account, operator_dispatch_paused=True)
         profile = account['profile']
-        limit = 1 if account.get('review_task') or payload.get('operator_dispatch_paused') or payload.get('reset_draft') else RECOVERY_ATTEMPTS
+        limit = 1 if (account.get('review_task') or account.get('memory_refresh') or
+                      payload.get('operator_dispatch_paused') or payload.get('reset_draft')) else RECOVERY_ATTEMPTS
         if deadline - clock() < limit * 3:
             return None
         binding = bindings.get(profile, {})

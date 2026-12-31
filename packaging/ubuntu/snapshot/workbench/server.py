@@ -706,6 +706,9 @@ class Sources:
         self.timeout = timeout
         self._automatic_balance_after = {}
         self._automatic_recovery_after = {}
+        self._recovery_failures = {}
+        self._memory_after = {}
+        self._next_memory_check = 0
         # Reuse the original console's local session in memory only.
         self.opener = build_opener(ProxyHandler({}), NoRedirect(), HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
@@ -1046,6 +1049,37 @@ class Sources:
         return {"checked_at": time.time(), "flow_state": {"available": True, "skipped_tasks": len(state['tasks']) - len(tasks)},
                 "tasks": tasks, "flow_coordination": state.get('coordination'), "real_accounts": {"items": accounts or []}}, None
 
+    def schedule_idle_refresh(self, payload, checks, windows, tasks, repairs, now):
+        from flow_memory import ACCOUNT_INTERVAL, HOST_INTERVAL, choose_refresh
+        if repairs or now < self._next_memory_check:
+            return
+        self._memory_after = {p: until for p, until in self._memory_after.items() if until > now}
+        candidate = choose_refresh(payload, checks, windows, tasks, time.time(), self._memory_after)
+        if candidate:
+            repairs.append(dict(candidate, memory_refresh=True))
+            self._next_memory_check = now + HOST_INTERVAL
+            self._memory_after[candidate['profile']] = now + ACCOUNT_INTERVAL
+
+    def record_recovery(self, profile, page, item, now, automatic):
+        from flow_readiness_recovery import RECOVERY_ATTEMPTS, RETRYABLE_PAGE_STATES
+        outcome = item.get('page')
+        if page in RETRYABLE_PAGE_STATES and outcome in ('gemini_pending', 'memory_pressure'):
+            # A live provider call or a tight memory budget needs time, not three immediate restarts.
+            self._automatic_recovery_after[profile] = (now + 60, outcome)
+        elif ((item.get('attempts') == RECOVERY_ATTEMPTS or 'restart' in item.get('actions', []))
+              and outcome in RETRYABLE_PAGE_STATES and page in RETRYABLE_PAGE_STATES):
+            old_page, count = self._recovery_failures.get(profile, (None, 0))
+            count = min(4, count + 1) if automatic and old_page == page else 1
+            self._recovery_failures[profile] = (page, count)
+            delay = min(1800, FLOW_RECOVERY_RECHECK_SECONDS * 2 ** (count - 1))
+            self._automatic_recovery_after[profile] = (now + delay, page)
+        elif page in ('ok', 'draft', 'login', 'verification_required'):
+            self._recovery_failures.pop(profile, None)
+            if automatic:
+                self._automatic_recovery_after[profile] = (now + FLOW_RECOVERY_RECHECK_SECONDS, None)
+            else:
+                self._automatic_recovery_after.pop(profile, None)
+
     def flow_readiness(self, repair=False, manual_review=None, automatic=False, account_key=None, prepare_project=None, reset_draft=False):
         """Read current pages; only the explicit POST may repair or release a hold."""
         from flow_readiness_recovery import (RECOVERY_ATTEMPTS, RESULT_REVIEW_TTL, RETRYABLE_PAGE_STATES,
@@ -1142,8 +1176,11 @@ class Sources:
                     now = time.monotonic()
                     self._automatic_recovery_after = {
                         profile: outcome for profile, outcome in self._automatic_recovery_after.items()
-                        if outcome[0] > now
+                        if outcome[0] > now and (outcome[1] not in RETRYABLE_PAGE_STATES
+                                                or outcome[1] == before_checks.get(profile))
                     }
+                    self._recovery_failures = {p: failure for p, failure in self._recovery_failures.items()
+                                               if before_checks.get(p) == failure[0]}
                     recovery_payload['accounts'] = [
                         a for a in recovery_payload['accounts']
                         if a['profile'] not in self._automatic_recovery_after
@@ -1161,6 +1198,8 @@ class Sources:
                                 and not payload.get('operator_dispatch_paused')
                                 and checks_need_draft_sync(before_checks.get(p), held)):
                             recovery_payload['accounts'].append(dict(a, sync_draft_only=True))
+                    self.schedule_idle_refresh(payload, before_checks, windows, state['tasks'],
+                                               recovery_payload['accounts'], now)
                 recovery_payload['safe_only'] = True
             if recovery_payload['accounts']:
                 result = subprocess.run([str(python),'-B',str(recovery)],input=json.dumps(recovery_payload).encode(),
@@ -1204,14 +1243,7 @@ class Sources:
                 checks[profile] = item['page']
         recovery_clock = time.monotonic()
         for profile, item in repairs.items():
-            page = checks.get(profile)
-            if ((item.get('attempts') == RECOVERY_ATTEMPTS or 'restart' in item.get('actions', []))
-                    and item.get('page') in RETRYABLE_PAGE_STATES and page in RETRYABLE_PAGE_STATES):
-                self._automatic_recovery_after[profile] = (recovery_clock + FLOW_RECOVERY_RECHECK_SECONDS, page)
-            elif automatic and page in ('ok', 'draft', 'login', 'verification_required'):
-                self._automatic_recovery_after[profile] = (recovery_clock + FLOW_RECOVERY_RECHECK_SECONDS, None)
-            elif page == 'ok':
-                self._automatic_recovery_after.pop(profile, None)
+            self.record_recovery(profile, checks.get(profile), item, recovery_clock, automatic)
 
         recovery = {}
         for account in readiness_repair_accounts(payload, checks, automatic=True):
@@ -1219,6 +1251,8 @@ class Sources:
             retry_at, failed_page = self._automatic_recovery_after.get(profile, (0, None))
             if retry_at <= recovery_clock:
                 recovery[profile] = 'pending'
+            elif failed_page in ('gemini_pending', 'memory_pressure') and checks[profile] in RETRYABLE_PAGE_STATES:
+                recovery[profile] = failed_page
             else:
                 recovery[profile] = 'failed' if failed_page == checks[profile] else 'waiting'
         if repair:
@@ -2926,7 +2960,7 @@ def main():
         threading.Thread(target=recover_new_images, name='flow-recovery', daemon=True).start()
         def recover_idle_flow_pages():
             # Repairs run independently of the open UI. The shared lock,
-            # five-minute cooldown and live account guards bound every pass.
+            # retry delays and live account guards bound every pass.
             while not stop_monitor.wait(60):
                 if args.deployment != 'ubuntu' or real_pool.maintenance():
                     continue
@@ -2943,7 +2977,9 @@ def main():
                     real_pool.monitor_heartbeat['flow_auto_recovery'] = {
                         'status':'completed', 'checked_at':time.time(),
                         **receipt_check,
-                        'repaired':sum(bool(r.get('actions')) for r in repairs.values())}
+                        'repaired':sum(bool(r.get('actions')) and 'memory_refresh' not in r['actions']
+                                       for r in repairs.values()),
+                        'memory_refreshes':sum('memory_refresh' in r.get('actions', []) for r in repairs.values())}
                 except Exception as error:
                     real_pool.monitor_heartbeat['flow_auto_recovery'] = {
                         'status':'failed', 'checked_at':time.time(), **receipt_check,

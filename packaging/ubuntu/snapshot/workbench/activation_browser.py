@@ -120,6 +120,10 @@ def main(account_key, *, flow_only_start=False):
                         raise ValueError('flow_browser_already_running')
                 except (OSError, UnicodeError):
                     continue
+        if flow_only_start or os.environ.get('STUDIOWRIGHT_DESKTOP_RECOVERY') == '1':
+            from flow_memory import low_memory
+            if low_memory():
+                raise ValueError('memory_pressure')
         RealAdapter(root)._browser(profile, login=False)
         running = running_accounts(current.get('accounts', []), chrome, paths)
         if profile not in running:

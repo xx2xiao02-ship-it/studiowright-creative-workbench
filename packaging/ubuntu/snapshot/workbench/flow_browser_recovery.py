@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from flow_browser_state import gui_env,mark,registry,flow_only_ready
 from activation_browser import main
+from flow_memory import low_memory
 
 def network_ready():
     """Wait for a configured local proxy before attempting any account recovery."""
@@ -32,11 +33,13 @@ def network_ready():
         return False
 
 def recover_tick():
-    if not network_ready():
+    if low_memory() or not network_ready():
         return  # Polling readiness never opens an account or submits a request.
     with registry() as db:
         rows=db.execute("SELECT account_key FROM layouts WHERE status='active'").fetchall()
     for (key,) in rows:
+        if low_memory():
+            return
         try:
             if flow_only_ready(key): continue
         except Exception:
@@ -48,6 +51,13 @@ def recover_tick():
             result=main(key)
             if result.get('result')!='browser_ready': raise ValueError('flow_recovery_unconfirmed')
         except Exception as exc:
+            if str(exc) == 'memory_pressure':
+                # Memory fell between the initial check and launch. Leave only our
+                # own pending claim eligible for the next tick.
+                with registry() as db:
+                    db.execute("""UPDATE layouts SET status='active',changed=?,reason='memory_pressure'
+                                  WHERE account_key=? AND status='recovering'""", (time.time(),key))
+                return
             mark(key,'blocked',str(exc)[:100])
 
 def run():

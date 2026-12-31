@@ -7,10 +7,11 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'packaging/ubuntu/snapshot/workbench'))
 from gemini_completion import completed_after_capacity_error, saved_capacity_completion, RECOVERED
@@ -145,3 +146,141 @@ class SavedRequestReconciliation(unittest.TestCase):
                 self.assertEqual(json.loads(native)['official_conversation_id'], CID)
                 self.assertIsNone(blocked)
             self.assertEqual(before, {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in audit.iterdir()})
+
+
+class DispatchRecovery(unittest.TestCase):
+    def setUp(self):
+        from live_pool import RealPool
+        from test_flow_regressions import fixture_directory
+        self.root = self.enterContext(fixture_directory())
+        self.pool = RealPool(self.root, self.root, browser_inventory=lambda: None)
+        self.addCleanup(self.pool.close)
+        self.queue = self.pool.official
+        self.key = 'a' * 64
+        self.model = 'gemini-4-hydrogen-medium'
+        self.queue.runtime = SimpleNamespace(inventory=lambda: {self.key: True},
+                                             text_models=lambda: {self.key: {self.model}}, run=Mock())
+        self.queue.account_quotas = lambda _: {}
+        self.rid = str(uuid.uuid4())
+        self.queue.generate(self.key, 'test', self.rid, [{'key': 'flow-account-' + self.key}], model=self.model)
+        self.job = self.queue.claim()
+        self.assertEqual(self.job['request_id'], self.rid)
+        self.audit = self.root/'official-audit'/self.rid
+        self.audit.mkdir(parents=True, exist_ok=True)
+        self.proof = dict(created=time.time(), account_key=self.key, model=self.model, native=None)
+        self.result = dict(submitted=True, status='completed', native=CID, response='saved reply', total_ms=21)
+        self.receipt()
+
+    def receipt(self):
+        (self.audit/'submission.json').write_text(json.dumps(self.proof))
+        (self.audit/'result.json').write_text(json.dumps(self.result))
+
+    def age(self):
+        with self.pool.connection() as db:
+            db.execute('UPDATE official_attempts SET started=started-1800 WHERE request_id=?', (self.rid,))
+
+    def test_stale_dispatch_is_restored_once_without_resending(self):
+        self.assertEqual(self.queue.reconcile_saved_replies(), 0)
+        self.age()
+        with self.queue.executing_request(self.rid):
+            with self.queue.executing_request(self.rid):
+                self.assertEqual(self.queue.executing[self.rid], 2)
+            self.assertEqual(self.queue.reconcile_saved_replies(), 0)
+            self.assertEqual(self.queue.retire_orphaned_attempts(), 0)
+        self.assertEqual(self.queue.reconcile_saved_replies(), 1)
+        self.assertEqual(self.queue.reconcile_saved_replies(), 0)
+        self.assertEqual(self.queue.retire_orphaned_attempts(), 0)
+        row = self.pool.get(self.rid)
+        self.assertEqual((row['status'], row['response']), ('completed', 'saved reply'))
+        self.assertEqual([a['status'] for a in row['attempts']], ['completed'])
+        self.queue.runtime.run.assert_not_called()
+
+    def test_mismatches_never_become_success_and_late_receipt_still_works(self):
+        self.age()
+        for field, value in [('model', 'wrong'), ('account_key', 'b' * 64), ('native', str(uuid.uuid4())), ('created', 1)]:
+            with self.subTest(field=field), patch.dict(self.proof, {field: value}):
+                self.receipt()
+                self.assertEqual(self.queue.reconcile_saved_replies(), 0)
+        for field, value in [('submitted', False), ('response', ''), ('status', 'unknown')]:
+            with self.subTest(field=field), patch.dict(self.result, {field: value}):
+                self.receipt()
+                self.assertEqual(self.queue.reconcile_saved_replies(), 0)
+        (self.audit/'result.json').unlink()
+        self.assertEqual(self.queue.retire_orphaned_attempts(), 1)
+        self.assertEqual(self.queue.retire_orphaned_attempts(), 0)
+        row = self.pool.get(self.rid)
+        self.assertEqual(row['status'], 'unknown')
+        self.assertEqual(row['attempts'][0]['status'], 'unknown')
+        self.assertIsNone(self.queue.claim())
+        self.receipt()
+        self.assertEqual(self.queue.reconcile_saved_replies(), 1)
+        self.queue.runtime.run.assert_not_called()
+
+    def test_sqlite_lock_retries_only_the_write(self):
+        with self.pool.connection() as locked:
+            locked.execute('BEGIN IMMEDIATE')
+            original = self.pool.connection
+            def instant():
+                db = sqlite3.connect(self.pool.path, isolation_level=None, timeout=0)
+                db.row_factory = sqlite3.Row
+                return closing(db)
+            with patch.object(self.pool, 'connection', instant), patch('official_pool.time.sleep', side_effect=lambda _: locked.rollback()) as pause:
+                self.queue.persist_result(self.job, self.result)
+            pause.assert_called_once()
+            with original() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM requests WHERE status='completed'").fetchone()[0], 1)
+        self.queue.runtime.run.assert_not_called()
+
+    def test_reauth_releases_only_the_matching_old_block(self):
+        self.age()
+        with self.pool.connection() as db:
+            db.execute("""INSERT INTO official_reauth(request_id,account_key,state,block_reason,block_created,expires)
+                          VALUES(?,?,'resending','old',100,200)""", (self.rid, self.key))
+            db.execute('INSERT INTO official_account_blocks VALUES(?,?,?)', (self.key, 'old', 100))
+        self.assertEqual(self.queue.reconcile_saved_replies(), 1)
+        with self.pool.connection() as db:
+            self.assertEqual(db.execute('SELECT state FROM official_reauth').fetchone()[0], 'completed')
+            self.assertIsNone(db.execute('SELECT 1 FROM official_account_blocks').fetchone())
+
+    def test_newer_block_survives_reauth_recovery(self):
+        self.age()
+        with self.pool.connection() as db:
+            db.execute("""INSERT INTO official_reauth(request_id,account_key,state,block_reason,block_created,expires)
+                          VALUES(?,?,'resending','old',100,200)""", (self.rid, self.key))
+            db.execute('INSERT INTO official_account_blocks VALUES(?,?,?)', (self.key, 'verification_required', 201))
+        self.assertEqual(self.queue.reconcile_saved_replies(), 1)
+        with self.pool.connection() as db:
+            self.assertEqual(db.execute('SELECT reason FROM official_account_blocks').fetchone()[0], 'verification_required')
+
+    def test_rotating_backlog_and_explicit_lookup_reach_old_replies(self):
+        self.age()
+        self.assertEqual(self.queue.retire_orphaned_attempts(), 1)
+        with self.pool.connection() as db:
+            for _ in range(100):
+                rid = str(uuid.uuid4())
+                for table in ('requests', 'official_jobs', 'official_attempts', 'conversation_turns'):
+                    fields = [r[1] for r in db.execute(f'PRAGMA table_info({table})') if r[1]!='request_id']
+                    names = ','.join(fields)
+                    db.execute(f'INSERT INTO {table}(request_id,{names}) SELECT ?,{names} FROM {table} WHERE request_id=?',
+                               (rid, self.rid))
+        self.assertEqual(self.queue.reconcile_saved_replies(), 0)
+        self.assertEqual(self.queue.reconcile_saved_replies(), 1)
+        with self.pool.connection() as db:
+            db.execute("UPDATE requests SET status='unknown' WHERE request_id=?", (self.rid,))
+        self.assertEqual(self.queue.reconcile_saved_replies({self.rid}), 1)
+
+    def test_worker_releases_execution_guard_after_persistence_error(self):
+        self.queue.claim_queued_job = Mock(return_value=self.job)
+        def done(job):
+            self.assertIn(job['request_id'], self.queue.executing)
+            self.queue.stop.set()
+            return self.result
+        self.queue.run_text = Mock(side_effect=done)
+        self.queue.finish = Mock(side_effect=sqlite3.OperationalError('disk error'))
+        with self.assertLogs('official_pool', level='WARNING'):
+            self.queue.worker()
+        self.queue.run_text.assert_called_once()
+        self.queue.finish.assert_called_once()
+        self.assertNotIn(self.rid, self.queue.executing)
+        self.age()
+        self.assertEqual(self.queue.reconcile_saved_replies(), 1)

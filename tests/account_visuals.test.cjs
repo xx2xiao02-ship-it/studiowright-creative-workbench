@@ -615,6 +615,13 @@ test('Flow card waits through local recovery, reports exhaustion, and clears a s
   checks.accounts.a = 'verification_required';
   assert.equal(reason().label,'需要用户登录');
   checks.accounts.a = 'binding';
+  for (const [state, label] of [['memory_pressure', /内存不足/], ['gemini_pending', /Gemini 任务/]]) {
+    checks.recovery.a = state;
+    assert.equal(row().status, 'checking');
+    assert.equal(reason().label, '等待自动恢复');
+    assert.match(reason().text, label);
+    assert.doesNotMatch(reason().text, /3 次/);
+  }
   checks.recovery.a = 'failed';
   assert.equal(row().status,'blocked');
   assert.match(reason().text,/3 次.*一键就绪/);

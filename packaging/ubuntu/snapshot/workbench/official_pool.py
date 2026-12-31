@@ -1,5 +1,8 @@
 """Durable FIFO jobs, round-robin account assignment, and pinned conversations."""
 import hashlib,json,os,re,sqlite3,subprocess,threading,time,uuid
+import logging
+from collections import Counter
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from itertools import chain,islice
 from official_runtime import (OfficialRuntime,MODEL,CHANNEL,TEMPORARY_LAUNCH_FAILURE,AUTH_UNSENT,official_network_env,
@@ -12,6 +15,10 @@ from gemini_effort import (ADVANCED_MODELS,DEFAULT_TEXT_MODEL,FLASH_FAMILY,HYDRO
 from official_quota import AUTO_REFRESH_SECONDS,quota_restriction,reader_for,reported_gemini_windows
 from official_catalog import CATALOG_SCHEMA,read_catalog
 from dispatch_limit import DispatchBusy
+
+LOG = logging.getLogger(__name__)
+RECEIPT_GRACE = 120
+ORPHAN_GRACE = 900
 
 # Ownership is explicit: queued official jobs or a saved native official conversation.
 # Titles, model names and old monitor state never determine channel ownership.
@@ -227,9 +234,14 @@ class OfficialPool:
                                                 excluded_accounts=pool.removed_gemini_accounts,evidence_db=pool.path)
         self.stop=threading.Event();self.wake=threading.Event();self.threads=[]
         self.claim_lock = threading.Lock()
+        self.executing_lock = threading.Lock()
+        self.executing = Counter()
+        self.receipt_cursor = None
         self.catalog_scan_lock = threading.Lock()
         with pool.connection() as db:
             db.executescript('''
+              CREATE INDEX IF NOT EXISTS requests_state_created ON requests(status,created);
+              CREATE INDEX IF NOT EXISTS turns_by_conversation ON conversation_turns(conversation_id,request_id);
               CREATE TABLE IF NOT EXISTS official_dispatch_settings(
                 id INTEGER PRIMARY KEY CHECK(id=1), maximum INTEGER NOT NULL CHECK(maximum BETWEEN 1 AND 50));
               CREATE TABLE IF NOT EXISTS official_jobs(
@@ -438,8 +450,10 @@ class OfficialPool:
         while not self.stop.wait(60):
             try:
                 self.reconcile_saved_replies()
+                self.retire_orphaned_attempts()
                 self.archive_old_timeouts()
-            except (sqlite3.Error,OSError,ValueError):pass
+            except (sqlite3.Error,OSError,ValueError) as exc:
+                LOG.warning('Gemini receipt check deferred: %s', type(exc).__name__)
             try:self.recheck_quota_blocks()
             except (sqlite3.Error,OSError,ValueError):pass
 
@@ -463,25 +477,92 @@ class OfficialPool:
             db.execute('COMMIT')
         return len(rows)
 
+    def retire_orphaned_attempts(self):
+        """Only this process owns the queue. Never infer failure or replay an abandoned call."""
+        if self.pool.maintenance():
+            return 0
+        now = time.time()
+        with self.pool.connection() as db:
+            rows = db.execute("""SELECT r.request_id, j.conversation_id, a.ordinal, a.started
+                FROM requests r JOIN official_jobs j USING(request_id)
+                JOIN official_attempts a USING(request_id)
+                WHERE r.status='dispatching' AND r.finished IS NULL AND r.response IS NULL
+                  AND a.status='running' AND a.finished IS NULL AND a.started<=?
+                  AND a.ordinal=(SELECT max(ordinal) FROM official_attempts WHERE request_id=r.request_id)
+                LIMIT 100""", (now - ORPHAN_GRACE,)).fetchall()
+        if not rows:
+            return 0
+        with self.executing_lock:
+            rows = [r for r in rows if r['request_id'] not in self.executing]
+        count = 0
+        with self.pool.connection() as db:
+            for rid, conversation, ordinal, started in rows:
+                db.execute('BEGIN IMMEDIATE')
+                if self.pool.maintenance():
+                    db.execute('ROLLBACK')
+                    break
+                note = '调用已中断，未确认完整回复，保留原记录，未重新提交。'
+                updated = db.execute("""UPDATE requests SET status='unknown',finished=?,note=?
+                    WHERE request_id=? AND status='dispatching' AND finished IS NULL AND response IS NULL
+                      AND EXISTS (SELECT 1 FROM official_attempts WHERE request_id=? AND ordinal=? AND started=?
+                                  AND status='running' AND finished IS NULL)
+                      AND NOT EXISTS (SELECT 1 FROM official_attempts WHERE request_id=? AND ordinal>?)""",
+                    (now, note, rid, rid, ordinal, started, rid, ordinal))
+                if not updated.rowcount:
+                    db.execute('ROLLBACK')
+                    continue
+                db.execute("""UPDATE official_attempts SET status='unknown',reason='worker_interrupted',
+                              finished=? WHERE request_id=? AND ordinal=?""", (now, rid, ordinal))
+                db.execute("UPDATE official_jobs SET reason='worker_interrupted' WHERE request_id=?", (rid,))
+                db.execute("UPDATE official_reauth SET state='stopped' WHERE request_id=? AND state='resending'", (rid,))
+                db.execute("""UPDATE conversations SET blocked=?,updated=? WHERE id=? AND blocked IS NULL
+                    AND NOT EXISTS(SELECT 1 FROM conversation_turns t JOIN requests r USING(request_id)
+                                   WHERE t.conversation_id=? AND r.rowid>(SELECT rowid FROM requests WHERE request_id=?))""",
+                           (note, now, conversation, conversation, rid))
+                db.execute('COMMIT')
+                count += 1
+        return count
+
     def reconcile_saved_replies(self, request_ids=None):
         """Restore only proven replies from original CLI receipts. Never call a model."""
         from contextlib import suppress
         restored=0
         if self.pool.maintenance():return restored
-        with self.pool.connection() as db:
-            rows=db.execute("""SELECT r.request_id,r.account_key,r.finished,j.conversation_id,j.native_before,j.readiness_probe,j.model,
+        if request_ids is not None and not request_ids:
+            return 0
+        sql = """SELECT r.rowid AS position,r.request_id,r.account_key,r.finished,r.status,j.conversation_id,j.native_before,j.readiness_probe,j.model,
                        a.ordinal,a.started,t.attachments
                 FROM requests r JOIN official_jobs j USING(request_id)
                 JOIN conversation_turns t USING(request_id)
                 JOIN official_attempts a USING(request_id)
-                WHERE r.status='unknown' AND (t.attachments='[]' OR EXISTS(
+                WHERE (t.attachments='[]' OR EXISTS(
                     SELECT 1 FROM official_public_requests p WHERE p.request_id=r.request_id))
-                AND a.ordinal=(SELECT max(ordinal) FROM official_attempts WHERE request_id=r.request_id)
-                ORDER BY r.created DESC LIMIT 100""").fetchall()
+                AND t.conversation_id=j.conversation_id
+                AND a.ordinal=(SELECT max(ordinal) FROM official_attempts WHERE request_id=r.request_id)"""
+        with self.pool.connection() as db:
+            # Always visit stale executions. Rotate the unknown backlog independently so a
+            # page of missing receipts cannot indefinitely hide older completed results.
+            ids = tuple(request_ids or ())
+            if ids:
+                sql += ' AND r.request_id IN (' + ','.join('?' for _ in ids) + ')'
+            rows = db.execute(sql + """ AND r.status='dispatching' AND r.finished IS NULL AND r.response IS NULL
+                        AND a.status='running' AND a.finished IS NULL AND a.started<=?""",
+                              (*ids, time.time()-RECEIPT_GRACE)).fetchall()
+            unknown = sql + " AND r.status='unknown'"
+            if ids:
+                rows.extend(db.execute(unknown, ids))
+            else:
+                cursor = getattr(self, 'receipt_cursor', None)
+                older = db.execute(unknown + " AND (? IS NULL OR r.rowid<?) ORDER BY r.rowid DESC LIMIT 100",
+                                   (cursor, cursor)).fetchall()
+                self.receipt_cursor = older[-1]['position'] if len(older) == 100 else None
+                rows.extend(older)
         for row in rows:
             with suppress(OSError,ValueError,TypeError,AttributeError,KeyError):
                 rid=row['request_id']
-                if request_ids is not None and rid not in request_ids:continue
+                if row['status']=='dispatching':
+                    with self.executing_lock:
+                        if rid in self.executing:continue
                 if str(uuid.UUID(rid))!=rid:continue
                 image=row['attachments']!='[]'
                 if image:
@@ -514,13 +595,29 @@ class OfficialPool:
                         db.execute('ROLLBACK');break
                     now=time.time()
                     updated=db.execute("""UPDATE requests SET status='completed',response=?,finished=?,note=?
-                        WHERE request_id=? AND status='unknown' AND finished IS ?""",
-                        (response,now,('已核对原调用：早期容量503后收到完整结束回执；没有重新发送。' if result.get('completion_source')==RECOVERED else '已从原调用记录找回完整回复；没有重新发送。'),rid,row['finished']))
+                        WHERE request_id=? AND status=? AND finished IS ? AND account_key=?
+                        AND EXISTS(SELECT 1 FROM official_attempts a JOIN official_jobs j USING(request_id)
+                                   WHERE a.request_id=requests.request_id AND a.ordinal=? AND a.started=?
+                                   AND j.model=? AND j.conversation_id=? AND j.native_before IS ?
+                                   AND (requests.status='unknown' OR (a.status='running' AND a.finished IS NULL AND requests.response IS NULL))
+                                   AND NOT EXISTS (SELECT 1 FROM official_attempts newer
+                                       WHERE newer.request_id=a.request_id AND newer.ordinal>a.ordinal))""",
+                        (response,now,('已核对原调用：早期容量503后收到完整结束回执；没有重新发送。' if result.get('completion_source')==RECOVERED else '已从原调用记录找回完整回复；没有重新发送。'),
+                         rid,row['status'],row['finished'],row['account_key'],row['ordinal'],row['started'],
+                         row['model'],row['conversation_id'],row['native_before']))
                     if not updated.rowcount:
                         db.execute('ROLLBACK');continue
                     db.execute("UPDATE official_attempts SET status='completed',reason=NULL,submitted=1,finished=?,total_ms=?,response=? WHERE request_id=? AND ordinal=?",
                                (now,result.get('total_ms'),response,rid,row['ordinal']))
                     db.execute('UPDATE official_jobs SET reason=NULL WHERE request_id=?',(rid,))
+                    if row['status']=='dispatching':
+                        db.execute("""DELETE FROM official_account_blocks WHERE account_key=?
+                            AND EXISTS(SELECT 1 FROM official_reauth a WHERE a.request_id=?
+                                AND a.account_key=official_account_blocks.account_key AND a.state='resending'
+                                AND a.block_reason=official_account_blocks.reason AND a.block_created=official_account_blocks.created)""",
+                                   (row['account_key'], rid))
+                        db.execute("UPDATE official_reauth SET state='completed' WHERE request_id=? AND account_key=? AND state='resending'",
+                                   (rid, row['account_key']))
                     db.execute('INSERT OR REPLACE INTO request_metrics VALUES(?,?,?,?)',
                                (rid,result.get('first_text_ms'),result.get('total_ms'),result.get('token_count')))
                     db.execute("""UPDATE conversations SET native_json=?,updated=?,blocked=NULL WHERE id=?
@@ -1606,19 +1703,48 @@ class OfficialPool:
                 result={**result,'status':'failed','reason':BAD_REPLY}
         return result
 
+    def persist_result(self, job, result):
+        """Retry the local transaction only. Never resubmit to the provider on contention."""
+        for pause in (.2, .5, 1, None):
+            try:
+                return self.finish(job, result)
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, 'sqlite_errorcode', 0) & 255
+                if pause is None or code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                time.sleep(pause)
+
+    @contextmanager
+    def executing_request(self, rid):
+        # A quota handoff may be claimed before the previous worker has returned.
+        if not rid:
+            yield
+            return
+        with self.executing_lock:
+            self.executing[rid] += 1
+        try:
+            yield
+        finally:
+            with self.executing_lock:
+                self.executing[rid] -= 1
+                if not self.executing[rid]:
+                    del self.executing[rid]
+
     def worker(self):
         while not self.stop.is_set():
             job=None
             try:
                 job=self.claim_queued_job()
                 if job:
-                    try:
-                        if job['attachments']!='[]':result=self.run_image(job)
-                        else:result=self.run_text(job)
-                    except Exception:result={'submitted':True,'status':'unknown','reason':'worker_interrupted'}
-                    self.finish(job,result)
-            except Exception:
+                    with self.executing_request(job.get('request_id')):
+                        try:
+                            if job['attachments']!='[]':result=self.run_image(job)
+                            else:result=self.run_text(job)
+                        except Exception:result={'submitted':True,'status':'unknown','reason':'worker_interrupted'}
+                        self.persist_result(job,result)
+            except Exception as exc:
                 if job:
-                    try:self.finish(job,{'submitted':True,'status':'unknown','reason':'persistence_or_worker_failure'})
-                    except Exception:pass
+                    LOG.warning('Gemini result deferred to receipt reconciliation: %s', type(exc).__name__)
+                else:
+                    self.stop.wait(.5)
             if not job:self.wake.wait(.5);self.wake.clear()
