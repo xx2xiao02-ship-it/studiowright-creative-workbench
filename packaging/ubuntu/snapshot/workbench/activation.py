@@ -419,6 +419,9 @@ class Activation:
             return self.update(batch,key,'blocked','账号正在处理任务，本次未操作')
         if account.get('flow_health') == 'ready' and account.get('flow_login') == 'verified' and account.get('flow_balance_fresh') is True:
             return self.update(batch,key,'done','Flow 近期核对正常，无需重复恢复')
+        from flow_browser_state import desktop_keyring_locked
+        if desktop_keyring_locked():
+            return self.update(batch, key, 'blocked', '请在 Ubuntu 的「密码和密钥」中解锁「登录」密钥环。解锁后将自动复查。')
         request_key = 'activate-' + batch.replace('-', '') + '-' + key[:32]
         try:
             task_id = self.sources.flow_activation_check(account['profile'], request_key)

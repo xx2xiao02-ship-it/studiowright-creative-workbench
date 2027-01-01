@@ -5,7 +5,7 @@ import sqlite3
 import sys
 from urllib.parse import parse_qs, urlsplit
 
-from flow_browser_state import _live_browser, _pages, focus_call
+from flow_browser_state import _live_browser, _pages, desktop_keyring_locked, focus_call
 from task_window_registry import canonical_project_url, process_identity
 
 FLOW_HOME_URLS = ('https://flow.google.com/', 'https://flow.google.com/?pli=1')
@@ -212,7 +212,17 @@ async def probe(data):
                 return profile, verdict
         except Exception:
             return profile, 'unconfirmed'
-    return dict(await asyncio.gather(*(check(a) for a in data['accounts'])))
+    checks = dict(await asyncio.gather(*(check(a) for a in data['accounts'])))
+    # Chrome can advertise the Flow URL before the first document loads. A
+    # locked desktop keyring can leave every reopened profile in that state.
+    reviewing = {a['profile'] for a in data['accounts'] if a.get('review_task')}
+    waiting = [p for p, verdict in checks.items()
+               if p not in reviewing and verdict in ('binding', 'unconfirmed')
+               and bindings.get(p, {}).get('binding_state') != 'verified']
+    if waiting and await asyncio.to_thread(desktop_keyring_locked):
+        for profile in waiting:
+            checks[profile] = 'keyring_locked'
+    return checks
 
 
 if __name__ == '__main__':

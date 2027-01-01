@@ -242,6 +242,8 @@ function flowWindowIssue(profile, snapshot) {
 }
 
 function flowLoginNotice(page) {
+  if (page === 'keyring_locked')
+    return {label:'Ubuntu 密钥环已锁定', text:'请在 Ubuntu 打开「密码和密钥」，解锁「登录」密钥环。解锁后会自动复查所有账号。'};
   if (page === 'verification_required')
     return {label:'需要用户登录', text:'请在这个账号的 Ubuntu 浏览器完成 Google 验证，回到原 Flow 项目，再点「Flow 一键就绪」。'};
   if (page === 'login' || page === 'flow_landing')
@@ -1721,7 +1723,7 @@ function auditFlowAccounts(snapshot, dispatch, pageChecks, probeStartedAt) {
       ['image','video'].includes(t.kind) && ['queued','running','dispatching'].includes(t.status)) : !!activeTask;
     const busyRechecked=page==='busy' && !active && pageChecks?.busy_rechecked?.includes(profile);
     const recovery = pageChecks?.recovery?.[profile];
-    const safeToRecover = !active && !review && !['login','verification_required'].includes(page) &&
+    const safeToRecover = !active && !review && !['login','verification_required','keyring_locked'].includes(page) &&
       account.flow_login === 'verified' && !account.flow_page_incident && !account.flow_operator_paused &&
       !account.flow_risk_paused && !account.flow_cooling && !account.flow_preflight_reasons?.length;
     const deferred = safeToRecover && (recovery === 'gemini_pending'

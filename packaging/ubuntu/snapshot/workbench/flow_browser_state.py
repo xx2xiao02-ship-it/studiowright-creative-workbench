@@ -17,6 +17,20 @@ FOCUS_PATH = '/local/studiowright/Foreground'
 REGISTRY = Path.home()/'.local/state/creative-unified-workbench/account-desktops.sqlite3'
 
 
+def desktop_keyring_locked():
+    """Only a positive lock signal should delay Chrome. Never request an unlock."""
+    try:
+        result = subprocess.run([
+            '/usr/bin/busctl', '--user', '--auto-start=no', '--timeout=1s',
+            'get-property', 'org.freedesktop.secrets',
+            '/org/freedesktop/secrets/aliases/default',
+            'org.freedesktop.Secret.Collection', 'Locked',
+        ], capture_output=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == b'b true'
+
+
 def gui_env():
     env = os.environ.copy()
     for line in subprocess.check_output(['systemctl', '--user', 'show-environment'], text=True).splitlines():

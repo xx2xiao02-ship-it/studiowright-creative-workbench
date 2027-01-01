@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
-from flow_browser_state import _pages, focus_call
+from flow_browser_state import _pages, desktop_keyring_locked, focus_call
 from flow_memory import MIN_IDLE_SECONDS, browser_memory, host_memory
 from flow_check_readiness import FLOW_HOME_URLS, composer_expression, flow_project_redirect, google_login_page, inspect_page, page_verdict
 from flow_task_window import registration
@@ -681,6 +681,8 @@ async def restart_checked_page(account, current, endpoint, expected, desired, ac
                 or last.get('editing') or last.get('overlay') or last.get('login')
                 or last.get('path', '').rstrip('/') != urlsplit(desired).path):
             return verdict,None
+        if await asyncio.to_thread(desktop_keyring_locked):
+            return 'keyring_locked', None
         actions.append('restart')
         await asyncio.to_thread(restart_managed,current,allow_responsive=True)
     for _ in range(12):
@@ -911,6 +913,8 @@ async def repair(account, initial, actions, safe_only=False, reset_draft=False,
             return 'unconfirmed',None
         async with browser_start:
             await asyncio.to_thread(guard_live,account)
+            if await asyncio.to_thread(desktop_keyring_locked):
+                return 'keyring_locked', None
             actions.append('restart')
             await asyncio.to_thread(restart_managed,current)
         for _ in range(12):
@@ -1036,6 +1040,9 @@ async def recover_account(account, paths, binding, unique, actions, payload, tim
                 async with browser_start:
                     if asyncio.get_running_loop().time() >= deadline - 2:
                         return None
+                    # The keyring may have re-locked while waiting for the previous launch.
+                    if await asyncio.to_thread(desktop_keyring_locked):
+                        return 'keyring_locked'
                     await asyncio.to_thread(guard_live, account)
                     from activation_browser import main as open_flow
                     try:

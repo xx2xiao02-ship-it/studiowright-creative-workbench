@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from flow_browser_state import gui_env,mark,registry,flow_only_ready
+from flow_browser_state import desktop_keyring_locked, gui_env, mark, registry, flow_only_ready
 from activation_browser import main
 from flow_memory import low_memory
 
@@ -33,7 +33,7 @@ def network_ready():
         return False
 
 def recover_tick():
-    if low_memory() or not network_ready():
+    if low_memory() or not network_ready() or desktop_keyring_locked():
         return  # Polling readiness never opens an account or submits a request.
     with registry() as db:
         rows=db.execute("SELECT account_key FROM layouts WHERE status='active'").fetchall()
@@ -44,6 +44,9 @@ def recover_tick():
             if flow_only_ready(key): continue
         except Exception:
             continue
+        # A previous launch can take long enough for the desktop to re-lock.
+        if desktop_keyring_locked():
+            return
         with registry() as db:
             claimed=db.execute("UPDATE layouts SET status='recovering',changed=?,reason=NULL WHERE account_key=? AND status='active'",(time.time(),key)).rowcount
         if not claimed: continue

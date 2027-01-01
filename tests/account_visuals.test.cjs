@@ -614,6 +614,16 @@ test('Flow card waits through local recovery, reports exhaustion, and clears a s
   assert.equal(reason().label,'自动恢复中');
   checks.accounts.a = 'verification_required';
   assert.equal(reason().label,'需要用户登录');
+  checks.accounts.a = 'keyring_locked';
+  for (const state of ['pending', 'failed', undefined]) {
+    checks.recovery.a = state;
+    assert.equal(row().status, 'blocked');
+    assert.equal(row().recovering, false);
+    assert.equal(row().recoveryFailed, false);
+    assert.equal(reason().label, 'Ubuntu 密钥环已锁定');
+    assert.match(reason().text, /密码和密钥.*解锁.*自动复查/);
+    assert.doesNotMatch(reason().text, /3 次|一键就绪|重新登录/);
+  }
   checks.accounts.a = 'binding';
   for (const [state, label] of [['memory_pressure', /内存不足/], ['gemini_pending', /Gemini 任务/]]) {
     checks.recovery.a = state;

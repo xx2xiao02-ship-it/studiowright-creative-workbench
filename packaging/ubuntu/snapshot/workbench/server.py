@@ -684,7 +684,7 @@ def readiness_repair_accounts(payload, checks, *, automatic=False):
     busy = set(payload.get('busy', []))
     return [a for a in payload['accounts']
             if a['repairable'] and a['profile'] not in busy and not a['review_task']
-            and checks.get(a['profile']) not in ('ok', 'login', 'verification_required')
+            and checks.get(a['profile']) not in ('ok', 'login', 'verification_required', 'keyring_locked')
             and (checks.get(a['profile']) != 'draft' or (
                 not automatic and payload.get('reset_draft') is True and not a.get('automatic_recovery_blocked')))
             and (not automatic or (a.get('projects') and not a.get('automatic_recovery_blocked')
@@ -1175,6 +1175,13 @@ class Sources:
                             repairs[profile] = {'actions': [], 'note': str(exc)}
                 if automatic:
                     now = time.monotonic()
+                    # A user unlock is a new recovery opportunity. Do not retain
+                    # earlier binding failures or balance throttles across it.
+                    for profile, page in before_checks.items():
+                        if page == 'keyring_locked':
+                            self._automatic_recovery_after.pop(profile, None)
+                            self._automatic_balance_after.pop(profile, None)
+                            self._recovery_failures.pop(profile, None)
                     self._automatic_recovery_after = {
                         profile: outcome for profile, outcome in self._automatic_recovery_after.items()
                         if outcome[0] > now and (outcome[1] not in RETRYABLE_PAGE_STATES
@@ -1236,11 +1243,11 @@ class Sources:
                                 capture_output=True, check=True, timeout=10)
         checks = json.loads(result.stdout)
         allowed = {'ok','busy','binding','unique','project','flow_landing','login','verification_required',
-                   'load_failed','draft','overlay','editor','unconfirmed'}
+                   'load_failed','draft','overlay','editor','unconfirmed','keyring_locked'}
         if not isinstance(checks,dict) or any(v not in allowed for v in checks.values()):
             raise ValueError('invalid_readiness_result')
         for profile, item in repairs.items():
-            if checks.get(profile) in ('binding','project','editor','load_failed','unconfirmed') and item.get('page') in ('draft','login','verification_required','flow_landing','overlay'):
+            if checks.get(profile) in ('binding','project','editor','load_failed','unconfirmed') and item.get('page') in ('draft','login','verification_required','flow_landing','overlay','keyring_locked'):
                 checks[profile] = item['page']
         recovery_clock = time.monotonic()
         for profile, item in repairs.items():
