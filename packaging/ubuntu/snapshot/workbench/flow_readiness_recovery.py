@@ -144,6 +144,37 @@ def operator_dispatch_paused():
         return False
 
 
+def balance_fault(state, profile):
+    insights = state.get('account_insights') or {}
+    rows = [r for r in insights.get('accounts', []) if r.get('profile') == profile]
+    if len(rows) != 1 or rows[0].get('balance_fresh') is not False:
+        return None
+    row = rows[0]
+    if not (row.get('balance_error') or '').startswith((
+            'Flow 账号详情暂未打开', 'Flow 账号详情打开超时', 'Flow 积分暂未显示')):
+        return None
+    checked = row.get('balance_checked')
+    if isinstance(checked, (float, int)) and 0 <= time.time() - checked <= 900:
+        return checked, row.get('balance_observed') or 0
+    return None
+
+
+def balance_step(coordinator, profile, fault, now):
+    """Only a new failure after an acknowledged reload permits one restart."""
+    if not fault:
+        return None
+    checked, observed = fault
+    with closing(coordinator.connect()) as db:
+        last = db.execute("""SELECT action,created FROM events WHERE profile=?
+            AND action IN ('balance_reload','balance_restart') ORDER BY id DESC LIMIT 1""",
+            (profile,)).fetchone()
+    if not last or observed > last[1] or now-last[1] >= 3600:
+        return 'reload'
+    if last[0] == 'balance_reload' and checked > last[1] and now-last[1] >= 30:
+        return 'restart'
+    return None
+
+
 def guard_live(account):
     from shared_session_controller import state
     profile = account['profile']
@@ -163,6 +194,11 @@ def guard_live(account):
             for t in s['tasks']) or any(x.get('profile') == profile for x in s.get('remote_logins', []))):
         raise ValueError('account_busy')
     coord = s.get('coordination') or {}
+    if account.get('balance_repair'):
+        fault = balance_fault(s, profile)
+        if (not fault or fault[1] != account.get('balance_observed')
+                or (s.get('account_insights') or {}).get('refreshing')):
+            raise ValueError('account_busy')
     if account.get('network_binding'):
         fixed = account['network_binding']
         idle = [w for w in coord['windows'] if w.get('profile') == profile]
@@ -194,9 +230,9 @@ def guard_live(account):
     if any(w.get('profile') == profile and w.get('state') in CONFLICTS for w in coord['windows']):
         raise ValueError('account_busy_or_review')
     with sqlite3.connect((STATE/'real-pool.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=2) as db:
-        if account.get('memory_refresh') and db.execute(
+        if (account.get('memory_refresh') or account.get('balance_repair')) and db.execute(
                 "SELECT 1 FROM requests WHERE account_key=? AND status IN ('queued','dispatching') LIMIT 1",
-                (account['memory_binding']['account_key'],)).fetchone():
+                ((account.get('memory_binding') or account['network_binding'])['account_key'],)).fetchone():
             raise ValueError('account_busy')
         if (db.execute("SELECT 1 FROM flow_requests WHERE profile=? AND status IN ('dispatching','unknown')",(profile,)).fetchone()
                 or db.execute("SELECT 1 FROM flow_auto_projects WHERE profile=? AND status IN ('creating','unknown')",(profile,)).fetchone()):
@@ -685,6 +721,12 @@ async def restart_checked_page(account, current, endpoint, expected, desired, ac
             return verdict,None
         if await asyncio.to_thread(desktop_keyring_locked):
             return 'keyring_locked', None
+        if account.get('balance_repair'):
+            await asyncio.to_thread(guard_live, account)
+            from task_coordinator import Coordinator
+            Coordinator().event(account['profile'], None, 'balance_restart')
+            # The old binding becomes invalid when the managed browser restarts.
+            account = {k:v for k,v in account.items() if k not in ('network_binding','balance_repair','balance_observed')}
         actions.append('restart')
         await asyncio.to_thread(restart_managed,current,allow_responsive=True)
     for _ in range(12):
@@ -1037,6 +1079,47 @@ async def refresh_idle_window(account, binding, actions):
     return None
 
 
+async def repair_balance(account, binding, actions, browser_start):
+    from shared_session_controller import state
+    from task_coordinator import Coordinator
+    import websockets
+    p = account['profile']
+    if (not account['repairable'] or account.get('automatic_recovery_blocked') or account.get('review_task')
+            or binding.get('binding_state') != 'verified' or binding.get('profile') != p):
+        return None
+    coordinator = Coordinator()
+    fault = balance_fault(await asyncio.to_thread(state), p)
+    step = balance_step(coordinator, p, fault, time.time())
+    if not step or await inspect_page(account, binding) != 'ok':
+        return None
+    account = dict(account, network_binding=binding, balance_observed=fault[1])
+    project = canonical_project_url(binding['project_url'])
+    if project.rsplit('/', 1)[1] not in (await asyncio.to_thread(guard_live, account))[0]:
+        return None
+    tabs = await asyncio.to_thread(_pages, binding['account_key'], binding['browser_pid'],
+                                  binding['port'], include_non_flow=True)
+    if len(tabs) != 1 or tabs[0]['id'] != binding['page_target'] or not tab_is_project(tabs[0], project):
+        return None
+    endpoint = page_endpoint(tabs[0], binding['port'])
+    expected = composer_expression(account['email'])
+    if step == 'reload':
+        async with websockets.connect(endpoint, open_timeout=2, close_timeout=1) as ws:
+            try:
+                await reload_fixed_project(ws, account, expected, project, actions, 'ok')
+            finally:
+                if 'reload' in actions:
+                    coordinator.event(p, None, 'balance_reload')
+        if 'reload' not in actions:
+            return None
+        verdict = await inspect_page(account, binding)
+    else:
+        verdict, _ = await restart_checked_page(account, binding, endpoint, expected, project,
+                                                 actions, browser_start, True, 'unconfirmed')
+    if verdict == 'ok':
+        actions.append('balance_recheck')
+    return verdict
+
+
 async def recover_account(account, paths, binding, unique, actions, payload, timeout, browser_start, deadline):
     from filelock import FileLock, Timeout
     from task_coordinator import Coordinator
@@ -1045,6 +1128,12 @@ async def recover_account(account, paths, binding, unique, actions, payload, tim
     profile = account['profile']
     reset_draft = payload.get('reset_draft') is True
     try:
+        if account.get('balance_repair'):
+            if (not unique or reset_draft or payload.get('operator_dispatch_paused')
+                    or payload.get('manual_review') or not payload.get('safe_only')):
+                return None
+            with FileLock(str(paths.locks_dir() / (profile + '.lock')), thread_local=False).acquire(timeout=0):
+                return await asyncio.wait_for(repair_balance(account, binding, actions, browser_start), timeout=timeout)
         if account.get('memory_refresh'):
             if not unique or reset_draft or payload.get('operator_dispatch_paused') or not payload.get('safe_only'):
                 return None
@@ -1142,7 +1231,7 @@ async def recover(payload):
         if payload.get('operator_dispatch_paused'):
             account = dict(account, operator_dispatch_paused=True)
         profile = account['profile']
-        limit = 1 if (account.get('review_task') or account.get('memory_refresh') or
+        limit = 1 if (account.get('balance_repair') or account.get('review_task') or account.get('memory_refresh') or
                       payload.get('operator_dispatch_paused') or payload.get('reset_draft')) else RECOVERY_ATTEMPTS
         if deadline - clock() < limit * 3:
             return None

@@ -1206,6 +1206,16 @@ class Sources:
                                 and not payload.get('operator_dispatch_paused')
                                 and checks_need_draft_sync(before_checks.get(p), held)):
                             recovery_payload['accounts'].append(dict(a, sync_draft_only=True))
+                    # A healthy editor does not prove that the credit panel works.
+                    from flow_readiness_recovery import balance_fault
+                    for a in payload['accounts']:
+                        p = a['profile']
+                        if (before_checks.get(p) == 'ok' and a['repairable'] and a['projects']
+                                and p not in busy and not a['automatic_recovery_blocked']
+                                and not a['review_task'] and not payload.get('operator_dispatch_paused')
+                                and windows.get(p, {}).get('state') == 'idle'
+                                and balance_fault(state, p)):
+                            recovery_payload['accounts'].append(dict(a, balance_repair=True))
                     self.schedule_idle_refresh(payload, before_checks, windows, state['tasks'],
                                                recovery_payload['accounts'], now)
                 recovery_payload['safe_only'] = True
@@ -1281,7 +1291,8 @@ class Sources:
                 now = time.monotonic()
                 self._automatic_balance_after = {p: until for p, until in self._automatic_balance_after.items()
                                                  if until > now}
-                refresh_balances = [p for p in refresh_balances if p not in self._automatic_balance_after]
+                repaired = {p for p, item in repairs.items() if 'balance_recheck' in item.get('actions', [])}
+                refresh_balances = [p for p in refresh_balances if p in repaired or p not in self._automatic_balance_after]
                 # The console already retries deferred reads. Keep automatic
                 # requests for an unchanged stale balance apart.
                 self._automatic_balance_after.update(dict.fromkeys(refresh_balances, now + 120))
