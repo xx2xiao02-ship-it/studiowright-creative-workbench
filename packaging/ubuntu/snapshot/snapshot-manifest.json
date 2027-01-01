@@ -187,7 +187,7 @@
   "workbench/project_name_cache.py": "8d881ba7c332df1a9969df27ff60ad1bad67392ba3ba824f25b9ab5a45abb56d",
   "workbench/provider_paste_hooks.py": "bf16bfd3e31ff28af5c57253a2f459403a09bad7ac89c1a0a7b28dbeee2d34b1",
   "workbench/server.py": "947bb39b10be91802cf765573ed91eb89c32e92c45cd9427508b5b300351555f",
-  "workbench/shared_session_controller.py": "159998942b158f2722c085ee7df4dd1abfe01f7b82de2b4bcd8d56f0feecc0e8",
+  "workbench/shared_session_controller.py": "55b9f13a1bbf5ae890dc0bca5949859ac26d5c2bbbb2c4021eb07fe1105547fa",
   "workbench/simulated_conversations.py": "5de688317438f9cc8c1d6827c7504008c70edc598775f5c2a677501ce1dde478",
   "workbench/style.css": "28841ec8e5044bcb99ba2ea7ce9ce27323128c2f829a60be478ccaa91ea515c5",
   "workbench/task_coordinator.py": "c2b0f47166d1292425943228a1236f7111aa1f01b1c939ae212bd68070ed7018",

@@ -1,5 +1,6 @@
 """Flow account/browser inventory utilities. Legacy Gemini transports removed."""
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -10,6 +11,10 @@ import subprocess
 import sys
 from urllib.request import ProxyHandler, build_opener
 
+# RealAdapter.discover and the account list reserve this non-account profile.
+EXPORT_PROFILE = 'music-export'
+PORT_SWITCHES = ('--remote-debugging-port', '-remote-debugging-port')
+PROFILE_SWITCHES = ('--user-data-dir', '-user-data-dir')
 
 
 def service_pid(unit):
@@ -44,6 +49,7 @@ def eligible_accounts(accounts, requested=None):
     result = []
     for account in accounts:
         if (not isinstance(account, dict) or not isinstance(account.get('profile'), str)
+                or account['profile'] == EXPORT_PROFILE
                 or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', account['profile'])
                 or account.get('state') != 'verified' or not isinstance(account.get('email'), str) or not account['email']):
             continue
@@ -71,25 +77,50 @@ def flow_runtime():
 
 def running_accounts(accounts, chrome, paths):
     """Read process flags only; do not open a browser or inspect login cookies."""
-    processes = []
+    by_port = {}
     for path in Path('/proc').glob('[0-9]*/cmdline'):
         try:
             args = process_args(path.parent.name)
-            if args and not any(a.startswith('--type=') for a in args):
-                processes.append(args)
         except (OSError, UnicodeError, ValueError):
             continue
+        # A nonempty process type identifies a Chrome child. An empty or
+        # repeated type can still belong to a browser that owns the port.
+        types = [arg for arg in args if arg.startswith('--type=')]
+        if len(types) == 1 and types[0] != '--type=':
+            continue
+        for i, arg in enumerate(args):
+            flag, sep, value = arg.strip().partition('=')
+            if flag not in PORT_SWITCHES:
+                continue
+            # A browser can own 9301 even when the command line says 09301.
+            # Count aliases as conflicts, but accept only the exact managed
+            # flags below as proof of identity.
+            if not sep and i + 1 < len(args):
+                value = args[i + 1]
+            value = value.strip().removeprefix('+').lstrip('0')
+            if value.isdecimal():
+                by_port.setdefault(value, []).append(args)
+    # Ignore only the reserved metadata row. Real processes, including an
+    # export browser, and even unlinked real accounts still count as conflicts.
+    port_users = Counter(chrome.debug_port(a['profile']) for a in accounts
+                         if isinstance(a, dict) and isinstance(a.get('profile'), str)
+                         and a['profile'] != EXPORT_PROFILE)
     running = {}
     for account in eligible_accounts(accounts):
         profile = account['profile']
         port = chrome.debug_port(profile)
-        if sum(1 for a in accounts if isinstance(a, dict) and isinstance(a.get('profile'), str)
-               and chrome.debug_port(a['profile']) == port) != 1:
+        if port_users[port] != 1:
             continue
         port_flag = '--remote-debugging-port=' + str(port)
         target_flag = '--user-data-dir=' + str(paths.profile_dir(profile))
-        matches = [args for args in processes if port_flag in args]
-        if len(matches) == 1 and target_flag in matches[0]:
+        matches = by_port.get(str(port), [])
+        if len(matches) != 1:
+            continue
+        args = matches[0]
+        if any(arg.startswith('--type=') for arg in args):
+            continue
+        if ([arg for arg in args if arg.strip().partition('=')[0] in PROFILE_SWITCHES] == [target_flag]
+                and [arg for arg in args if arg.strip().partition('=')[0] in PORT_SWITCHES] == [port_flag]):
             running[profile] = port
     return running
 
