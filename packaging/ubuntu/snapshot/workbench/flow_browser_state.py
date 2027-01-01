@@ -1,9 +1,10 @@
-"""Flow window inventory and focus bridge. Never create or arrange windows."""
+"""Flow window inventory, focus bridge and initial sizing for verified windows."""
 import ast
 import asyncio
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -213,6 +214,63 @@ def call(method, *args):
     raise ValueError('unsupported_window_operation')
 
 
+def desktop_has_window(key, pid, port, window):
+    """Compare the saved PID, not the live replacement found by registration()."""
+    if not REGISTRY.is_file() or REGISTRY.is_symlink():
+        return False
+    try:
+        with closing(sqlite3.connect(REGISTRY.as_uri() + '?mode=ro', uri=True, timeout=.5)) as db:
+            saved = db.execute('SELECT pid,port,window_id FROM flow_windows WHERE account_key=?', (key,)).fetchone()
+        return saved == (pid, port, window)
+    except (OSError, sqlite3.Error):
+        return None  # Unknown ownership must preserve the current size.
+
+
+def task_has_window(key, pid, port, window):
+    from task_window_registry import TaskWindowRegistry, process_identity
+    try:
+        saved = TaskWindowRegistry().get(key)
+        return bool(saved and saved['binding_state'] == 'verified'
+                    and (saved['browser_pid'], saved['port'], saved['chrome_window']) == (pid, port, window)
+                    and process_identity(pid, key, port) == (saved['profile'], saved['process_start']))
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+
+
+async def maximize_flow_window(send, target, window):
+    """Maximize only the newly verified Flow window, without activating a tab."""
+    if type(window) is not int or window <= 0 or not target:
+        return False
+    try:
+        async with asyncio.timeout(2):
+            params = {'targetId': target}
+            info = (await send('Target.getTargetInfo', params))['targetInfo']
+            if (info.get('type') != 'page' or info.get('targetId') != target
+                    or not info.get('url', '').startswith('https://flow.google.com/')):
+                return False
+            current = await send('Browser.getWindowForTarget', params)
+            if current.get('windowId') != window:
+                return False
+            state = current['bounds']['windowState']
+            if state != 'normal':
+                return state == 'maximized'
+            await send('Browser.setWindowBounds', {'windowId': window, 'bounds': {'windowState': 'maximized'}})
+            # GNOME applies the request asynchronously.
+            for _ in range(8):
+                await asyncio.sleep(.1)
+                current = await send('Browser.getWindowForTarget', params)
+                if current.get('windowId') != window:
+                    return False
+                if current['bounds']['windowState'] == 'maximized':
+                    return True
+    except Exception as exc:
+        # Window size must never invalidate a verified account or replay a job.
+        logging.warning('Flow window maximize failed (%s)', type(exc).__name__)
+        return False
+    logging.warning('Flow window maximization was not confirmed')
+    return False
+
+
 async def register_flow(key, pid, port, email):
     """Verify the existing Flow identity, then register its CDP window."""
     from playwright.async_api import async_playwright
@@ -235,13 +293,19 @@ async def register_flow(key, pid, port, email):
         else:
             raise ValueError('flow_identity_unconfirmed')
         targets = (await session.send('Target.getTargets'))['targetInfos']
-        groups = set()
+        groups = {}
         for target in targets:
             if target.get('type') == 'page' and target.get('url', '').startswith('https://flow.google.com/'):
-                groups.add((await session.send('Browser.getWindowForTarget', {'targetId': target['targetId']}))['windowId'])
+                target_id = target['targetId']
+                info = await session.send('Browser.getWindowForTarget', {'targetId': target_id})
+                groups[info['windowId']] = target_id
         if len(groups) != 1:
             raise ValueError('flow_window_ambiguous')
-        window = next(iter(groups))
+        window, target_id = next(iter(groups.items()))
         with registry() as db:
+            previous = db.execute('SELECT pid,window_id,port FROM flow_windows WHERE account_key=?', (key,)).fetchone()
             db.execute('INSERT INTO flow_windows VALUES(?,?,?,?) ON CONFLICT(account_key) DO UPDATE SET pid=excluded.pid,window_id=excluded.window_id,port=excluded.port', (key, pid, window, port))
+        # Project recovery may already have sized this same verified window.
+        if previous != (pid, window, port) and task_has_window(key, pid, port, window) is False:
+            await maximize_flow_window(session.send, target_id, window)
         return {'layout': 'flow_only', 'pid': pid, 'window_id': window}

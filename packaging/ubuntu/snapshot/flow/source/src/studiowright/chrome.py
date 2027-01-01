@@ -97,6 +97,8 @@ def automation_command(chrome: Path, profile: Path, port: int, url: str = FLOW_U
         *_base_args(chrome, profile),
         f"--remote-debugging-port={port}",
         *KEEP_RUNNING_FLAGS,
+        *(["--start-maximized"] if sys.platform == "linux" and url == FLOW_URL
+          and profile.name != "music-export" else []),
         url,
     ]
 

@@ -1,7 +1,9 @@
 """Recover idle Flow task pages without typing or generating."""
 import asyncio
 from contextlib import closing
+from functools import partial
 import json
+import logging
 import re
 import sqlite3
 import subprocess
@@ -11,7 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
-from flow_browser_state import _pages, desktop_keyring_locked, focus_call
+from flow_browser_state import _pages, desktop_has_window, desktop_keyring_locked, focus_call, maximize_flow_window
 from flow_memory import MIN_IDLE_SECONDS, browser_memory, host_memory
 from flow_check_readiness import FLOW_HOME_URLS, composer_expression, flow_project_redirect, google_login_page, inspect_page, page_verdict
 from flow_task_window import registration
@@ -734,6 +736,22 @@ async def reload_network_error(ws, account, current, old, project, frame, action
     return True
 
 
+async def maximize_recovered_window(old, current, endpoint):
+    """A managed restart can reuse a systemd command from before the upgrade."""
+    import websockets
+    identity = ('browser_pid', 'process_start', 'chrome_window')
+    if old and all(old.get(k) == current[k] for k in identity):
+        return
+    if desktop_has_window(current['account_key'], current['browser_pid'], current['port'],
+                          current['chrome_window']) is not False:
+        return
+    try:
+        async with websockets.connect(endpoint, open_timeout=2, close_timeout=1, max_size=65536) as ws:
+            await maximize_flow_window(partial(command, ws), current['page_target'], current['chrome_window'])
+    except (OSError, ValueError, TimeoutError, websockets.WebSocketException) as exc:
+        logging.warning('Flow restored window size unavailable (%s)', type(exc).__name__)
+
+
 async def repair(account, initial, actions, safe_only=False, reset_draft=False,
                  browser_start=None):
     if browser_start is None:
@@ -970,6 +988,7 @@ async def repair(account, initial, actions, safe_only=False, reset_draft=False,
         verdict = await reconcile_fixed_window(account, binding, actions, recovered_home=True)
         if verdict != 'ok':
             return verdict, None
+    await maximize_recovered_window(old, current, endpoint)
     life = Lifecycle()
     life.observe(account['profile'],1,1)
     coordinator = Coordinator()
